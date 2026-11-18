@@ -1,0 +1,6 @@
+# Atlas pins 1.100.0 and is edition 2024; a dependent must build it with the
+# same toolchain, so this repository pins the same channel.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
