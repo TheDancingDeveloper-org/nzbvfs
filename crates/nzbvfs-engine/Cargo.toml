@@ -1,0 +1,12 @@
+[package]
+name = "nzbvfs-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+atlas.workspace = true
+par-rs.workspace = true
+nzbvfs-nzb.workspace = true
