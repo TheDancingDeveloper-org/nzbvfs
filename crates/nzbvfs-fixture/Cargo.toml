@@ -6,8 +6,26 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "nzbvfs_fixture"
+path = "src/lib.rs"
+
 [[bin]]
 name = "nzbvfs-fixture"
 path = "src/main.rs"
 
 [dependencies]
+par-rs.workspace = true
+nntmux-yenc.workspace = true
+
+anyhow = "1"
+crc32fast = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+
+[dev-dependencies]
+# Atlas is the client and archive reader the fixture is proven against.
+atlas.workspace = true
+quick-xml = "0.42"
+tempfile = "3"

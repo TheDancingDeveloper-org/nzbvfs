@@ -2222,6 +2222,18 @@ dependencies = [
 [[package]]
 name = "nzbvfs-fixture"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "atlas",
+ "crc32fast",
+ "nntmux-yenc",
+ "par-rs",
+ "quick-xml",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "nzbvfs-fuse"
@@ -4073,6 +4085,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
