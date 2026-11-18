@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arr-sync"
+version = "0.1.0"
+description = "Per-series ownership between the nzbvfs Sonarr instances"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "GPL-3.0-only"
+dependencies = []
+
+[project.scripts]
+arr-sync = "arr_sync.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["arr_sync*"]
+
+[tool.setuptools]
+license-files = []
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["arr_sync", "tests"]
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "RUF", "SIM", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["arr_sync"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"

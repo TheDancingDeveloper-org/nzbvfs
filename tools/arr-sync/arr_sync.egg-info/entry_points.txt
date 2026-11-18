@@ -1,0 +1,2 @@
+[console_scripts]
+arr-sync = arr_sync.cli:main

@@ -1,0 +1,201 @@
+"""Command-line entry point and cycle runner."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import signal
+import sys
+import threading
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+
+from . import __version__
+from .config import Config
+from .errors import ArrSyncError, ConfigError
+from .http import Transport, UrllibTransport
+from .metrics import Metrics
+from .metrics_server import MetricsServer, Status
+from .ownership import PairSyncer
+from .sonarr import SonarrClient
+
+LOGGER = logging.getLogger("arr_sync")
+
+TransportFactory = Callable[[], Transport]
+Sleep = Callable[[float], bool]
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
+    try:
+        config = Config.from_env(enable_radarr=True if args.enable_radarr else None)
+    except ConfigError as error:
+        print(f"arr-sync: {error}", file=sys.stderr)
+        return 2
+    config = _apply_args(config, args)
+    _setup_logging(config.log_level)
+    return run(config, once=args.once)
+
+
+def _apply_args(config: Config, args: argparse.Namespace) -> Config:
+    if args.apply:
+        config = replace(config, dry_run=False)
+    if args.dry_run:
+        config = replace(config, dry_run=True)
+    if args.interval_seconds is not None:
+        config = replace(config, interval_seconds=args.interval_seconds)
+    if args.metrics_port is not None:
+        config = replace(config, metrics_port=args.metrics_port)
+    return config
+
+
+def run(
+    config: Config,
+    *,
+    once: bool = False,
+    transport_factory: TransportFactory = UrllibTransport,
+    stop: threading.Event | None = None,
+    sleep: Sleep | None = None,
+) -> int:
+    """Run cycles. Tests pass ``once=True`` and a fixture transport."""
+    metrics = Metrics()
+    status = Status()
+    server: MetricsServer | None = None
+    if config.enable_radarr:
+        LOGGER.error(
+            "radarr enabled but per-movie ownership is stubbed until N12; refusing to start"
+        )
+        return 2
+
+    if config.metrics_port:
+        server = MetricsServer(config.metrics_port, metrics, status)
+        server.start()
+        LOGGER.info("metrics listening on :%s", server.port)
+
+    try:
+        syncer = PairSyncer(
+            SonarrClient(
+                config.sonarr_disk,
+                transport=transport_factory(),
+                timeout=config.http_timeout_seconds,
+            ),
+            SonarrClient(
+                config.sonarr_nzb,
+                transport=transport_factory(),
+                timeout=config.http_timeout_seconds,
+            ),
+            metrics,
+            tag_disk=config.tag_disk,
+            tag_nzb=config.tag_nzb,
+            apply=not config.dry_run,
+            logger=LOGGER,
+        )
+        stop_event = (stop or threading.Event()) if once else (stop or _install_stop_handlers())
+        wait = sleep or stop_event.wait
+
+        while True:
+            metrics.increment("cycles_total", pair="sonarr")
+            try:
+                result = syncer.run_cycle()
+            except ArrSyncError as error:
+                metrics.increment("cycle_errors_total", pair="sonarr")
+                status.record_failure(str(error))
+                LOGGER.error("cycle failed: %s", error)
+                if once:
+                    return 1
+            else:
+                status.record_success()
+                LOGGER.info(
+                    "cycle complete conflicts=%s actions=%s tagged=%s removed=%s dry_run=%s",
+                    result.conflicts,
+                    result.actions,
+                    result.tagged,
+                    result.removed,
+                    config.dry_run,
+                )
+                if once:
+                    return 0
+            if wait(config.interval_seconds):
+                LOGGER.info("stop requested")
+                return 0
+    finally:
+        if server is not None:
+            server.stop()
+
+
+def _install_stop_handlers() -> threading.Event:
+    stop = threading.Event()
+
+    def request_stop(_signum: int, _frame: object) -> None:
+        stop.set()
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    return stop
+
+
+def _setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+
+
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="arr-sync",
+        description="Per-series ownership between the nzbvfs Sonarr instances.",
+    )
+    parser.add_argument("--version", action="version", version=__version__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="write changes (default is dry-run)",
+    )
+    mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="explicitly keep dry-run on (the default)",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="run one cycle and exit; a failure exits non-zero",
+    )
+    parser.add_argument(
+        "--interval-seconds",
+        type=_positive_float,
+        default=None,
+        help="seconds between cycles (overrides ARR_SYNC_INTERVAL_SECONDS)",
+    )
+    parser.add_argument(
+        "--metrics-port",
+        type=_port,
+        default=None,
+        help="serve /metrics and /health on this port (0 disables)",
+    )
+    parser.add_argument(
+        "--enable-radarr",
+        action="store_true",
+        help="build the Radarr pair; ownership is stubbed until N12",
+    )
+    return parser.parse_args(argv)
+
+
+def _positive_float(raw: str) -> float:
+    value = float(raw)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return value
+
+
+def _port(raw: str) -> int:
+    value = int(raw, 10)
+    if not 0 <= value <= 65535:
+        raise argparse.ArgumentTypeError("must be between 0 and 65535")
+    return value
+
+
+if __name__ == "__main__":
+    sys.exit(main())
