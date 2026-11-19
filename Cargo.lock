@@ -2273,8 +2273,11 @@ dependencies = [
 name = "nzbvfs-engine"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "atlas",
  "bytes",
+ "cbc",
+ "hmac 0.12.1",
  "nzbvfs-article",
  "nzbvfs-cache",
  "nzbvfs-fixture",
@@ -2282,6 +2285,7 @@ dependencies = [
  "par-rs",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
 ]
@@ -2290,14 +2294,18 @@ dependencies = [
 name = "nzbvfs-fixture"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "anyhow",
  "atlas",
+ "cbc",
  "crc32fast",
  "nntmux-yenc",
  "par-rs",
+ "pbkdf2",
  "quick-xml",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
 ]
@@ -2551,6 +2559,16 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "pbkdf2"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
+dependencies = [
+ "digest 0.10.7",
+ "hmac 0.12.1",
 ]
 
 [[package]]

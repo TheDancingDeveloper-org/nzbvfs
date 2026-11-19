@@ -1,7 +1,7 @@
 //! Minimal stored (uncompressed) RAR4 and RAR5 writers.
 //!
-//! Only what a fixture needs: one member, no compression, no encryption, and
-//! for RAR5 a split across volumes. The headers are the real formats so
+//! Only what a fixture needs: one member, no compression, and for RAR5 a split
+//! across volumes, optionally password-protected (`-p` or `-hp`). The headers are the real formats so
 //! `atlas::archive::rar::list` (and unrar) can read them.
 
 const MARK4: &[u8] = b"Rar!\x1a\x07\x00";
@@ -89,6 +89,169 @@ pub fn rar5_volumes(member_name: &str, data: &[u8], volumes: usize) -> Vec<Vec<u
         bytes.extend_from_slice(&rar5_block(2, block_flags, Some(chunk.len() as u64), &body));
         bytes.extend_from_slice(chunk);
         bytes.extend_from_slice(&rar5_block(5, 0, None, &[])); // end of archive
+        out.push(bytes);
+    }
+    out
+}
+
+/// RAR5 password protection for [`rar5_encrypted_volumes`].
+#[derive(Clone, Debug)]
+pub struct Rar5Password<'a> {
+    pub password: &'a str,
+    /// Log2 of the PBKDF2 iterations. RAR uses 15; tests use less.
+    pub kdf_count: u8,
+    /// Encrypt the headers too (`rar -hp`), not just the member data (`-p`).
+    pub encrypt_headers: bool,
+}
+
+const AES_BLOCK: usize = 16;
+
+/// RAR5's key and password-check value for one salt.
+fn rar5_keys(password: &str, salt: &[u8; 16], kdf_count: u8) -> ([u8; 32], [u8; 12]) {
+    let iterations = 1u32 << kdf_count;
+    let mut key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password.as_bytes(), salt, iterations, &mut key);
+    let mut value = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password.as_bytes(), salt, iterations + 32, &mut value);
+    let mut check = [0u8; 12];
+    for (index, byte) in value.iter().enumerate() {
+        check[index % 8] ^= byte;
+    }
+    let sum = <sha2::Sha256 as sha2::Digest>::digest(&check[..8]);
+    check[8..].copy_from_slice(&sum[..4]);
+    (key, check)
+}
+
+fn cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], data: &mut [u8]) {
+    use aes::cipher::{BlockEncryptMut, KeyIvInit};
+    let mut cipher = cbc::Encryptor::<aes::Aes256>::new(key.into(), iv.into());
+    for block in data.as_chunks_mut::<AES_BLOCK>().0 {
+        cipher.encrypt_block_mut(block.into());
+    }
+}
+
+/// A deterministic 16-byte value for a salt or an IV.
+fn fixture_bytes(seed: u8) -> [u8; 16] {
+    core::array::from_fn(|i| seed.wrapping_mul(31).wrapping_add(i as u8 * 7))
+}
+
+/// Seal one RAR5 header for `-hp`: an IV, then the header padded to a whole
+/// AES block and encrypted.
+fn seal_header(key: &[u8; 32], iv: [u8; 16], header: &[u8]) -> Vec<u8> {
+    let mut body = header.to_vec();
+    body.resize(header.len().div_ceil(AES_BLOCK) * AES_BLOCK, 0);
+    cbc_encrypt(key, &iv, &mut body);
+    let mut out = iv.to_vec();
+    out.extend_from_slice(&body);
+    out
+}
+
+/// One RAR5 block with an extra area closing its body.
+fn rar5_block_extra(
+    block_type: u64,
+    block_flags: u64,
+    data_size: u64,
+    body: &[u8],
+    extra: &[u8],
+) -> Vec<u8> {
+    let mut inner = vint(block_type);
+    inner.extend_from_slice(&vint(block_flags | 0x01));
+    inner.extend_from_slice(&vint(extra.len() as u64));
+    inner.extend_from_slice(&vint(data_size));
+    inner.extend_from_slice(body);
+    inner.extend_from_slice(extra);
+
+    let mut framed = vint(inner.len() as u64);
+    framed.extend_from_slice(&inner);
+    let mut out = crc32fast::hash(&framed).to_le_bytes().to_vec();
+    out.extend_from_slice(&framed);
+    out
+}
+
+/// Split `data` into stored, password-protected RAR5 volumes laid out as
+/// `rar -p` (or `rar -hp`) writes them: the member is one AES-256-CBC stream
+/// that runs on across volumes, padded to a whole block at the end. Every
+/// part but the last holds whole blocks. Each volume's record still carries
+/// an IV (the format requires the field), but only the first volume's is the
+/// chaining value; a later part chains from the previous part's last
+/// ciphertext block.
+pub fn rar5_encrypted_volumes(
+    member_name: &str,
+    data: &[u8],
+    volumes: usize,
+    crypt: &Rar5Password<'_>,
+) -> Vec<Vec<u8>> {
+    assert!(volumes > 0, "a RAR5 set needs at least one volume");
+    let salt = fixture_bytes(1);
+    let (key, check) = rar5_keys(crypt.password, &salt, crypt.kdf_count);
+    let per = (data.len().div_ceil(volumes).div_ceil(AES_BLOCK) * AES_BLOCK).max(AES_BLOCK);
+    let mut out = Vec::with_capacity(volumes);
+    let mut chain: Option<[u8; 16]> = None;
+    for volume in 0..volumes {
+        let begin = (volume * per).min(data.len());
+        let end = ((volume + 1) * per).min(data.len());
+        let chunk = data.get(begin..end).unwrap_or_default();
+        let split_before = volume > 0;
+        let split_after = volume + 1 < volumes;
+        let seed = 2 + 4 * volume as u8;
+        let seal = |header: Vec<u8>, iv_seed: u8| -> Vec<u8> {
+            if crypt.encrypt_headers {
+                seal_header(&key, fixture_bytes(iv_seed), &header)
+            } else {
+                header
+            }
+        };
+
+        let mut bytes = MARK5.to_vec();
+        if crypt.encrypt_headers {
+            // Archive encryption header: version 0, flags 1 (check present),
+            // KDF count, salt, check value.
+            let mut body = vint(0);
+            body.extend_from_slice(&vint(0x0001));
+            body.push(crypt.kdf_count);
+            body.extend_from_slice(&salt);
+            body.extend_from_slice(&check);
+            bytes.extend_from_slice(&rar5_block(4, 0, None, &body));
+        }
+        bytes.extend_from_slice(&seal(rar5_block(1, 0, None, &vint(0x0001)), seed));
+
+        let mut sealed = chunk.to_vec();
+        sealed.resize(chunk.len().div_ceil(AES_BLOCK).max(1) * AES_BLOCK, 0);
+        let data_iv = fixture_bytes(seed + 1);
+        cbc_encrypt(&key, &chain.unwrap_or(data_iv), &mut sealed);
+        chain = sealed[sealed.len() - AES_BLOCK..].try_into().ok();
+
+        let mut block_flags = 0x02;
+        if split_before {
+            block_flags |= 0x08;
+        }
+        if split_after {
+            block_flags |= 0x10;
+        }
+        let mut body = vint(0x02); // mtime present
+        body.extend_from_slice(&vint(data.len() as u64));
+        body.extend_from_slice(&vint(0x20));
+        body.extend_from_slice(&dos_time().to_le_bytes());
+        body.extend_from_slice(&vint(0)); // stored
+        body.extend_from_slice(&vint(1));
+        body.extend_from_slice(&vint(member_name.len() as u64));
+        body.extend_from_slice(member_name.as_bytes());
+        // File encryption record: version 0, flags 1 (check present), KDF
+        // count, salt, IV, check value.
+        let mut record = vint(1);
+        record.extend_from_slice(&vint(0));
+        record.extend_from_slice(&vint(0x0001));
+        record.push(crypt.kdf_count);
+        record.extend_from_slice(&salt);
+        record.extend_from_slice(&data_iv);
+        record.extend_from_slice(&check);
+        let mut extra = vint(record.len() as u64);
+        extra.extend_from_slice(&record);
+
+        let header = rar5_block_extra(2, block_flags, sealed.len() as u64, &body, &extra);
+        bytes.extend_from_slice(&seal(header, seed + 2));
+        bytes.extend_from_slice(&sealed);
+        bytes.extend_from_slice(&seal(rar5_block(5, 0, None, &[]), seed + 3));
         out.push(bytes);
     }
     out
@@ -242,6 +405,21 @@ mod tests {
                 volume[file_at + 14],
             ]);
             assert_eq!(unp as usize, data.len());
+        }
+    }
+
+    #[test]
+    fn encrypted_rar5_parts_hold_whole_blocks() {
+        let data: Vec<u8> = (0..10_000u32).map(|n| n as u8).collect();
+        for encrypt_headers in [false, true] {
+            let crypt = Rar5Password {
+                password: "pw",
+                kdf_count: 2,
+                encrypt_headers,
+            };
+            let volumes = rar5_encrypted_volumes("episode.mkv", &data, 3, &crypt);
+            assert_eq!(volumes.len(), 3);
+            assert!(volumes.iter().all(|v| v.starts_with(MARK5)));
         }
     }
 

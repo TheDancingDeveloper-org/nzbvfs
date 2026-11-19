@@ -82,6 +82,32 @@ for what each counter means.
 | Plex shows an empty `nzbvfs/` | Plex started before the mount | restart Plex |
 | `arr-sync: SONARR_…_API_KEY is required` | the stack environment has no key for that Sonarr | copy the key from the instance's `config.xml` into the stack environment |
 
+## Password-protected releases
+
+nzbvfs serves stored RAR5 releases protected with `rar -p` (member data
+encrypted) or `rar -hp` (headers encrypted too). The password comes from the
+NZB head, `<meta type="password">…</meta>`, which indexers fill in; there is
+nothing to configure.
+
+- No password in the NZB: intake fails with `Unsupported` (`… the NZB carries
+  no password`) and the grab is failed, as for any unsupported release.
+- Wrong password: intake fails with `InvalidLayout` (`RAR5 password does not
+  match the archive`). Retrying will not help.
+- An encrypted set probes the head of every volume, not just the first, second
+  and last. The member is one CBC stream across volumes; the layout keeps each
+  volume's chaining value (the previous volume's last ciphertext block) so a
+  read never leaves its own volume.
+- Reads decrypt only the 16-byte blocks they cover, plus the block before, so
+  a seek costs the same as on a plain release.
+- RAR4 encryption and compressed members stay unsupported.
+
+The stored layout (format version 2) carries the derived AES key, so a restart
+reopens the release without the NZB or the password. This adds no exposure:
+the catalogue already stores the NZB, which holds the password in plain text,
+and the catalogue file is `0600`. Treat a catalogue backup as secret: it holds
+each encrypted release's derived AES key (and, in the stored NZB, its
+password). Layouts written by older builds (version 1) still load.
+
 ## Secrets
 
 The stack environment is the only place credentials live: `NZBVFS_USENET_SERVERS`

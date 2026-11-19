@@ -3,12 +3,15 @@
 //!
 //! Atlas lists inner names, sizes and encryption. It does not tell a caller
 //! where the packed bytes start. This walker does: it verifies each header's
-//! CRC, rejects compressed and encrypted entries before any read, and returns
-//! the first non-directory file block's `(data_start, data_len)`. The same
+//! CRC, rejects compressed entries (and RAR4 encryption) before any read, and
+//! returns the first non-directory file block's `(data_start, data_len)`. For
+//! RAR5 it checks the NZB's password, decrypts `-hp` headers, and returns the
+//! member's key and IV with its data range. The same
 //! primitives walk to the end-of-archive block so a volume's header length can
 //! be checked against its yEnc extents.
 
 use crate::error::{OpenError, invalid, mismatch, unsupported};
+use crate::rar5_crypt::{self, BLOCK, Password};
 use crate::source::ByteSource;
 use crate::volume::Volume;
 
@@ -31,6 +34,29 @@ pub(crate) struct RarFileHead {
     /// The whole member's size from the file header, when the header carries
     /// one. A split volume repeats it.
     pub member_size: Option<u64>,
+    /// RAR5 only: the header key when the archive encrypts its headers
+    /// (`-hp`). The end-of-archive walk needs it.
+    pub header_key: Option<[u8; 32]>,
+    /// RAR5 only: how this volume's part of the member is encrypted.
+    pub crypt: Option<FileCrypt>,
+}
+
+/// One encrypted data area: the derived key, the KDF inputs it came from and
+/// the area's CBC IV.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct FileCrypt {
+    pub key: [u8; 32],
+    pub kdf_count: u8,
+    pub salt: [u8; 16],
+    pub iv: [u8; 16],
+}
+
+impl std::fmt::Debug for FileCrypt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileCrypt")
+            .field("kdf_count", &self.kdf_count)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -72,10 +98,14 @@ fn crc16(bytes: &[u8]) -> u16 {
 }
 
 /// Parse the first file block of a volume's beginning.
-pub(crate) fn parse_head(head: &[u8], format: RarFormat) -> Result<ParsedHead, OpenError> {
+pub(crate) fn parse_head(
+    head: &[u8],
+    format: RarFormat,
+    password: &Password,
+) -> Result<ParsedHead, OpenError> {
     match format {
         RarFormat::Rar4 => parse4(head),
-        RarFormat::Rar5 => parse5(head),
+        RarFormat::Rar5 => parse5(head, password),
     }
 }
 
@@ -174,6 +204,8 @@ fn parse4(head: &[u8]) -> Result<ParsedHead, OpenError> {
                     data_start: header_end as u64,
                     data_len,
                     member_size,
+                    header_key: None,
+                    crypt: None,
                 }));
             }
             0x7b => {
@@ -295,37 +327,170 @@ fn parse_block5<'a>(bytes: &'a [u8], base: u64) -> Result<Option<Block5<'a>>, Pa
     }))
 }
 
-fn parse5(head: &[u8]) -> Result<ParsedHead, OpenError> {
-    parse5_inner(head).map_err(OpenError::from)
+fn parse5(head: &[u8], password: &Password) -> Result<ParsedHead, OpenError> {
+    parse5_inner(head, password).map_err(OpenError::from)
 }
 
-fn parse5_inner(head: &[u8]) -> Result<ParsedHead, ParseError> {
+/// An encrypted header on disk: a 16-byte IV, then the CRC, size vint and
+/// body under AES-256-CBC, padded to a whole block. Returns the plaintext
+/// (CRC first, so `parse_block5` checks it as usual) and the bytes the block
+/// takes on disk, or the length of `bytes` it needs.
+fn decrypt_header5(
+    bytes: &[u8],
+    key: &[u8; 32],
+) -> Result<Result<(Vec<u8>, usize), usize>, ParseError> {
+    let Some(sealed) = bytes.get(..2 * BLOCK) else {
+        return Ok(Err(2 * BLOCK));
+    };
+    let iv: [u8; 16] = sealed[..BLOCK].try_into().unwrap_or([0; 16]);
+    let mut first = [0u8; BLOCK];
+    first.copy_from_slice(&sealed[BLOCK..]);
+    rar5_crypt::decrypt(key, &iv, &mut first);
+    let mut at = 4usize;
+    let size = vint(&first, &mut at)
+        .filter(|_| at <= 7)
+        .ok_or_else(|| ParseError::Invalid("RAR5 encrypted header has no size".into()))?;
+    let framed = usize::try_from(size)
+        .ok()
+        .and_then(|size| size.checked_add(at))
+        .and_then(|total| rar5_crypt::align(total as u64))
+        .and_then(|padded| usize::try_from(padded).ok())
+        .ok_or_else(|| ParseError::Invalid("RAR5 encrypted header size overflows".into()))?;
+    let on_disk = framed + BLOCK;
+    let Some(sealed) = bytes.get(BLOCK..on_disk) else {
+        return Ok(Err(on_disk));
+    };
+    let mut plain = sealed.to_vec();
+    rar5_crypt::decrypt(key, &iv, &mut plain);
+    Ok(Ok((plain, on_disk)))
+}
+
+/// Fixed-size field reader for the encryption records.
+fn take<const N: usize>(bytes: &[u8], at: &mut usize) -> Option<[u8; N]> {
+    let field = bytes.get(*at..at.checked_add(N)?)?.try_into().ok()?;
+    *at += N;
+    Some(field)
+}
+
+/// The fields an archive encryption header (type 4) or a file encryption
+/// record (extra type 1) share: version, flags, KDF count, salt, then for a
+/// file record the IV, then the optional password check.
+struct CryptFields {
+    kdf_count: u8,
+    salt: [u8; 16],
+    iv: Option<[u8; 16]>,
+    check: Option<[u8; 8]>,
+}
+
+fn crypt_fields(bytes: &[u8], with_iv: bool, what: &str) -> Result<CryptFields, ParseError> {
+    let bad = || ParseError::Invalid(format!("RAR5 {what} is truncated"));
+    let mut at = 0usize;
+    let version = vint(bytes, &mut at).ok_or_else(bad)?;
+    if version != 0 {
+        return Err(ParseError::Unsupported(format!(
+            "RAR5 {what} uses encryption version {version}"
+        )));
+    }
+    let flags = vint(bytes, &mut at).ok_or_else(bad)?;
+    let [kdf_count] = take::<1>(bytes, &mut at).ok_or_else(bad)?;
+    if kdf_count > rar5_crypt::MAX_KDF_COUNT {
+        return Err(ParseError::Invalid(format!(
+            "RAR5 {what} asks for 2^{kdf_count} KDF iterations"
+        )));
+    }
+    let salt = take::<16>(bytes, &mut at).ok_or_else(bad)?;
+    let iv = if with_iv {
+        Some(take::<16>(bytes, &mut at).ok_or_else(bad)?)
+    } else {
+        None
+    };
+    let check =
+        if flags & 1 != 0 {
+            let field = take::<12>(bytes, &mut at).ok_or_else(bad)?;
+            Some(rar5_crypt::check_field(&field).ok_or_else(|| {
+                ParseError::Invalid(format!("RAR5 {what} password check is damaged"))
+            })?)
+        } else {
+            None
+        };
+    Ok(CryptFields {
+        kdf_count,
+        salt,
+        iv,
+        check,
+    })
+}
+
+/// Derive the key for `fields` and refuse a password the header's check value
+/// rejects.
+fn key_for(fields: &CryptFields, password: &Password) -> Result<Option<[u8; 32]>, ParseError> {
+    let Some(keys) = password.keys(&fields.salt, fields.kdf_count) else {
+        return Ok(None);
+    };
+    if fields.check.is_some_and(|check| check != keys.check) {
+        return Err(ParseError::Invalid(
+            "RAR5 password does not match the archive".into(),
+        ));
+    }
+    Ok(Some(keys.key))
+}
+
+fn parse5_inner(head: &[u8], password: &Password) -> Result<ParsedHead, ParseError> {
     if head.len() < MARK5.len() {
         return Ok(ParsedHead::NeedMore(MARK5.len() as u64));
     }
     if !head.starts_with(MARK5) {
         return Err(ParseError::Invalid("RAR5 marker is missing".into()));
     }
+    let mut header_key: Option<[u8; 32]> = None;
     let mut pos = MARK5.len();
     for _ in 0..MAX_BLOCKS {
         let Some(base) = head.get(pos..) else {
             return Ok(ParsedHead::NeedMore(pos as u64 + 5));
         };
-        let block = match parse_block5(base, pos as u64)? {
-            Some(block) => block,
-            None => return Ok(ParsedHead::NeedMore(pos as u64 + 5)),
+        let decrypted;
+        let (block, on_disk) = match &header_key {
+            None => match parse_block5(base, pos as u64)? {
+                Some(block) => {
+                    let total = block.total;
+                    (block, total)
+                }
+                None => return Ok(ParsedHead::NeedMore(pos as u64 + 5)),
+            },
+            Some(key) => match decrypt_header5(base, key)? {
+                Ok((plain, on_disk)) => {
+                    decrypted = plain;
+                    let block = parse_block5(&decrypted, pos as u64)?.ok_or_else(|| {
+                        ParseError::Invalid(format!(
+                            "RAR5 encrypted block at {pos} is shorter than its size"
+                        ))
+                    })?;
+                    (block, on_disk)
+                }
+                Err(needed) => return Ok(ParsedHead::NeedMore((pos + needed) as u64)),
+            },
         };
-        let total = block.total;
+        let next = pos
+            .checked_add(on_disk)
+            .ok_or_else(|| ParseError::Invalid("RAR5 position overflows".into()))?;
         match block.ty {
             1 => {
-                pos = pos
-                    .checked_add(total)
-                    .ok_or_else(|| ParseError::Invalid("RAR5 position overflows".into()))?;
+                pos = next;
             }
             4 => {
-                return Err(ParseError::Unsupported(
-                    "RAR5 archive has encrypted headers".into(),
-                ));
+                if header_key.is_some() {
+                    return Err(ParseError::Invalid(
+                        "RAR5 archive has two encryption headers".into(),
+                    ));
+                }
+                if !password.is_set() {
+                    return Err(ParseError::Unsupported(
+                        "RAR5 archive has encrypted headers and the NZB carries no password".into(),
+                    ));
+                }
+                let fields = crypt_fields(block.inner, false, "archive encryption header")?;
+                header_key = key_for(&fields, password)?;
+                pos = next;
             }
             5 => {
                 return Err(ParseError::Invalid(
@@ -370,11 +535,28 @@ fn parse5_inner(head: &[u8]) -> Result<ParsedHead, ParseError> {
                     .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                     .unwrap_or_default();
                 let area = block.inner.get(block.end..).unwrap_or_default();
-                if encrypted_record(area) {
-                    return Err(ParseError::Unsupported(format!(
-                        "RAR5 member {name:?} is encrypted"
-                    )));
-                }
+                let crypt = match crypt_record(area) {
+                    None => None,
+                    Some(_) if !password.is_set() => {
+                        return Err(ParseError::Unsupported(format!(
+                            "RAR5 member {name:?} is encrypted and the NZB carries no password"
+                        )));
+                    }
+                    Some(record) => {
+                        let fields = crypt_fields(record, true, "file encryption record")?;
+                        let key = key_for(&fields, password)?.ok_or_else(|| {
+                            ParseError::Unsupported(format!(
+                                "RAR5 member {name:?} is encrypted and the NZB carries no password"
+                            ))
+                        })?;
+                        Some(FileCrypt {
+                            key,
+                            kdf_count: fields.kdf_count,
+                            salt: fields.salt,
+                            iv: fields.iv.unwrap_or_default(),
+                        })
+                    }
+                };
                 let method = (compression >> 7) & 7;
                 if method != 0 {
                     return Err(ParseError::Unsupported(format!(
@@ -383,9 +565,9 @@ fn parse5_inner(head: &[u8]) -> Result<ParsedHead, ParseError> {
                 }
                 if file_flags & 1 != 0 {
                     // directory: skip its (empty) data and keep looking
-                    pos = pos
-                        .checked_add(total)
-                        .and_then(|n| n.checked_add(usize::try_from(block.data).ok()?))
+                    pos = usize::try_from(block.data)
+                        .ok()
+                        .and_then(|data| next.checked_add(data))
                         .ok_or_else(|| ParseError::Invalid("RAR5 position overflows".into()))?;
                     continue;
                 }
@@ -394,21 +576,28 @@ fn parse5_inner(head: &[u8]) -> Result<ParsedHead, ParseError> {
                         "RAR5 member {name:?} has no data"
                     )));
                 }
+                if crypt.is_some() && block.data % BLOCK as u64 != 0 {
+                    return Err(ParseError::Invalid(format!(
+                        "RAR5 encrypted member {name:?} has {} packed bytes, not whole AES blocks",
+                        block.data
+                    )));
+                }
                 let member_size = (file_flags & 8 == 0).then_some(unpacked);
                 return Ok(ParsedHead::Complete(RarFileHead {
                     format: RarFormat::Rar5,
                     name,
-                    data_start: (pos + total) as u64,
+                    data_start: next as u64,
                     data_len: block.data,
                     member_size,
+                    header_key,
+                    crypt,
                 }));
             }
             _ => {
                 let skip = usize::try_from(block.data)
                     .map_err(|_| ParseError::Invalid("RAR5 data size does not fit".into()))?;
-                pos = pos
-                    .checked_add(total)
-                    .and_then(|n| n.checked_add(skip))
+                pos = next
+                    .checked_add(skip)
                     .ok_or_else(|| ParseError::Invalid("RAR5 position overflows".into()))?;
             }
         }
@@ -435,26 +624,23 @@ fn vint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     None
 }
 
-/// A RAR5 file's encryption record (extra-area type 1).
-fn encrypted_record(area: &[u8]) -> bool {
+/// A RAR5 file's encryption record (extra-area type 1): its payload after the
+/// type field.
+fn crypt_record(area: &[u8]) -> Option<&[u8]> {
     let mut pos = 0usize;
     while pos < area.len() {
-        let Some(size) = vint(area, &mut pos).and_then(|size| usize::try_from(size).ok()) else {
-            return false;
-        };
+        let size = vint(area, &mut pos).and_then(|size| usize::try_from(size).ok())?;
         if size == 0 {
-            return false;
+            return None;
         }
-        let Some(end) = pos.checked_add(size).filter(|end| *end <= area.len()) else {
-            return false;
-        };
+        let end = pos.checked_add(size).filter(|end| *end <= area.len())?;
         let mut at = pos;
         if vint(area, &mut at) == Some(1) {
-            return true;
+            return area.get(at..end);
         }
         pos = end;
     }
-    false
+    None
 }
 
 /// Walk from a file data block's end to the end-of-archive block, returning
@@ -462,6 +648,7 @@ fn encrypted_record(area: &[u8]) -> bool {
 pub(crate) async fn expected_end<S: ByteSource>(
     volume: &Volume<S>,
     format: RarFormat,
+    header_key: Option<&[u8; 32]>,
     data_end: u64,
 ) -> Result<u64, OpenError> {
     let length = volume.length().map_err(OpenError::from)?;
@@ -475,18 +662,39 @@ pub(crate) async fn expected_end<S: ByteSource>(
             ));
         }
         let remaining = length - pos;
-        let want = usize::try_from(remaining.min(64)).unwrap_or(64);
-        let mut buf = vec![0u8; want];
-        volume
-            .read_at(pos, &mut buf)
-            .await
-            .map_err(OpenError::from)?;
-        let next = match format {
-            RarFormat::Rar4 => walk4_block(&buf, pos)?,
-            RarFormat::Rar5 => walk5_block(&buf, pos)?,
+        // Start small; a block bigger than the buffer (an encrypted header's
+        // IV and padding, a quick-open record, a long extra area) grows it and
+        // reads again, up to the probe cap.
+        let mut want = remaining.min(64);
+        let next = loop {
+            let mut buf = vec![0u8; usize::try_from(want).unwrap_or(END_WALK_CAP)];
+            volume
+                .read_at(pos, &mut buf)
+                .await
+                .map_err(OpenError::from)?;
+            let walked = match format {
+                RarFormat::Rar4 => walk4_block(&buf, pos)?,
+                RarFormat::Rar5 => walk5_block(&buf, pos, header_key)?,
+            };
+            let Walk::Short(needed) = walked else {
+                break walked;
+            };
+            let grown = needed
+                .unwrap_or(0)
+                .max(want.saturating_mul(2))
+                .min(remaining);
+            if grown <= want || grown > END_WALK_CAP as u64 {
+                return Err(mismatch(
+                    pos + needed.unwrap_or(want + 1),
+                    pos + want,
+                    "archive end walk is short",
+                ));
+            }
+            want = grown;
         };
         match next {
             Walk::End(end) => return Ok(end),
+            Walk::Short(_) => unreachable!("the read loop grows past a short walk"),
             Walk::Next(next) => {
                 if next <= pos || next > length {
                     return Err(mismatch(
@@ -506,7 +714,13 @@ enum Walk {
     /// The end-of-archive block, with the absolute offset just past it.
     End(u64),
     Next(u64),
+    /// The buffer ends inside the block; it needs this many bytes from the
+    /// block's start, when the framing says.
+    Short(Option<u64>),
 }
+
+/// The most the end walk reads for one block, as for a volume head.
+const END_WALK_CAP: usize = 1024 * 1024;
 
 fn walk4_block(buf: &[u8], pos: u64) -> Result<Walk, OpenError> {
     if buf.len() < 7 {
@@ -539,30 +753,32 @@ fn walk4_block(buf: &[u8], pos: u64) -> Result<Walk, OpenError> {
     Ok(Walk::Next(next))
 }
 
-fn walk5_block(buf: &[u8], pos: u64) -> Result<Walk, OpenError> {
+fn walk5_block(buf: &[u8], pos: u64, header_key: Option<&[u8; 32]>) -> Result<Walk, OpenError> {
     if buf.len() < 5 {
-        return Err(mismatch(
-            pos + 5,
-            pos + buf.len() as u64,
-            "RAR5 end walk is short",
-        ));
+        return Ok(Walk::Short(Some(5)));
     }
-    let block = match parse_block5(buf, pos) {
+    let decrypted;
+    let (bytes, on_disk) = match header_key {
+        None => (buf, None),
+        Some(key) => match decrypt_header5(buf, key)? {
+            Ok((plain, on_disk)) => {
+                decrypted = plain;
+                (decrypted.as_slice(), Some(on_disk))
+            }
+            Err(needed) => return Ok(Walk::Short(Some(needed as u64))),
+        },
+    };
+    let block = match parse_block5(bytes, pos) {
         Ok(Some(block)) => block,
-        Ok(None) => {
-            return Err(mismatch(
-                pos + 5,
-                pos + buf.len() as u64,
-                "RAR5 end walk is short",
-            ));
-        }
+        Ok(None) => return Ok(Walk::Short(None)),
         Err(error) => return Err(error.into()),
     };
+    let on_disk = on_disk.unwrap_or(block.total) as u64;
     if block.ty == 5 {
-        return Ok(Walk::End(pos + block.total as u64));
+        return Ok(Walk::End(pos + on_disk));
     }
     let mut next = pos
-        .checked_add(block.total as u64)
+        .checked_add(on_disk)
         .ok_or_else(|| invalid("RAR5 block end overflows"))?;
     if block.data != 0 {
         next = next
@@ -623,13 +839,94 @@ mod tests {
     fn compressed_and_encrypted_rar5_are_unsupported() {
         for (method, encrypted, message) in [(1, false, "compressed"), (0, true, "encrypted")] {
             let head = rar5_file_block(method, encrypted);
-            let error = parse_head(&head, RarFormat::Rar5).unwrap_err();
+            let error = parse_head(&head, RarFormat::Rar5, &Password::new(None)).unwrap_err();
             assert!(
                 error.to_string().contains(message),
                 "expected {message}, got {error}"
             );
             assert!(matches!(error, OpenError::Unsupported { .. }));
         }
+    }
+
+    fn encrypted_set(encrypt_headers: bool, data: &[u8], volumes: usize) -> Vec<Vec<u8>> {
+        nzbvfs_fixture::rar::rar5_encrypted_volumes(
+            "movie.mkv",
+            data,
+            volumes,
+            &nzbvfs_fixture::rar::Rar5Password {
+                password: "hunter2",
+                kdf_count: 3,
+                encrypt_headers,
+            },
+        )
+    }
+
+    #[test]
+    fn encrypted_rar5_without_a_password_is_unsupported() {
+        for (encrypt_headers, needle) in [
+            (true, "encrypted headers and the NZB carries no password"),
+            (false, "is encrypted and the NZB carries no password"),
+        ] {
+            let volume = encrypted_set(encrypt_headers, b"payload", 1).pop().unwrap();
+            let error = parse_head(&volume, RarFormat::Rar5, &Password::new(None)).unwrap_err();
+            assert!(error.to_string().contains(needle), "got {error}");
+            assert!(matches!(error, OpenError::Unsupported { .. }));
+        }
+    }
+
+    #[test]
+    fn a_wrong_rar5_password_is_a_distinct_invalid_error() {
+        for encrypt_headers in [true, false] {
+            let volume = encrypted_set(encrypt_headers, b"payload", 1).pop().unwrap();
+            let error =
+                parse_head(&volume, RarFormat::Rar5, &Password::new(Some("nope"))).unwrap_err();
+            assert_eq!(error, invalid("RAR5 password does not match the archive"));
+        }
+    }
+
+    #[test]
+    fn the_walker_finds_encrypted_rar5_data_and_the_volume_end() {
+        let data: Vec<u8> = (0..5000u32).map(|n| n as u8).collect();
+        for encrypt_headers in [true, false] {
+            let volume = encrypted_set(encrypt_headers, &data, 1).pop().unwrap();
+            let password = Password::new(Some("hunter2"));
+            let ParsedHead::Complete(head) =
+                parse_head(&volume, RarFormat::Rar5, &password).unwrap()
+            else {
+                panic!("a whole volume must parse");
+            };
+            assert_eq!(head.name, "movie.mkv");
+            assert_eq!(head.data_len, 5008, "padded to whole blocks");
+            assert_eq!(head.member_size, Some(data.len() as u64));
+            assert_eq!(head.header_key.is_some(), encrypt_headers);
+            let crypt = head.crypt.expect("the member is encrypted");
+            let start = head.data_start as usize;
+            let mut plain = volume[start..start + head.data_len as usize].to_vec();
+            rar5_crypt::decrypt(&crypt.key, &crypt.iv, &mut plain);
+            assert_eq!(&plain[..data.len()], data.as_slice());
+
+            let data_end = head.data_start + head.data_len;
+            let length = match parse_tail(&volume, data_end, head.header_key.as_ref()) {
+                Walk::End(end) => end,
+                _ => panic!("the end block follows the data"),
+            };
+            assert_eq!(length, volume.len() as u64);
+            // A buffer that stops inside the block asks for more, not an error.
+            let at = data_end as usize;
+            assert!(matches!(
+                walk5_block(
+                    &volume[at..volume.len() - 1],
+                    data_end,
+                    head.header_key.as_ref()
+                )
+                .unwrap(),
+                Walk::Short(_)
+            ));
+        }
+    }
+
+    fn parse_tail(volume: &[u8], at: u64, key: Option<&[u8; 32]>) -> Walk {
+        walk5_block(&volume[at as usize..], at, key).unwrap()
     }
 
     /// Rewrite a fixture RAR4 file header's method or encryption flag and fix
@@ -657,7 +954,7 @@ mod tests {
                 .pop()
                 .unwrap();
             patch_rar4(&mut volume, method, password);
-            let error = parse_head(&volume, RarFormat::Rar4).unwrap_err();
+            let error = parse_head(&volume, RarFormat::Rar4, &Password::new(None)).unwrap_err();
             assert!(
                 error.to_string().contains(message),
                 "expected {message}, got {error}"
@@ -672,7 +969,9 @@ mod tests {
         let volume = nzbvfs_fixture::rar::rar4_volumes("movie.mkv", &data, 1)
             .pop()
             .unwrap();
-        let ParsedHead::Complete(head) = parse_head(&volume, RarFormat::Rar4).unwrap() else {
+        let ParsedHead::Complete(head) =
+            parse_head(&volume, RarFormat::Rar4, &Password::new(None)).unwrap()
+        else {
             panic!("a whole volume must parse");
         };
         assert_eq!(head.name, "movie.mkv");
@@ -690,7 +989,9 @@ mod tests {
         let volume = nzbvfs_fixture::rar::rar5_volumes("movie.mkv", &data, 1)
             .pop()
             .unwrap();
-        let ParsedHead::Complete(head) = parse_head(&volume, RarFormat::Rar5).unwrap() else {
+        let ParsedHead::Complete(head) =
+            parse_head(&volume, RarFormat::Rar5, &Password::new(None)).unwrap()
+        else {
             panic!("a whole volume must parse");
         };
         assert_eq!(head.name, "movie.mkv");

@@ -323,6 +323,7 @@ fn completed_layout(size: u64) -> Layout {
                 volume: 0,
                 data_start: 0,
                 len: size,
+                iv: None,
             }],
         }],
         volumes: vec![VolumeLayout {
@@ -335,6 +336,7 @@ fn completed_layout(size: u64) -> Layout {
             }],
         }],
         parity: None,
+        crypt: None,
     }
 }
 

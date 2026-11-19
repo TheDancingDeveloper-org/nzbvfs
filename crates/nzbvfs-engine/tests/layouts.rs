@@ -269,6 +269,7 @@ async fn t9_a_short_last_volume_is_a_size_mismatch() {
             volume: 0,
             data_start: 0,
             len: 8,
+            iv: None,
         }],
     });
     assert!(matches!(
@@ -575,4 +576,123 @@ async fn hostile_ybegin_metadata_does_not_set_the_volume_length() {
     let read = member.read_at(0, &mut got).await.unwrap();
     assert_eq!(read, data.len());
     assert_eq!(got, data);
+}
+
+fn encrypted_rar5_files(data: &[u8], encrypt_headers: bool) -> Vec<(String, Vec<u8>)> {
+    nzbvfs_fixture::rar::rar5_encrypted_volumes(
+        MEDIA,
+        data,
+        3,
+        &nzbvfs_fixture::rar::Rar5Password {
+            password: "hunter2",
+            kdf_count: 4,
+            encrypt_headers,
+        },
+    )
+    .into_iter()
+    .enumerate()
+    .map(|(index, bytes)| (format!("Episode.S01E01.part{}.rar", index + 1), bytes))
+    .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_rar5_reads_byte_exact_at_any_offset() {
+    // Not a multiple of 16, so the last volume carries padding.
+    let data = media_bytes(150 * 1024 + 5);
+    for encrypt_headers in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (source, server, mut nzb) =
+            post_set(tmp.path(), encrypted_rar5_files(&data, encrypt_headers)).await;
+        nzb.password = Some("hunter2".into());
+
+        let engine = Engine::with_default_capacity(source.clone());
+        let release = engine.open("sealed", &nzb).await.unwrap();
+        let layout = release.layout().clone();
+        assert_eq!(layout.version, nzbvfs_engine::LAYOUT_VERSION);
+        assert!(layout.crypt.is_some());
+        let member = release.member(0).unwrap();
+        assert_eq!(member.size(), data.len() as u64);
+        let chunks = &member.layout().chunks;
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks.iter().all(|chunk| chunk.iv.is_some()));
+
+        let boundary = chunks[0].len as usize;
+        let size = data.len();
+        let mut reads = vec![
+            (0usize, 1usize),
+            (1, 1),
+            (15, 1),
+            (16, 1),
+            (15, 2),
+            (4096, 100),
+            (size - 1, 1),
+            (boundary - 7, 30),
+            (boundary + chunks[1].len as usize - 1, 2),
+            (size - 40, 40),
+            (0, size),
+        ];
+        reads.push((3, 70_000));
+        for (offset, len) in reads {
+            let mut got = vec![0u8; len];
+            let read = member.read_at(offset as u64, &mut got).await.unwrap();
+            assert_eq!(read, len, "read {len} at {offset}");
+            assert_eq!(got, &data[offset..offset + len], "bytes {len} at {offset}");
+        }
+
+        // A reopen needs neither NNTP for the layout nor the password.
+        let stored = Layout::from_json(&layout.to_json().unwrap()).unwrap();
+        let reopened = Engine::with_default_capacity(source)
+            .reopen("sealed-again", stored)
+            .unwrap();
+        let mut got = vec![0u8; 64];
+        reopened
+            .member(0)
+            .unwrap()
+            .read_at(boundary as u64 - 32, &mut got)
+            .await
+            .unwrap();
+        assert_eq!(got, &data[boundary - 32..boundary + 32]);
+        drop(server);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_rar5_needs_the_right_password() {
+    let data = media_bytes(40 * 1024);
+    let tmp = tempfile::tempdir().unwrap();
+    let (source, server, mut nzb) = post_set(tmp.path(), encrypted_rar5_files(&data, true)).await;
+    let engine = Engine::with_default_capacity(source);
+
+    let Err(error) = engine.open("none", &nzb).await else {
+        panic!("no password must not open");
+    };
+    assert!(matches!(error, OpenError::Unsupported { .. }), "{error}");
+    assert!(error.to_string().contains("no password"), "{error}");
+
+    nzb.password = Some("wrong".into());
+    let Err(error) = engine.open("wrong", &nzb).await else {
+        panic!("a wrong password must not open");
+    };
+    assert!(matches!(error, OpenError::InvalidLayout { .. }), "{error}");
+    assert!(
+        error.to_string().contains("password does not match"),
+        "{error}"
+    );
+    drop(server);
+}
+
+#[test]
+fn a_version_1_layout_still_loads_without_a_key() {
+    let v1 = r#"{"version":1,"container":"rar5","members":[{"name":"a.mkv","size":4,"chunks":[{"volume":0,"data_start":0,"len":4}]}],"volumes":[{"name":"a.rar","length":4,"segments":[{"message_id":"<a@b>","number":1,"encoded_bytes":10}]}]}"#;
+    let layout = Layout::from_json(v1).unwrap();
+    assert_eq!(layout.version, 1);
+    assert!(layout.crypt.is_none());
+    assert_eq!(layout.members[0].chunks[0].iv, None);
+
+    let keyed = v1.replace(
+        r#""chunks":[{"volume":0,"data_start":0,"len":4}]"#,
+        r#""chunks":[{"volume":0,"data_start":0,"len":4,"iv":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]"#,
+    );
+    let error = Layout::from_json(&keyed).unwrap_err();
+    assert!(error.to_string().contains("no key"), "{error}");
 }

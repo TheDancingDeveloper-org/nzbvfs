@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{OpenError, invalid};
 use crate::recovery::ParityLayout;
 
-pub const LAYOUT_VERSION: u32 = 1;
+/// Version 2 added [`Layout::crypt`] and [`Chunk::iv`]. A version 1 layout
+/// still loads: it can carry neither, so it describes a plain release.
+pub const LAYOUT_VERSION: u32 = 2;
 
 /// The container the member came out of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +61,15 @@ pub struct Chunk {
     pub volume: usize,
     /// Absolute offset of the member's data inside the volume.
     pub data_start: u64,
+    /// Member bytes this chunk holds. An encrypted chunk's ciphertext runs on
+    /// to the next 16-byte boundary past `len`.
     pub len: u64,
+    /// The CBC chaining value for the chunk's first block when its data is
+    /// encrypted: the first volume's record IV, then the previous volume's
+    /// last ciphertext block (RAR's CBC stream runs on across volumes).
+    /// Requires [`Layout::crypt`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iv: Option<[u8; 16]>,
 }
 
 /// One inner file, and where its bytes come from.
@@ -81,6 +91,29 @@ pub struct Layout {
     /// with no parity, which is why a reopen needs no NNTP to keep repairing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parity: Option<ParityLayout>,
+    /// The derived key for encrypted member data. Stored so a reopen needs
+    /// neither the NZB nor the password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypt: Option<Crypt>,
+}
+
+/// An encrypted release's data key, and the KDF inputs it was derived from.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Crypt {
+    /// AES-256 key.
+    pub key: [u8; 32],
+    /// Log2 of the PBKDF2 iteration count.
+    pub kdf_count: u8,
+    pub salt: [u8; 16],
+}
+
+impl std::fmt::Debug for Crypt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Crypt")
+            .field("key", &"<redacted>")
+            .field("kdf_count", &self.kdf_count)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Layout {
@@ -91,17 +124,21 @@ impl Layout {
             members: Vec::new(),
             volumes: Vec::new(),
             parity: None,
+            crypt: None,
         }
     }
 
     /// The size invariant the design requires: a member's size is exactly the
     /// sum of its chunk lengths, and every chunk lies inside its volume.
     pub fn validate(&self) -> Result<(), OpenError> {
-        if self.version != LAYOUT_VERSION {
+        if !(1..=LAYOUT_VERSION).contains(&self.version) {
             return Err(invalid(format!(
-                "layout version {} is not {LAYOUT_VERSION}",
+                "layout version {} is not 1..={LAYOUT_VERSION}",
                 self.version
             )));
+        }
+        if self.version < 2 && self.crypt.is_some() {
+            return Err(invalid("a version 1 layout cannot carry a key"));
         }
         if self.members.is_empty() {
             return Err(invalid("layout has no members"));
@@ -129,6 +166,19 @@ impl Layout {
                     .data_start
                     .checked_add(chunk.len)
                     .ok_or_else(|| invalid("chunk end overflows u64"))?;
+                let end = if chunk.iv.is_some() {
+                    if self.crypt.is_none() {
+                        return Err(invalid(format!(
+                            "member {:?} has an encrypted chunk but the layout has no key",
+                            member.name
+                        )));
+                    }
+                    end.checked_add(15)
+                        .map(|n| n & !15)
+                        .ok_or_else(|| invalid("chunk end overflows u64"))?
+                } else {
+                    end
+                };
                 if end > volume.length {
                     return Err(invalid(format!(
                         "member {:?} chunk {}..{} runs past volume {:?} ({} bytes)",
