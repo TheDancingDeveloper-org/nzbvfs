@@ -158,6 +158,15 @@ impl<S: ByteSource> Engine<S> {
         Ok(release)
     }
 
+    /// Whether this release is already open, so a caller can skip work whose
+    /// only purpose is to feed [`Engine::reopen`] a first time.
+    pub fn is_open(&self, release_id: &str) -> bool {
+        self.cache
+            .lock()
+            .map(|mut cache| cache.members.get(&(release_id.to_string(), 0)).is_some())
+            .unwrap_or(false)
+    }
+
     /// Reopen from a stored layout. This touches no article: it is the path a
     /// restart takes for a catalogue row that is already `ready`.
     ///
