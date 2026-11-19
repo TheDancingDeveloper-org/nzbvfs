@@ -1,1 +1,27 @@
 //! sqlite catalogue of titles: path, NZB, member index, state, rename map.
+//!
+//! The catalogue is the durable half of an open release. A row is one member:
+//! the NZB it came from, its index inside the release, its final size and
+//! mtime once `ready`, and the serialised [`Layout`](nzbvfs_engine::Layout)
+//! that lets a restart rebuild the member without asking NNTP anything.
+//!
+//! Directories are derived from the paths of `ready` rows. Every ancestor of
+//! every leaf is therefore listable and stat-able, including one a rename
+//! introduces after the fact. `mkdir` is the only operation that stores a
+//! directory row, because an empty directory has no leaf to derive from.
+//!
+//! Paths are stored absolute and normalised: `/`, no `.` or `..`, no repeated
+//! or trailing slashes. A path is unique in the schema (`members.path` is
+//! `UNIQUE`, `directories.path` is the primary key); the API never relies on
+//! a caller having checked first.
+
+mod catalog;
+mod error;
+mod migrate;
+mod model;
+mod path;
+
+pub use catalog::Catalog;
+pub use error::{CatalogError, Result};
+pub use migrate::SCHEMA_VERSION;
+pub use model::{DirEntry, EntryKind, Member, NewMember, Stat, State};

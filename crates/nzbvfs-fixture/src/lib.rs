@@ -33,4 +33,4 @@ pub mod yenc;
 pub use article::{Article, ArticleStore};
 pub use config::{NzbvfsConfig, ServerEndpoint, write_nzbvfs_config};
 pub use fixture::{Fixture, FixtureKind, FixtureOptions, Release, generate};
-pub use nntp::{MockNntpServer, MockServerConfig};
+pub use nntp::{MockNntpServer, MockServerConfig, RequestCounts};

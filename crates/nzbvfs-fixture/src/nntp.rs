@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -53,6 +54,41 @@ impl MockServerConfig {
     }
 }
 
+/// A cheap, thread-safe tally of what the server was asked for.
+///
+/// Tests that claim a path costs no NNTP take a snapshot, run the path, and
+/// compare. The counters live beside the accept loop, so they see every
+/// connection the client opens, not just the ones a single handler sees.
+#[derive(Clone, Debug, Default)]
+pub struct RequestCounts {
+    inner: Arc<Counters>,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    connections: AtomicU64,
+    commands: AtomicU64,
+    article_requests: AtomicU64,
+}
+
+impl RequestCounts {
+    /// Connections accepted since the server started.
+    pub fn connections(&self) -> u64 {
+        self.inner.connections.load(Ordering::Relaxed)
+    }
+
+    /// Complete command lines read since the server started.
+    pub fn commands(&self) -> u64 {
+        self.inner.commands.load(Ordering::Relaxed)
+    }
+
+    /// `BODY`, `ARTICLE`, `HEAD` and `STAT` calls: the requests that can move
+    /// an article off the server.
+    pub fn article_requests(&self) -> u64 {
+        self.inner.article_requests.load(Ordering::Relaxed)
+    }
+}
+
 /// A running mock server. Dropping it aborts the accept loop; [`stop`] waits
 /// for the task to finish.
 ///
@@ -60,6 +96,7 @@ impl MockServerConfig {
 pub struct MockNntpServer {
     addr: SocketAddr,
     task: Option<JoinHandle<()>>,
+    counts: RequestCounts,
 }
 
 impl MockNntpServer {
@@ -77,21 +114,29 @@ impl MockNntpServer {
         let listener = TcpListener::bind(addr).await?;
         let addr = listener.local_addr()?;
         let config = Arc::new(config);
+        let counts = RequestCounts::default();
+        let accept_counts = counts.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((socket, _peer)) = listener.accept().await else {
                     return;
                 };
+                accept_counts
+                    .inner
+                    .connections
+                    .fetch_add(1, Ordering::Relaxed);
                 let store = store.clone();
                 let config = config.clone();
+                let counts = accept_counts.clone();
                 tokio::spawn(async move {
-                    let _ = serve_connection(socket, store, config).await;
+                    let _ = serve_connection(socket, store, config, counts).await;
                 });
             }
         });
         Ok(MockNntpServer {
             addr,
             task: Some(task),
+            counts,
         })
     }
 
@@ -101,6 +146,11 @@ impl MockNntpServer {
 
     pub fn port(&self) -> u16 {
         self.addr.port()
+    }
+
+    /// A live tally of connections and commands this server has served.
+    pub fn request_counts(&self) -> RequestCounts {
+        self.counts.clone()
     }
 
     /// Abort the accept loop. Connections already accepted finish on their own.
@@ -124,6 +174,7 @@ async fn serve_connection(
     socket: TcpStream,
     store: ArticleStore,
     config: Arc<MockServerConfig>,
+    counts: RequestCounts,
 ) -> std::io::Result<()> {
     let (read, mut write) = socket.into_split();
     let mut lines = BufReader::new(read).lines();
@@ -136,6 +187,7 @@ async fn serve_connection(
         if line.is_empty() {
             continue;
         }
+        counts.inner.commands.fetch_add(1, Ordering::Relaxed);
         let (verb, rest) = match line.split_once(' ') {
             Some((verb, rest)) => (verb.to_ascii_uppercase(), rest.trim()),
             None => (line.to_ascii_uppercase(), ""),
@@ -183,6 +235,10 @@ async fn serve_connection(
                 format!("211 0 0 0 {group}\r\n").into_bytes()
             }
             "STAT" | "BODY" | "ARTICLE" | "HEAD" => {
+                counts
+                    .inner
+                    .article_requests
+                    .fetch_add(1, Ordering::Relaxed);
                 let message_id = rest.trim_start_matches('<').trim_end_matches('>');
                 let wanted = format!("<{message_id}>");
                 match article_for(&store, &config, &wanted) {
