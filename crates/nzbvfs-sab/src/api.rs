@@ -1,0 +1,1184 @@
+//! The SABnzbd-compatible API: request parsing, the mode handlers, and the
+//! catalogue-derived queue and history.
+//!
+//! The catalogue is the only job store. A release's rows share a `sab_nzo_id`;
+//! a `pending` row is a queue slot, a `ready` row is a completed history slot,
+//! and a `failed` row is a failed one. Nothing is held in a second in-memory
+//! table, so a restart keeps every job SAB had.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nzbvfs_catalog::{Catalog, Member, NewMember, State};
+use nzbvfs_engine::{ByteSource, Engine};
+use nzbvfs_nzb::Nzb;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+use crate::http::{Handler, Request, Response};
+use crate::{http, multipart, xml};
+
+/// The SAB version Sonarr's version regex parses. Sonarr requires >= 0.7.0 and
+/// uses the version only to gate legacy paths; 5.0.4 keeps those paths off.
+pub const VERSION: &str = "5.0.4";
+
+const MEBI: f64 = 1024.0 * 1024.0;
+const MSG_NO_VALUE: &str = "expects one parameter";
+const MSG_NOT_IMPLEMENTED: &str = "not implemented";
+const MSG_APIKEY_INCORRECT: &str = "API Key Incorrect";
+const MSG_APIKEY_REQUIRED: &str = "API Key Required";
+
+/// One SAB category. `dir` is relative to `complete_dir`; empty means the
+/// release directory sits directly under `complete_dir`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Category {
+    pub name: String,
+    pub dir: String,
+    pub pp: String,
+    pub script: String,
+    pub priority: i64,
+}
+
+impl Category {
+    pub fn new(name: impl Into<String>, dir: impl Into<String>) -> Self {
+        Category {
+            name: name.into(),
+            dir: dir.into(),
+            pp: "3".into(),
+            script: "None".into(),
+            priority: 0,
+        }
+    }
+}
+
+/// What `/health` says about the provider pool.
+#[derive(Clone, Debug)]
+pub struct PoolHealth {
+    pub servers: usize,
+    pub state: String,
+}
+
+/// What `/health` says about the decoded-segment cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheHealth {
+    pub used_bytes: u64,
+    pub budget_bytes: u64,
+}
+
+/// Everything the service needs that is not a catalogue or an engine.
+#[derive(Clone, Debug)]
+pub struct SabConfig {
+    /// The API key Sonarr sends as `apikey`. It is never logged.
+    pub api_key: String,
+    /// `misc.complete_dir`: an absolute path *on the mount*.
+    pub complete_dir: String,
+    /// The host path `/health` stats to prove the mount is there.
+    pub mount_path: PathBuf,
+    pub categories: Vec<Category>,
+    pub pool: PoolHealth,
+}
+
+impl SabConfig {
+    /// The default category, which SAB always has.
+    pub fn default_category(&self) -> Category {
+        self.categories
+            .iter()
+            .find(|category| category.name == "*")
+            .cloned()
+            .unwrap_or_else(|| Category::new("*", ""))
+    }
+
+    fn category(&self, requested: Option<&str>) -> Category {
+        let requested = requested.unwrap_or("").trim();
+        if requested.is_empty() || requested == "*" {
+            return self.default_category();
+        }
+        self.categories
+            .iter()
+            .find(|category| category.name == requested)
+            .cloned()
+            .unwrap_or_else(|| self.default_category())
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    requests: AtomicU64,
+    opens: AtomicU64,
+    failures: AtomicU64,
+    bytes_served: AtomicU64,
+}
+
+struct Inner<S: ByteSource> {
+    config: SabConfig,
+    catalog: Catalog,
+    engine: Arc<Engine<S>>,
+    paused: AtomicBool,
+    history_update: AtomicI64,
+    cache_probe: OnceLock<Arc<dyn Fn() -> CacheHealth + Send + Sync>>,
+    counters: Counters,
+}
+
+/// The API service. Cheap to clone; every clone shares one catalogue, engine
+/// and set of counters.
+pub struct SabService<S: ByteSource> {
+    inner: Arc<Inner<S>>,
+}
+
+impl<S: ByteSource> Clone for SabService<S> {
+    fn clone(&self) -> Self {
+        SabService {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<S: ByteSource + 'static> SabService<S> {
+    pub fn new(config: SabConfig, catalog: Catalog, engine: Arc<Engine<S>>) -> Self {
+        SabService {
+            inner: Arc::new(Inner {
+                config,
+                catalog,
+                engine,
+                paused: AtomicBool::new(false),
+                history_update: AtomicI64::new(1),
+                cache_probe: OnceLock::new(),
+                counters: Counters::default(),
+            }),
+        }
+    }
+
+    /// Wire the segment cache's fill into `/health`. Called before serving.
+    pub fn with_cache_probe(self, probe: Arc<dyn Fn() -> CacheHealth + Send + Sync>) -> Self {
+        let _ = self.inner.cache_probe.set(probe);
+        self
+    }
+
+    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+        http::serve(listener, self).await
+    }
+
+    async fn dispatch(&self, request: &Request) -> Response {
+        self.inner.counters.requests.fetch_add(1, Ordering::Relaxed);
+        let response = if request.path == "/health" {
+            self.health()
+        } else if request.path == "/metrics" {
+            self.metrics()
+        } else {
+            self.api(request).await
+        };
+        self.inner
+            .counters
+            .bytes_served
+            .fetch_add(response.body.len() as u64, Ordering::Relaxed);
+        response
+    }
+
+    /// Route one `api` call. Auth failures are HTTP 200 with SAB's error body:
+    /// Sonarr only reads the body, and a 4xx is reported as "unable to
+    /// connect", hiding the actual cause from TestAuthentication.
+    async fn api(&self, request: &Request) -> Response {
+        let xml_output = wants_xml(request);
+        let mode = request.param("mode").unwrap_or("");
+        if !matches!(mode, "version" | "auth") {
+            match request.param("apikey") {
+                None | Some("") => return sab_error(xml_output, MSG_APIKEY_REQUIRED),
+                Some(key) if !constant_eq(key, &self.inner.config.api_key) => {
+                    return sab_error(xml_output, MSG_APIKEY_INCORRECT);
+                }
+                Some(_) => {}
+            }
+        }
+        match self.call(mode, request).await {
+            Ok((root, data)) => respond(xml_output, root, &data),
+            Err(message) => sab_error(xml_output, &message),
+        }
+    }
+
+    async fn call(&self, mode: &str, request: &Request) -> Result<(&'static str, Value), String> {
+        match mode {
+            "version" => Ok(("version", json!(VERSION))),
+            "get_config" => Ok(("config", self.get_config())),
+            "queue" => {
+                if request.param("name") == Some("delete") {
+                    Ok(("", self.queue_delete(request)?))
+                } else {
+                    Ok(("queue", self.queue(request)))
+                }
+            }
+            "history" => {
+                if request.param("name") == Some("delete") {
+                    Ok(("", self.history_delete(request)?))
+                } else {
+                    Ok(("history", self.history(request)))
+                }
+            }
+            "addfile" => self.addfile(request).await,
+            "addurl" => self.addurl(request).await,
+            "fullstatus" => Ok(("status", self.fullstatus())),
+            "pause" => {
+                self.inner.paused.store(true, Ordering::Relaxed);
+                Ok(("", json!({"status": true})))
+            }
+            "resume" => {
+                self.inner.paused.store(false, Ordering::Relaxed);
+                Ok(("", json!({"status": true})))
+            }
+            "auth" => Ok(("auth", json!("apikey"))),
+            _ => Err(MSG_NOT_IMPLEMENTED.into()),
+        }
+    }
+
+    // ---------------------------------------------------------------- config
+
+    fn get_config(&self) -> Value {
+        let categories: Vec<Value> = self
+            .inner
+            .config
+            .categories
+            .iter()
+            .enumerate()
+            .map(|(order, category)| {
+                json!({
+                    "name": category.name,
+                    "order": order,
+                    "pp": category.pp,
+                    "script": category.script,
+                    "dir": category.dir,
+                    "newzbin": "",
+                    "priority": category.priority,
+                })
+            })
+            .collect();
+
+        json!({
+            "misc": {
+                "complete_dir": self.inner.config.complete_dir,
+                "pre_check": false,
+                // Sorting is off, so Sonarr's sorting warnings stay quiet.
+                "tv_categories": [""],
+                "enable_tv_sorting": false,
+                "movie_categories": [""],
+                "enable_movie_sorting": false,
+                "date_categories": [""],
+                "enable_date_sorting": false,
+                // "all" is the one value that never flags a retention warning.
+                "history_retention": "0",
+                "history_retention_option": "all",
+                "history_retention_number": 0,
+            },
+            "categories": categories,
+            "servers": [],
+            "sorters": [],
+        })
+    }
+
+    fn fullstatus(&self) -> Value {
+        json!({
+            "completedir": self.inner.config.complete_dir,
+            "paused": self.inner.paused.load(Ordering::Relaxed),
+            "version": VERSION,
+            "uptime": "0:00:00",
+            "speedlimit": "0",
+            "speedlimit_abs": "",
+            "have_quota": false,
+            "quota": "",
+            "left_quota": "",
+            "kbpersec": "0.00",
+            "diskspace1": "0",
+            "diskspace1_norm": "0 B",
+        })
+    }
+
+    // ----------------------------------------------------------------- queue
+
+    fn queue(&self, request: &Request) -> Value {
+        let paused = self.inner.paused.load(Ordering::Relaxed);
+        let groups = self.groups();
+        let categories = request.list("cat");
+        let categories = if categories.is_empty() {
+            request.list("category")
+        } else {
+            categories
+        };
+        let nzo_ids = request.list("nzo_ids");
+        let statuses = request.list("status");
+
+        let mut slots = Vec::new();
+        let mut total_bytes = 0u64;
+        for (nzo_id, rows) in &groups {
+            if rows.iter().all(|row| row.state != State::Pending) {
+                continue;
+            }
+            let category = rows[0].category.clone().unwrap_or_else(|| "*".into());
+            if !categories.is_empty() && !categories.iter().any(|wanted| wanted == &category) {
+                continue;
+            }
+            if !nzo_ids.is_empty() && !nzo_ids.iter().any(|wanted| wanted == nzo_id) {
+                continue;
+            }
+            let status = if paused { "Paused" } else { "Downloading" };
+            if !statuses.is_empty() && !statuses.iter().any(|wanted| wanted == status) {
+                continue;
+            }
+            let bytes = nzb_total(&rows[0]);
+            total_bytes = total_bytes.saturating_add(bytes);
+            let (release, _) = self.release_of(&rows[0]);
+            let size = megabytes(bytes);
+            let priority = priority_name();
+            slots.push(json!({
+                "status": status,
+                "index": slots.len(),
+                "timeleft": "0:00:00",
+                "mb": size,
+                "mbleft": size,
+                "filename": release,
+                "priority": priority,
+                "cat": category,
+                "percentage": "0",
+                "nzo_id": nzo_id,
+                "time_added": rows[0].mtime,
+                "script": "None",
+                "size": size_label(bytes),
+                "sizeleft": size_label(bytes),
+                "mbmissing": "0.00",
+                "unpackopts": "3",
+                "labels": [],
+                "password": "",
+            }));
+        }
+
+        let start = unsigned_param(request, "start");
+        let limit = unsigned_param(request, "limit");
+        let matched = slots.len();
+        let page: Vec<Value> = if limit == 0 {
+            slots.into_iter().skip(start).collect()
+        } else {
+            slots.into_iter().skip(start).take(limit).collect()
+        };
+        let status = if paused {
+            "Paused"
+        } else if page.is_empty() {
+            "Idle"
+        } else {
+            "Downloading"
+        };
+        json!({
+            "paused": paused,
+            "slots": page,
+            "mb": megabytes(total_bytes),
+            "mbleft": megabytes(total_bytes),
+            "noofslots": matched,
+            "noofslots_total": matched,
+            "start": start,
+            "limit": limit,
+            "finish": start.saturating_add(limit),
+            "status": status,
+            "speed": "0 B/s",
+            "kbpersec": "0.00",
+            "timeleft": "0:00:00",
+            "version": VERSION,
+        })
+    }
+
+    fn queue_delete(&self, request: &Request) -> Result<Value, String> {
+        let value = request.param("value").unwrap_or("");
+        if value.is_empty() {
+            return Err(MSG_NO_VALUE.into());
+        }
+        let wanted = if value.eq_ignore_ascii_case("all") {
+            None
+        } else {
+            Some(
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        let groups = self.groups();
+        let mut removed = Vec::new();
+        for (nzo_id, rows) in &groups {
+            if rows.iter().all(|row| row.state != State::Pending) {
+                continue;
+            }
+            if let Some(wanted) = &wanted
+                && !wanted.iter().any(|id| id == nzo_id)
+            {
+                continue;
+            }
+            if self
+                .inner
+                .catalog
+                .delete_nzo(nzo_id)
+                .map_err(|error| error.to_string())?
+                > 0
+            {
+                removed.push(nzo_id.clone());
+            }
+        }
+        self.bump_history();
+        Ok(json!({"status": !removed.is_empty(), "nzo_ids": removed}))
+    }
+
+    // --------------------------------------------------------------- history
+
+    fn history(&self, request: &Request) -> Value {
+        let current = self.inner.history_update.load(Ordering::Relaxed);
+        if request
+            .param("last_history_update")
+            .and_then(|value| value.parse::<i64>().ok())
+            == Some(current)
+        {
+            return Value::Bool(false);
+        }
+
+        let failed_only = bool_param(request, "failed_only");
+        let nzo_ids = request.list("nzo_ids");
+        let statuses = request.list("status");
+        let categories = {
+            let cat = request.list("cat");
+            if cat.is_empty() {
+                request.list("category")
+            } else {
+                cat
+            }
+        };
+        let forgotten = self.inner.catalog.forgotten_nzos().unwrap_or_default();
+
+        let mut slots = Vec::new();
+        for (nzo_id, rows) in self.groups() {
+            if forgotten.contains(&nzo_id) {
+                continue;
+            }
+            let pending = rows.iter().any(|row| row.state == State::Pending);
+            if pending {
+                continue;
+            }
+            let failed = rows.iter().all(|row| row.state == State::Failed);
+            let status = if failed { "Failed" } else { "Completed" };
+            if failed_only && !failed {
+                continue;
+            }
+            if !nzo_ids.is_empty() && !nzo_ids.iter().any(|wanted| wanted == &nzo_id) {
+                continue;
+            }
+            if !statuses.is_empty() && !statuses.iter().any(|wanted| wanted == status) {
+                continue;
+            }
+            let category = rows[0].category.clone().unwrap_or_else(|| "*".into());
+            if !categories.is_empty() && !categories.iter().any(|wanted| wanted == &category) {
+                continue;
+            }
+            let (release, storage) = self.release_of(&rows[0]);
+            let bytes = if failed {
+                nzb_total(&rows[0])
+            } else {
+                rows.iter()
+                    .filter(|row| row.state == State::Ready)
+                    .map(|row| row.size)
+                    .sum()
+            };
+            let error = if failed {
+                rows.iter()
+                    .find_map(|row| row.error.clone())
+                    .unwrap_or_else(|| "download failed".into())
+            } else {
+                String::new()
+            };
+            slots.push(json!({
+                "fail_message": error,
+                "bytes": bytes,
+                "category": category,
+                "nzb_name": format!("{release}.nzb"),
+                "download_time": 0,
+                "storage": storage,
+                "status": status,
+                "nzo_id": nzo_id,
+                "name": release,
+                "size": size_label(bytes),
+                "completed": rows.iter().map(|row| row.mtime).max().unwrap_or(0),
+                "action_line": "",
+                "script": "None",
+                "script_line": "",
+                "unpackopts": "3",
+                "pp": "3",
+            }));
+        }
+
+        let start = unsigned_param(request, "start");
+        let limit = unsigned_param(request, "limit");
+        let matched = slots.len();
+        let limit = if limit == 0 { matched.max(1) } else { limit };
+        let page: Vec<Value> = slots.into_iter().skip(start).take(limit).collect();
+        json!({
+            "slots": page,
+            "ppslots": [],
+            "noofslots": matched,
+            "last_history_update": current,
+            "version": VERSION,
+            "total_size": "0 B",
+            "month_size": "0 B",
+            "week_size": "0 B",
+            "day_size": "0 B",
+        })
+    }
+
+    fn history_delete(&self, request: &Request) -> Result<Value, String> {
+        let value = request.param("value").unwrap_or("");
+        if value.is_empty() {
+            return Err(MSG_NO_VALUE.into());
+        }
+        let archive = request.param("archive") != Some("0");
+        let groups = self.groups();
+
+        let mut targets: Vec<String> = Vec::new();
+        if value.eq_ignore_ascii_case("all")
+            || value.eq_ignore_ascii_case("failed")
+            || value.eq_ignore_ascii_case("completed")
+        {
+            let special = value.to_ascii_lowercase();
+            for (nzo_id, rows) in &groups {
+                let pending = rows.iter().any(|row| row.state == State::Pending);
+                if pending {
+                    continue;
+                }
+                let failed = rows.iter().all(|row| row.state == State::Failed);
+                let wanted = match special.as_str() {
+                    "all" => true,
+                    "failed" => failed,
+                    "completed" => !failed,
+                    _ => false,
+                };
+                if wanted {
+                    targets.push(nzo_id.clone());
+                }
+            }
+        } else {
+            targets.extend(
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string),
+            );
+        }
+
+        for nzo_id in &targets {
+            let rows = groups.get(nzo_id).cloned().unwrap_or_default();
+            let failed = !rows.is_empty() && rows.iter().all(|row| row.state == State::Failed);
+            if failed {
+                // A failed job has no published files. `archive=1` keeps its
+                // history entry hidden; `archive=0` removes the rows as well.
+                if archive {
+                    self.inner
+                        .catalog
+                        .forget_nzo(nzo_id, unix_now())
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    self.inner
+                        .catalog
+                        .delete_nzo(nzo_id)
+                        .map_err(|error| error.to_string())?;
+                }
+            } else {
+                // A completed job's members are the files Plex reads. SAB's
+                // `del_files` would delete them; the design (§3.5) keeps them,
+                // so only the history view is hidden.
+                self.inner
+                    .catalog
+                    .forget_nzo(nzo_id, unix_now())
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        self.bump_history();
+        Ok(json!({"status": true}))
+    }
+
+    // ----------------------------------------------------------------- intake
+
+    async fn addfile(&self, request: &Request) -> Result<(&'static str, Value), String> {
+        let content_type = request
+            .header("content-type")
+            .ok_or_else(|| MSG_NO_VALUE.to_string())?;
+        let parts = multipart::parse(content_type, &request.body)?;
+        let part = parts
+            .iter()
+            .find(|part| matches!(part.name.as_deref(), Some("name" | "nzbfile")))
+            .ok_or_else(|| MSG_NO_VALUE.to_string())?;
+        if part.body.is_empty() {
+            return Err("no file given".into());
+        }
+        let name = part
+            .filename
+            .as_deref()
+            .map(strip_nzb)
+            .or_else(|| request.param("nzbname").map(strip_nzb));
+        let category = request.param("cat").or_else(|| request.param("category"));
+        let nzo_id = self.enqueue(part.body.clone(), name, category)?;
+        Ok(("", json!({"status": true, "nzo_ids": [nzo_id]})))
+    }
+
+    async fn addurl(&self, request: &Request) -> Result<(&'static str, Value), String> {
+        let url = request
+            .param("name")
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| MSG_NO_VALUE.to_string())?
+            .to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("URL is not http or https".into());
+        }
+        let bytes = tokio::task::spawn_blocking(move || fetch_url(&url))
+            .await
+            .map_err(|error| error.to_string())??;
+        let fallback = request
+            .param("nzbname")
+            .map(strip_nzb)
+            .or_else(|| Some("download".into()));
+        let category = request.param("cat").or_else(|| request.param("category"));
+        let nzo_id = self.enqueue(bytes, fallback, category)?;
+        Ok(("", json!({"status": true, "nzo_ids": [nzo_id]})))
+    }
+
+    /// Store the NZB in its pending catalogue row, reserve the release
+    /// directory, and open it in the background.
+    fn enqueue(
+        &self,
+        nzb_bytes: Vec<u8>,
+        name: Option<String>,
+        category: Option<&str>,
+    ) -> Result<String, String> {
+        let nzb =
+            Nzb::parse_bytes(&nzb_bytes).map_err(|error| format!("NZB is unusable: {error}"))?;
+        let nzo_id = next_nzo_id();
+        let category = self.inner.config.category(category);
+        let base = name
+            .map(|name| sanitise_release(&name))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| derive_release_name(&nzb));
+
+        let prefix = join_path(&self.inner.config.complete_dir, &[&category.dir]);
+        let mut release = base.clone();
+        let mut suffix = 1;
+        while self
+            .inner
+            .catalog
+            .path_in_use(&join_path(&prefix, &[&release]))
+            .map_err(|error| error.to_string())?
+        {
+            release = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        let release_dir = join_path(&prefix, &[&release]);
+        let path = join_path(&release_dir, &[&format!(".nzo-{nzo_id}")]);
+        let now = unix_now();
+
+        let row = NewMember::new(path, nzb_bytes.clone(), 0, nzb.total_bytes(), now)
+            .with_sab_nzo_id(nzo_id.clone())
+            .with_category(category.name.clone());
+        let row_id = self
+            .inner
+            .catalog
+            .insert(&row)
+            .map_err(|error| error.to_string())?;
+
+        // `ByteSource::fetch` is an `async fn` in a trait, so the engine's
+        // open future is not guaranteed `Send`; drive it on a blocking thread
+        // instead of asking `tokio::spawn` to prove something it cannot.
+        let service = self.clone();
+        let nzo_for_task = nzo_id.clone();
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            handle.block_on(service.run_open(
+                nzo_for_task,
+                nzb_bytes,
+                row_id,
+                release_dir,
+                category.name,
+            ));
+        });
+        Ok(nzo_id)
+    }
+
+    async fn run_open(
+        &self,
+        nzo_id: String,
+        nzb_bytes: Vec<u8>,
+        row_id: i64,
+        release_dir: String,
+        category: String,
+    ) {
+        self.inner.counters.opens.fetch_add(1, Ordering::Relaxed);
+        let nzb = match Nzb::parse_bytes(&nzb_bytes) {
+            Ok(nzb) => nzb,
+            Err(error) => {
+                self.finish_failed(row_id, &format!("NZB is unusable: {error}"));
+                return;
+            }
+        };
+        match self.inner.engine.open(&nzo_id, &nzb).await {
+            Ok(release) => {
+                let layout = release.layout().clone();
+                if let Err(error) = self.publish(
+                    row_id,
+                    &nzo_id,
+                    &nzb_bytes,
+                    &release_dir,
+                    &category,
+                    &layout,
+                ) {
+                    self.finish_failed(row_id, &error);
+                } else {
+                    self.bump_history();
+                }
+            }
+            Err(error) => self.finish_failed(row_id, &error.to_string()),
+        }
+    }
+
+    fn publish(
+        &self,
+        row_id: i64,
+        nzo_id: &str,
+        nzb_bytes: &[u8],
+        release_dir: &str,
+        category: &str,
+        layout: &nzbvfs_engine::Layout,
+    ) -> Result<(), String> {
+        let catalog = &self.inner.catalog;
+        let Some(row) = catalog
+            .member_by_id(row_id)
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(());
+        };
+        if row.state != State::Pending {
+            return Ok(());
+        }
+        if layout.members.is_empty() {
+            return Err("release has no members".into());
+        }
+
+        // Deduplicate names inside the release, and refuse a collision with
+        // another release before any row is mutated.
+        let mut paths = Vec::with_capacity(layout.members.len());
+        let mut used = BTreeSet::new();
+        for member in &layout.members {
+            let base = sanitise_member(&member.name);
+            let mut path = join_path(release_dir, &[&base]);
+            let mut suffix = 1;
+            while !used.insert(path.clone()) {
+                path = join_path(release_dir, &[&format!("{base}.{suffix}")]);
+                suffix += 1;
+            }
+            paths.push(path);
+        }
+        for path in &paths {
+            if path != &row.path
+                && catalog
+                    .path_in_use(path)
+                    .map_err(|error| error.to_string())?
+            {
+                return Err(format!("catalogue path already exists: {path}"));
+            }
+        }
+
+        let now = unix_now();
+        let mut inserted = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            if index == 0 {
+                if &row.path != path {
+                    catalog
+                        .rename(&row.path, path)
+                        .map_err(|error| error.to_string())?;
+                }
+                catalog
+                    .mark_ready(row.id, layout, now)
+                    .map_err(|error| error.to_string())?;
+            } else {
+                let member = NewMember::new(path.clone(), nzb_bytes.to_vec(), index as u32, 0, now)
+                    .with_sab_nzo_id(nzo_id.to_string())
+                    .with_category(category.to_string());
+                let id = match catalog.insert(&member) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        for id in inserted {
+                            let _ = catalog.delete_member(id);
+                        }
+                        return Err(error.to_string());
+                    }
+                };
+                inserted.push(id);
+                if let Err(error) = catalog.mark_ready(id, layout, now) {
+                    for id in inserted {
+                        let _ = catalog.delete_member(id);
+                    }
+                    return Err(error.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_failed(&self, row_id: i64, message: &str) {
+        // A queue delete may have removed the row while the open ran; that is
+        // a cancellation, not a failure to report.
+        if self.inner.catalog.mark_failed(row_id, message).is_ok() {
+            self.inner.counters.failures.fetch_add(1, Ordering::Relaxed);
+            self.bump_history();
+        }
+    }
+
+    // ------------------------------------------------------------ health/metrics
+
+    fn health(&self) -> Response {
+        let mounted = std::fs::metadata(&self.inner.config.mount_path)
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false);
+        let cache = self
+            .inner
+            .cache_probe
+            .get()
+            .map(|probe| probe())
+            .unwrap_or_default();
+        let body = json!({
+            "status": if mounted { "ok" } else { "degraded" },
+            "pool": {
+                "state": self.inner.config.pool.state,
+                "servers": self.inner.config.pool.servers,
+            },
+            "mount": {
+                "path": self.inner.config.mount_path.display().to_string(),
+                "mounted": mounted,
+            },
+            "cache": {
+                "used_bytes": cache.used_bytes,
+                "budget_bytes": cache.budget_bytes,
+                "open_members": self.inner.engine.cached_members(),
+                "max_open": self.inner.engine.max_open(),
+            },
+        });
+        Response::json(if mounted { 200 } else { 503 }, &body)
+    }
+
+    fn metrics(&self) -> Response {
+        let counters = &self.inner.counters;
+        let body = format!(
+            "# HELP nzbvfs_sab_requests_total HTTP requests handled by the SAB API.\n\
+             # TYPE nzbvfs_sab_requests_total counter\n\
+             nzbvfs_sab_requests_total {}\n\
+             # HELP nzbvfs_sab_opens_total Background release opens started.\n\
+             # TYPE nzbvfs_sab_opens_total counter\n\
+             nzbvfs_sab_opens_total {}\n\
+             # HELP nzbvfs_sab_failures_total Release opens that failed.\n\
+             # TYPE nzbvfs_sab_failures_total counter\n\
+             nzbvfs_sab_failures_total {}\n\
+             # HELP nzbvfs_sab_bytes_served_total Response bytes written to clients.\n\
+             # TYPE nzbvfs_sab_bytes_served_total counter\n\
+             nzbvfs_sab_bytes_served_total {}\n",
+            counters.requests.load(Ordering::Relaxed),
+            counters.opens.load(Ordering::Relaxed),
+            counters.failures.load(Ordering::Relaxed),
+            counters.bytes_served.load(Ordering::Relaxed),
+        );
+        Response::new(200, "text/plain; version=0.0.4", body)
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    fn groups(&self) -> BTreeMap<String, Vec<Member>> {
+        let mut groups: BTreeMap<String, Vec<Member>> = BTreeMap::new();
+        for member in self.inner.catalog.members_with_nzo().unwrap_or_default() {
+            if let Some(nzo_id) = &member.sab_nzo_id {
+                groups.entry(nzo_id.clone()).or_default().push(member);
+            }
+        }
+        for rows in groups.values_mut() {
+            rows.sort_by_key(|row| (row.member_index, row.id));
+        }
+        groups
+    }
+
+    /// The release name and its storage directory. Both come from the stored
+    /// path, so they follow a rename Sonarr makes after the download completes.
+    fn release_of(&self, row: &Member) -> (String, String) {
+        let base = join_path(
+            &self.inner.config.complete_dir,
+            &[&self.inner.config.category(row.category.as_deref()).dir],
+        );
+        let prefix = if base == "/" {
+            "/".to_string()
+        } else {
+            format!("{base}/")
+        };
+        if let Some(rest) = row.path.strip_prefix(&prefix)
+            && let Some((release, _)) = rest.split_once('/')
+            && !release.is_empty()
+        {
+            return (release.to_string(), format!("{prefix}{release}"));
+        }
+        let storage = parent_path(&row.path).unwrap_or_else(|| "/".into());
+        let release = name_of(&storage).unwrap_or("download").to_string();
+        (release, storage)
+    }
+
+    fn bump_history(&self) {
+        self.inner.history_update.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl<S: ByteSource + 'static> Handler for SabService<S> {
+    fn handle<'a>(
+        &'a self,
+        request: Request,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + 'a>> {
+        Box::pin(async move { self.dispatch(&request).await })
+    }
+}
+
+fn respond(xml_output: bool, root: &str, data: &Value) -> Response {
+    if xml_output {
+        let root = if root.is_empty() { "result" } else { root };
+        Response::new(200, "text/xml", xml::render(root, data))
+    } else if root.is_empty() {
+        Response::json(200, data)
+    } else {
+        let mut map = serde_json::Map::new();
+        map.insert(root.to_string(), data.clone());
+        Response::json(200, &Value::Object(map))
+    }
+}
+
+fn sab_error(xml_output: bool, message: &str) -> Response {
+    respond(xml_output, "", &json!({"status": false, "error": message}))
+}
+
+fn wants_xml(request: &Request) -> bool {
+    match request.param("output") {
+        Some("xml") => true,
+        Some(_) => false,
+        // SAB 5 defaults to JSON. The legacy default is XML, and a caller that
+        // says it wants JSON gets JSON.
+        None => !request
+            .header("accept")
+            .is_some_and(|value| value.contains("application/json")),
+    }
+}
+
+fn constant_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+fn fetch_url(url: &str) -> Result<Vec<u8>, String> {
+    let mut response = ureq::get(url).call().map_err(|error| error.to_string())?;
+    response
+        .body_mut()
+        .with_config()
+        .limit(http::MAX_BODY as u64)
+        .read_to_vec()
+        .map_err(|error| error.to_string())
+}
+
+fn nzb_total(row: &Member) -> u64 {
+    Nzb::parse_bytes(&row.nzb_blob)
+        .map(|nzb| nzb.total_bytes())
+        .unwrap_or(row.size)
+}
+
+fn next_nzo_id() -> String {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("SABnzbd_nzo_{nanos:032x}{sequence:04x}")
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn unsigned_param(request: &Request, name: &str) -> usize {
+    request
+        .param(name)
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn bool_param(request: &Request, name: &str) -> bool {
+    matches!(
+        request.param(name).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn priority_name() -> &'static str {
+    // Sonarr only needs a value from its priority enum, and it sends -100
+    // ("Default") on addfile; `Normal` is the faithful queue rendering of it.
+    "Normal"
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{:.2}", bytes as f64 / MEBI)
+}
+
+fn size_label(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / MEBI)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Join a stored absolute path with relative components, dropping empty and
+/// leading components and never emitting a duplicate slash.
+fn join_path(base: &str, parts: &[&str]) -> String {
+    let mut out = String::from(base.trim_end_matches('/'));
+    if out.is_empty() {
+        out.push('/');
+    }
+    for part in parts {
+        for component in part.split('/') {
+            if component.is_empty() || component == "." {
+                continue;
+            }
+            let component = if component == ".." { "__" } else { component };
+            if out.ends_with('/') {
+                out.push_str(component);
+            } else {
+                out.push('/');
+                out.push_str(component);
+            }
+        }
+    }
+    out
+}
+
+fn parent_path(path: &str) -> Option<String> {
+    let path = path.trim_end_matches('/');
+    let index = path.rfind('/')?;
+    if index == 0 {
+        Some("/".into())
+    } else {
+        Some(path[..index].to_string())
+    }
+}
+
+fn name_of(path: &str) -> Option<&str> {
+    let path = path.trim_end_matches('/');
+    path.rsplit('/').next().filter(|name| !name.is_empty())
+}
+
+fn sanitise_release(name: &str) -> String {
+    let name = strip_nzb(name);
+    let cleaned: String = name
+        .chars()
+        .map(|character| match character {
+            '/' | '\\' | '\0' => '_',
+            other => other,
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        "release".into()
+    } else {
+        cleaned
+    }
+}
+
+fn strip_nzb(name: &str) -> String {
+    let name = name.trim();
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".nzb") {
+        name[..name.len() - 4].to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn sanitise_member(name: &str) -> String {
+    let mut parts = Vec::new();
+    for component in name.split('/') {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        let component = if component == ".." { "__" } else { component };
+        parts.push(component.replace(['\\', '\0'], "_"));
+    }
+    if parts.is_empty() {
+        "member".into()
+    } else {
+        parts.join("/")
+    }
+}
+
+fn derive_release_name(nzb: &Nzb) -> String {
+    nzb.files
+        .first()
+        .map(|file| {
+            let subject = file.subject.split(" yEnc").next().unwrap_or(&file.subject);
+            sanitise_release(subject.trim())
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "release".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_join_without_double_slashes() {
+        assert_eq!(
+            join_path("/complete", &["tv", "Release", "a.mkv"]),
+            "/complete/tv/Release/a.mkv"
+        );
+        assert_eq!(
+            join_path("/complete/", &["", "Release"]),
+            "/complete/Release"
+        );
+        assert_eq!(join_path("/", &["a"]), "/a");
+    }
+
+    #[test]
+    fn member_names_cannot_escape_the_release_directory() {
+        assert_eq!(sanitise_member("../etc/passwd"), "__/etc/passwd");
+        assert_eq!(sanitise_member("Subs/a.srt"), "Subs/a.srt");
+        assert_eq!(sanitise_member(""), "member");
+    }
+
+    #[test]
+    fn release_names_lose_the_nzb_suffix_and_separators() {
+        assert_eq!(sanitise_release("Some.Release.nzb"), "Some.Release");
+        assert_eq!(sanitise_release("a/b"), "a_b");
+    }
+
+    #[test]
+    fn api_keys_compare_without_short_circuiting_on_content() {
+        assert!(constant_eq("abc", "abc"));
+        assert!(!constant_eq("abc", "abd"));
+        assert!(!constant_eq("abc", "ab"));
+    }
+}

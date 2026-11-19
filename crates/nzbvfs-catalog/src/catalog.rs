@@ -1,6 +1,6 @@
 //! The catalogue connection and its operations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -484,6 +484,103 @@ impl Catalog {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Every member of one nzo, in member order. Pending, ready and failed rows
+    /// are all returned; the SAB API derives its queue and history from them.
+    pub fn members_for_nzo(&self, nzo_id: &str) -> Result<Vec<Member>> {
+        let connection = self.lock()?;
+        let sql = format!(
+            "SELECT {MEMBER_COLUMNS} FROM members
+             WHERE sab_nzo_id = ?1 ORDER BY member_index, id"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([nzo_id], raw_member)?;
+        rows.map(|row| build_member(row?)).collect()
+    }
+
+    /// Every nzo-labelled member, in insertion order.
+    pub fn members_with_nzo(&self) -> Result<Vec<Member>> {
+        let connection = self.lock()?;
+        let sql = format!(
+            "SELECT {MEMBER_COLUMNS} FROM members
+             WHERE sab_nzo_id IS NOT NULL ORDER BY id"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([], raw_member)?;
+        rows.map(|row| build_member(row?)).collect()
+    }
+
+    /// Remove every row of one nzo. Returns how many rows went.
+    pub fn delete_nzo(&self, nzo_id: &str) -> Result<usize> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute("DELETE FROM members WHERE sab_nzo_id = ?1", [nzo_id])?;
+        tx.execute("DELETE FROM sab_forgotten WHERE nzo_id = ?1", [nzo_id])?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Remove one member by id. Used to roll back a partially published nzo.
+    pub fn delete_member(&self, id: i64) -> Result<()> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute("DELETE FROM members WHERE id = ?1", [id])?;
+        if removed == 0 {
+            return Err(CatalogError::NotFound(format!("member id {id}")));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Hide a finished nzo from the SAB history without touching its rows. The
+    /// published members stay visible, which is what Sonarr's import expects.
+    pub fn forget_nzo(&self, nzo_id: &str, at: i64) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO sab_forgotten (nzo_id, forgotten_at) VALUES (?1, ?2)
+             ON CONFLICT(nzo_id) DO UPDATE SET forgotten_at = excluded.forgotten_at",
+            params![nzo_id, at],
+        )?;
+        Ok(())
+    }
+
+    /// The nzos a history delete has hidden.
+    pub fn forgotten_nzos(&self) -> Result<BTreeSet<String>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare("SELECT nzo_id FROM sab_forgotten")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    /// Whether a member row or an explicit directory equals or lies under
+    /// `path`. `insert` is the authority; this only picks a free release name.
+    pub fn path_in_use(&self, path: &str) -> Result<bool> {
+        let path = normalize(path)?;
+        let connection = self.lock()?;
+        let subtree = like_subtree(&path);
+        let member: bool = connection.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM members WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'
+            )",
+            params![path, subtree],
+            |row| row.get(0),
+        )?;
+        if member {
+            return Ok(true);
+        }
+        let dir: bool = connection.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM directories WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'
+            )",
+            params![path, subtree],
+            |row| row.get(0),
+        )?;
+        Ok(dir)
     }
 }
 

@@ -5,9 +5,12 @@ use rusqlite::Connection;
 use crate::error::{CatalogError, Result};
 
 /// The schema this binary writes and understands.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
-const MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("../migrations/0001_initial.sql"))];
+const MIGRATIONS: &[(u32, &str)] = &[
+    (1, include_str!("../migrations/0001_initial.sql")),
+    (2, include_str!("../migrations/0002_sab.sql")),
+];
 
 pub(crate) fn apply(conn: &mut Connection) -> Result<u32> {
     conn.execute_batch(

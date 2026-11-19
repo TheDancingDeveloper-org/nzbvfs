@@ -2219,6 +2219,7 @@ dependencies = [
  "nzbvfs-catalog",
  "nzbvfs-engine",
  "nzbvfs-fuse",
+ "nzbvfs-sab",
  "serde",
  "serde_json",
  "tokio",
@@ -2328,6 +2329,18 @@ dependencies = [
 [[package]]
 name = "nzbvfs-sab"
 version = "0.1.0"
+dependencies = [
+ "atlas",
+ "nzbvfs-article",
+ "nzbvfs-catalog",
+ "nzbvfs-engine",
+ "nzbvfs-fixture",
+ "nzbvfs-nzb",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "ureq",
+]
 
 [[package]]
 name = "objc2"
