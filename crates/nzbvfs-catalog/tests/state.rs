@@ -163,3 +163,118 @@ fn a_layout_with_too_few_members_is_refused() {
         State::Pending
     );
 }
+
+fn release_layout(sizes: &[u64]) -> Layout {
+    Layout {
+        version: nzbvfs_engine::LAYOUT_VERSION,
+        container: Container::Plain,
+        members: sizes
+            .iter()
+            .enumerate()
+            .map(|(index, size)| MemberLayout {
+                name: format!("member{index}.mkv"),
+                size: *size,
+                chunks: vec![Chunk {
+                    volume: index,
+                    data_start: 0,
+                    len: *size,
+                }],
+            })
+            .collect(),
+        volumes: sizes
+            .iter()
+            .enumerate()
+            .map(|(index, size)| VolumeLayout {
+                name: format!("member{index}.mkv"),
+                length: *size,
+                segments: vec![nzbvfs_engine::SegmentRef {
+                    message_id: format!("<member{index}@nzbvfs.invalid>"),
+                    number: 1,
+                    encoded_bytes: (*size).max(1),
+                }],
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn publish_release_moves_every_member_at_once() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let id = catalog
+        .insert(
+            &NewMember::new("/tv/rel/.nzo-1", b"nzb".to_vec(), 0, 0, 100)
+                .with_sab_nzo_id("1".to_string())
+                .with_category("tv".to_string()),
+        )
+        .unwrap();
+    let layout = release_layout(&[10, 20, 30]);
+    let paths = vec![
+        "/tv/rel/member0.mkv".to_string(),
+        "/tv/rel/member1.mkv".to_string(),
+        "/tv/rel/member2.mkv".to_string(),
+    ];
+
+    catalog
+        .publish_release(
+            id,
+            nzbvfs_catalog::ReleaseOrigin {
+                nzo_id: "1",
+                nzb_blob: b"nzb",
+                category: "tv",
+            },
+            &paths,
+            &layout,
+            200,
+        )
+        .unwrap();
+
+    let rows = catalog.members_for_nzo("1").unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row.state == State::Ready));
+    assert!(rows.iter().all(|row| row.mtime == 200));
+    let mut sizes: Vec<u64> = rows.iter().map(|row| row.size).collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, vec![10, 20, 30]);
+    assert!(catalog.member("/tv/rel/.nzo-1").unwrap().is_none());
+}
+
+#[test]
+fn a_failed_publish_rolls_the_whole_release_back() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let id = catalog
+        .insert(
+            &NewMember::new("/tv/rel/.nzo-1", b"nzb".to_vec(), 0, 0, 100)
+                .with_sab_nzo_id("1".to_string())
+                .with_category("tv".to_string()),
+        )
+        .unwrap();
+    // Two paths, one layout member: the second insert cannot resolve a size,
+    // so the transaction must roll back the rename and the first ready row.
+    let layout = release_layout(&[10]);
+    let paths = vec![
+        "/tv/rel/member0.mkv".to_string(),
+        "/tv/rel/member1.mkv".to_string(),
+    ];
+
+    let error = catalog
+        .publish_release(
+            id,
+            nzbvfs_catalog::ReleaseOrigin {
+                nzo_id: "1",
+                nzb_blob: b"nzb",
+                category: "tv",
+            },
+            &paths,
+            &layout,
+            200,
+        )
+        .unwrap_err();
+    assert!(matches!(error, CatalogError::Corrupt(_)), "{error:?}");
+
+    let row = catalog.member_by_id(id).unwrap().unwrap();
+    assert_eq!(row.state, State::Pending);
+    assert_eq!(row.path, "/tv/rel/.nzo-1");
+    assert!(row.layout_json.is_none());
+    assert_eq!(catalog.members_for_nzo("1").unwrap().len(), 1);
+    assert!(catalog.member("/tv/rel/member0.mkv").unwrap().is_none());
+}

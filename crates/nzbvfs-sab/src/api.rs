@@ -789,39 +789,23 @@ impl<S: ByteSource + 'static> SabService<S> {
         }
 
         let now = unix_now();
-        let mut inserted = Vec::new();
-        for (index, path) in paths.iter().enumerate() {
-            if index == 0 {
-                if &row.path != path {
-                    catalog
-                        .rename(&row.path, path)
-                        .map_err(|error| error.to_string())?;
-                }
-                catalog
-                    .mark_ready(row.id, layout, now)
-                    .map_err(|error| error.to_string())?;
-            } else {
-                let member = NewMember::new(path.clone(), nzb_bytes.to_vec(), index as u32, 0, now)
-                    .with_sab_nzo_id(nzo_id.to_string())
-                    .with_category(category.to_string());
-                let id = match catalog.insert(&member) {
-                    Ok(id) => id,
-                    Err(error) => {
-                        for id in inserted {
-                            let _ = catalog.delete_member(id);
-                        }
-                        return Err(error.to_string());
-                    }
-                };
-                inserted.push(id);
-                if let Err(error) = catalog.mark_ready(id, layout, now) {
-                    for id in inserted {
-                        let _ = catalog.delete_member(id);
-                    }
-                    return Err(error.to_string());
-                }
-            }
-        }
+        // One transaction for the whole release: either every member becomes
+        // ready at the same instant or none of them moves. History therefore
+        // can never show half a release, and a failure leaves the row pending
+        // for `finish_failed`.
+        catalog
+            .publish_release(
+                row.id,
+                nzbvfs_catalog::ReleaseOrigin {
+                    nzo_id,
+                    nzb_blob: nzb_bytes,
+                    category,
+                },
+                &paths,
+                layout,
+                now,
+            )
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
