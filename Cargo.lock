@@ -2242,6 +2242,12 @@ version = "0.1.0"
 [[package]]
 name = "nzbvfs-nzb"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "nzbvfs-fixture",
+ "quick-xml",
+ "tempfile",
+]
 
 [[package]]
 name = "nzbvfs-sab"
