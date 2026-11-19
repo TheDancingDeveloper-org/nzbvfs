@@ -6,15 +6,54 @@ the POC overview §6–7; this page is the operator-facing half.
 
 ## The layout rule
 
-The SAB `complete_dir`, `sonarr-nzb`'s root folder and Plex's library must all
-be **the same mount**: `/mnt/data3/TV3/nzbvfs` on the host, `/mnt/TV3/nzbvfs`
-inside the nzbvfs container and `/mnt/vfs` inside `sonarr-nzb`. Import is then
-a rename inside one filesystem, so Sonarr never copies a release and Plex
+Three paths name the same FUSE mount, and nothing else may sit between them:
+
+| Where | Path |
+| --- | --- |
+| Node B host (compose bind source, Plex bind source) | `/mnt/4tnvme/nzbvfs/mnt` |
+| inside `nzbvfs` and `sonarr-nzb` | `/mnt/nzbvfs` |
+| Plex, `sonarrv4` (the disk instance) | `/mnt/nzbvfs` |
+
+`cache/` and `state/` sit *beside* `mnt/`, not inside it
+(`/mnt/4tnvme/nzbvfs/{mnt,cache,state}`): mounting the FUSE filesystem over the
+parent would hide `catalogue.sqlite` and make the mount recursive. Import is
+then a rename inside one filesystem, so Sonarr never copies a release and Plex
 never waits for one.
 
 Anything that breaks that — a second root, a hardlink import, a bind mount of a
 subdirectory under a different parent — turns every import back into a full
 copy. Keep the three paths on one mount.
+
+## Catalogue paths are mount-relative
+
+The filesystem serves the mount root as `/`, and `readdir`/`lookup` answer
+against catalogue paths directly. A row therefore never carries the host mount
+prefix: a completed release is stored at `/complete/tv/<release>/<file>`, not
+`/mnt/nzbvfs/complete/tv/<release>/<file>`.
+
+The SAB side still reports `storage` and `outputPath` as absolute
+`/mnt/nzbvfs/...`, because that is the path `sonarr-nzb` opens. It converts on
+the way out; the catalogue stays relative.
+
+Rows written before this rule (and any catalogue moved under a different mount)
+are repaired once at startup: `rebind_mount_prefix` strips the configured
+`NZBVFS_MOUNT` from every member and directory in one transaction, and is a
+no-op on a catalogue that is already relative. If a member is missing from
+Sonarr's view, check `stat` and `readdir` on the mount before suspecting
+Sonarr — a prefixed row is invisible to both.
+
+## statfs reports the cache, not the mount
+
+`*arr` refuse a grab whose destination reports no free space ("Importing after
+download will exceed available disk space"). The mount holds no bytes of its
+own — import is a rename — so `statfs` reports the filesystem that actually
+grows: the decoded-segment cache directory (`NZBVFS_CACHE`), or the
+catalogue's directory when no cache is configured. On this deployment that is
+the `4tnvme` array, which is also where `state/` lives.
+
+A path that cannot be measured reports zeros rather than a guess. If Sonarr
+starts refusing every release again, `df -h /mnt/nzbvfs` from inside
+`sonarr-nzb` is the first check: real numbers mean the mount is healthy.
 
 ## The *arr write probe
 
@@ -30,37 +69,65 @@ writable. Without it the apps report the folder as "not writable by user
 ## Start order
 
 1. The nzbvfs stack (`personal/nzbvfs` in the ops repo) comes up first: it
-   creates the FUSE mount at `/mnt/data3/TV3/nzbvfs` and serves the SAB API on
+   creates the FUSE mount at `/mnt/4tnvme/nzbvfs/mnt` and serves the SAB API on
    `192.168.1.75:8085`.
 2. `sonarr-nzb` (`apps/personal-arr/sonarr-nzb.yaml`) comes second. It mounts
    the catalogue with `mountPropagation: HostToContainer`, so it must be
    scheduled after the mount exists; it retries a missing path on its own.
 3. Plex needs one restart after the mount appears, because its bind of
-   `/mnt/data3/TV3` was created before the submount existed.
+   `/mnt/4tnvme/nzbvfs/mnt` was created before the submount existed.
 
-The stack must not be started on a host whose `/mnt/data3/TV3/nzbvfs` is some
-other filesystem (an rclone or network mount). The container mounts FUSE on
-that path, and docker will refuse the bind or, worse, hide the other tree.
+### Deploying is a two-step job
+
+Recreating the `nzbvfs` container drops its FUSE session but leaves the host
+mountpoint registered, and the *new* container cannot bind
+`stat /mnt/4tnvme/nzbvfs/mnt: transport endpoint is not connected`. Komodo
+reports `Compose Up` failed and leaves the old container running.
+
+Clear it before deploying, as uid 1000 on Node B (no sudo needed):
+
+```sh
+ssh winrarhost 'fusermount3 -uz /mnt/4tnvme/nzbvfs/mnt'
+```
+
+Then deploy the stack. After the container is healthy, restart `sonarr-nzb`
+and Plex so they pick up the new session; a pod that held the dead connection
+reports `Socket not connected` on every path under the mount until it is
+restarted.
+
+The manual clear is a workaround for a missing Komodo `pre_deploy` hook (#36).
+
+The stack must not point at a host path that is some other filesystem (an
+rclone or network mount). The container mounts FUSE on that path, and docker
+will refuse the bind or, worse, hide the other tree.
 
 ## Verification
 
 ```sh
 # the mount is the nzbvfs FUSE filesystem, not a stale one
-ssh winrarhost 'mount | grep /mnt/data3/TV3/nzbvfs'
+ssh winrarhost 'mount | grep /mnt/4tnvme/nzbvfs/mnt'
+
+# real free space, not zeros
+ssh winrarhost 'df -h /mnt/4tnvme/nzbvfs/mnt'
 
 # the API answers
 curl -s http://192.168.1.75:8085/health
 curl -s 'http://192.168.1.75:8085/api?mode=version&output=json'
 
 # the catalogue is visible from the Sonarr side
-kubectl -n personal-arr exec deploy/sonarr-nzb -- ls /mnt/vfs/complete
+kubectl -n personal-arr exec deploy/sonarr-nzb -- ls /mnt/nzbvfs/complete/tv
+
+# Sonarr agrees the root folder is usable and has space
+kubectl -n personal-arr exec deploy/sonarr-nzb -- \
+  curl -s -H "X-Api-Key: $KEY" http://127.0.0.1:8989/api/v3/rootfolder
 
 # Plex sees the same tree, as its own uid
-docker exec -u abc plex ls /mnt/TV3/nzbvfs
+docker exec -u abc plex ls /mnt/nzbvfs
 ```
 
-`/metrics` reports repair and read counters; see the N11 section of the design
-for what each counter means.
+`/metrics` reports repair and SAB counters; see the N11 section of the design
+for what each repair counter means. Article-fetch and cache counters are not
+exposed yet (#35).
 
 ## Rollback
 
@@ -68,7 +135,8 @@ for what each counter means.
    next start clears the stale mount by itself.
 2. Scale `sonarr-nzb` to zero so it stops holding config SQLite and the mount.
 3. Restart Plex again so its view falls back to the plain directory.
-4. Nothing in `/mnt/data3/TV3/nzbvfs` is data of record: the catalogue is
+4. Nothing under `/mnt/4tnvme/nzbvfs/mnt` is data of record: that path is
+   the mount, empty once the filesystem is gone. The catalogue is
    `/mnt/4tnvme/nzbvfs/state/catalogue.sqlite` and the decoded cache is
    `/mnt/4tnvme/nzbvfs/cache`. Both survive a stack stop.
 
@@ -76,8 +144,11 @@ for what each counter means.
 
 | Symptom | Cause | Action |
 | --- | --- | --- |
-| `mount path … is not a directory`, container restarts | a previous container was killed and left a stale FUSE mount | the current image clears it on start; if an older image is deployed, `fusermount3 -uz /mnt/data3/TV3/nzbvfs` as uid 1000 |
-| `stat /mnt/data3/TV3/nzbvfs: permission denied` at start | another FUSE mount owned by a different uid occupies the path | unmount it as its owner, then start the stack |
+| `mount path … is not a directory`, container restarts | a previous container was killed and left a stale FUSE mount | clear it on the host before deploying: `fusermount3 -uz /mnt/4tnvme/nzbvfs/mnt` as uid 1000. The binary clears it on start, but docker must be able to `stat` the path first |
+| `stat /mnt/4tnvme/nzbvfs/mnt: permission denied` at start | another FUSE mount owned by a different uid occupies the path, or a previous attempt left a half-created tree owned by root | unmount it as its owner, then start the stack |
+| `Compose Up` fails with `transport endpoint is not connected` | the mountpoint from the previous container is still registered | `fusermount3 -uz /mnt/4tnvme/nzbvfs/mnt` before deploying; see "Deploying is a two-step job" |
+| a pod sees `Socket not connected` under `/mnt/nzbvfs` | the pod held the old FUSE session across a container recreate | `kubectl -n personal-arr rollout restart deploy/sonarr-nzb`, restart Plex |
+| Sonarr: "No files found are eligible for import" | catalogue rows carry the host mount prefix, or the pod is on a dead session | check `ls /mnt/nzbvfs/complete/tv` from the pod; a prefixed catalogue is repaired at startup, a dead session by a restart |
 | Sonarr "import failed", destination on a different device | the layout rule above is broken | point the root folder at the mount |
 | Plex shows an empty `nzbvfs/` | Plex started before the mount | restart Plex |
 | `arr-sync: SONARR_…_API_KEY is required` | the stack environment has no key for that Sonarr | copy the key from the instance's `config.xml` into the stack environment |
