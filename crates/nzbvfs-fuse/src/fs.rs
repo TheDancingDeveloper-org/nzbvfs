@@ -273,14 +273,20 @@ impl<S: ByteSource> FuseFs<S> {
             })?
             .ok_or(libc::EIO)?;
         let release_id = row.sab_nzo_id.clone().unwrap_or_else(|| row.path.clone());
-        let release = self.engine.reopen(&release_id, layout).map_err(|error| {
-            log::debug!(
-                "nzbvfs: open {} release={}: reopen failed: {error}",
-                row.path,
-                release_id
-            );
-            libc::EIO
-        })?;
+        // A stored layout carries no key: an encrypted release is unlocked
+        // from the password in the NZB blob the same row already holds.
+        let password = nzbvfs_engine::nzb_password(&row.nzb_blob);
+        let release = self
+            .engine
+            .reopen(&release_id, layout, password.as_deref())
+            .map_err(|error| {
+                log::debug!(
+                    "nzbvfs: open {} release={}: reopen failed: {error}",
+                    row.path,
+                    release_id
+                );
+                libc::EIO
+            })?;
         let index = usize::try_from(row.member_index).map_err(|_| libc::EIO)?;
         let member = release.member(index).cloned().ok_or(libc::EIO)?;
         let handle = OpenHandle {

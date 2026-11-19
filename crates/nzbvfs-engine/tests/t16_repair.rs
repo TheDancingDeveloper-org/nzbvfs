@@ -477,7 +477,9 @@ async fn a_reopened_layout_keeps_usable_recovery_without_nntp() {
         8,
         RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink)),
     );
-    let reopened = reopened_engine.reopen("reopen-again", layout).unwrap();
+    let reopened = reopened_engine
+        .reopen("reopen-again", layout, None)
+        .unwrap();
     assert_eq!(fetches.load(Ordering::Relaxed), 0, "reopen fetches nothing");
     assert_eq!(
         reopened

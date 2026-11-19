@@ -49,6 +49,9 @@ pub(crate) struct FileCrypt {
     pub kdf_count: u8,
     pub salt: [u8; 16],
     pub iv: [u8; 16],
+    /// The record's 8-byte password check, when it carries one. Public header
+    /// data: kept so a stored layout can prove a re-derived key still matches.
+    pub check: Option<[u8; 8]>,
 }
 
 impl std::fmt::Debug for FileCrypt {
@@ -424,10 +427,21 @@ fn crypt_fields(bytes: &[u8], with_iv: bool, what: &str) -> Result<CryptFields, 
 /// Derive the key for `fields` and refuse a password the header's check value
 /// rejects.
 fn key_for(fields: &CryptFields, password: &Password) -> Result<Option<[u8; 32]>, ParseError> {
-    let Some(keys) = password.keys(&fields.salt, fields.kdf_count) else {
+    if !password.is_set() {
         return Ok(None);
-    };
-    if fields.check.is_some_and(|check| check != keys.check) {
+    }
+    let keys = password
+        .keys(&fields.salt, fields.kdf_count)
+        .ok_or_else(|| {
+            ParseError::Invalid(format!(
+                "RAR5 asks for 2^{} KDF iterations",
+                fields.kdf_count
+            ))
+        })?;
+    if fields
+        .check
+        .is_some_and(|check| !rar5_crypt::check_matches(&check, &keys.check))
+    {
         return Err(ParseError::Invalid(
             "RAR5 password does not match the archive".into(),
         ));
@@ -554,6 +568,7 @@ fn parse5_inner(head: &[u8], password: &Password) -> Result<ParsedHead, ParseErr
                             kdf_count: fields.kdf_count,
                             salt: fields.salt,
                             iv: fields.iv.unwrap_or_default(),
+                            check: fields.check,
                         })
                     }
                 };

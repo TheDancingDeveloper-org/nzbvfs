@@ -8,11 +8,14 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{OpenError, invalid};
+use crate::rar5_crypt;
 use crate::recovery::ParityLayout;
 
-/// Version 2 added [`Layout::crypt`] and [`Chunk::iv`]. A version 1 layout
-/// still loads: it can carry neither, so it describes a plain release.
-pub const LAYOUT_VERSION: u32 = 2;
+/// Version 2 added [`Layout::crypt`] and [`Chunk::iv`]; version 3 stopped
+/// storing the derived key with them. Older layouts still load: a version 1
+/// layout describes a plain release, and a version 2 one has its key ignored
+/// and re-derived by [`Layout::unlock`].
+pub const LAYOUT_VERSION: u32 = 3;
 
 /// The container the member came out of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,26 +94,45 @@ pub struct Layout {
     /// with no parity, which is why a reopen needs no NNTP to keep repairing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parity: Option<ParityLayout>,
-    /// The derived key for encrypted member data. Stored so a reopen needs
-    /// neither the NZB nor the password.
+    /// How an encrypted release's member data is keyed. Stored as the KDF
+    /// inputs only: the key is derived in memory by [`Layout::unlock`], so a
+    /// reopen needs no NNTP and no typed password, and nothing secret is kept
+    /// at rest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crypt: Option<Crypt>,
 }
 
-/// An encrypted release's data key, and the KDF inputs it was derived from.
+/// An encrypted release's KDF inputs, and the key they derive once the layout
+/// is unlocked.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Crypt {
-    /// AES-256 key.
-    pub key: [u8; 32],
+    /// AES-256 key. Derived at open and again by [`Layout::unlock`] on a
+    /// reopen, so it is never written to the catalogue.
+    #[serde(skip)]
+    pub key: Option<[u8; 32]>,
     /// Log2 of the PBKDF2 iteration count.
     pub kdf_count: u8,
     pub salt: [u8; 16],
+    /// The archive's public password-check value, when its header carried
+    /// one. It is not key material — every copy of the archive shows it — and
+    /// it lets a reopen refuse a key that no longer matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<[u8; 8]>,
+}
+
+/// The archive password a stored NZB carries, if any. A ready catalogue row
+/// keeps both its layout and the NZB it was opened from, so an encrypted
+/// release is unlocked from here rather than from a key kept at rest.
+pub fn nzb_password(nzb_blob: &[u8]) -> Option<String> {
+    nzbvfs_nzb::Nzb::parse_bytes(nzb_blob)
+        .ok()
+        .and_then(|nzb| nzb.password().map(str::to_string))
 }
 
 impl std::fmt::Debug for Crypt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Crypt")
-            .field("key", &"<redacted>")
+            .field("key", &self.key.map(|_| "<redacted>"))
             .field("kdf_count", &self.kdf_count)
             .finish_non_exhaustive()
     }
@@ -197,6 +219,46 @@ impl Layout {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// The AES key, once the layout is unlocked. `None` for a plain release
+    /// and for an encrypted one that has not been unlocked yet.
+    pub fn key(&self) -> Option<[u8; 32]> {
+        self.crypt.as_ref().and_then(|crypt| crypt.key)
+    }
+
+    /// Derive the AES key for an encrypted layout from the archive password,
+    /// refusing one the stored check value rejects.
+    ///
+    /// The key is held only in memory: a stored layout carries the KDF inputs
+    /// and the public check value, never the key itself. Unlocking twice is a
+    /// no-op, so a caller may pass a layout that is already open.
+    pub fn unlock(&mut self, password: Option<&str>) -> Result<(), OpenError> {
+        let Some(crypt) = self.crypt.as_mut() else {
+            return Ok(());
+        };
+        if crypt.key.is_some() {
+            return Ok(());
+        }
+        let Some(password) = password else {
+            return Err(invalid(
+                "encrypted release has no password: the NZB carries no <meta type=\"password\">",
+            ));
+        };
+        let keys = rar5_crypt::derive(password, &crypt.salt, crypt.kdf_count).ok_or_else(|| {
+            invalid(format!(
+                "RAR5 asks for 2^{} KDF iterations",
+                crypt.kdf_count
+            ))
+        })?;
+        if crypt
+            .check
+            .is_some_and(|check| !rar5_crypt::check_matches(&check, &keys.check))
+        {
+            return Err(invalid("RAR5 password does not match the archive"));
+        }
+        crypt.key = Some(keys.key);
         Ok(())
     }
 

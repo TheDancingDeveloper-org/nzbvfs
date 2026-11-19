@@ -172,7 +172,7 @@ fn reopen_member_in_fresh_process_helper() {
 
     let engine = Engine::with_default_capacity(source(port));
     let release = engine
-        .reopen("release", layout)
+        .reopen("release", layout, None)
         .expect("rebuild from layout");
     let member = release
         .member(row.member_index as usize)

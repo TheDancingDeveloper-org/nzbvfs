@@ -101,12 +101,17 @@ nothing to configure.
   a seek costs the same as on a plain release.
 - RAR4 encryption and compressed members stay unsupported.
 
-The stored layout (format version 2) carries the derived AES key, so a restart
-reopens the release without the NZB or the password. This adds no exposure:
-the catalogue already stores the NZB, which holds the password in plain text,
-and the catalogue file is `0600`. Treat a catalogue backup as secret: it holds
-each encrypted release's derived AES key (and, in the stored NZB, its
-password). Layouts written by older builds (version 1) still load.
+The stored layout (format version 3) keeps only the KDF inputs — the salt and
+the iteration count — plus the archive's public password-check value. It never
+holds the derived key. A restart re-derives the key from the password in the
+stored NZB, once per release: the catalogue row keeps both halves, so a reopen
+needs no NNTP and nothing typed in. A wrong or missing password is refused
+against the check value rather than served as garbage.
+
+The stored NZB still carries the password in plain text and the catalogue file
+is `0600`, so treat a catalogue backup as secret. Layouts written by older
+builds still load: a version 1 layout describes a plain release, and a version
+2 layout has the key it stored ignored and re-derived the same way.
 
 ## Secrets
 
