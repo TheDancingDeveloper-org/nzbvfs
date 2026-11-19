@@ -56,10 +56,12 @@ async fn a_failed_cache_write_serves_from_memory_and_counts_it() {
 
     let second = fetcher.get(&message_id, SizeHint::default()).await.unwrap();
     assert_eq!(second.data, first.data, "still no panic, still serving");
+    // The store is broken, but the fetcher's in-memory hot set still holds
+    // the segment, so a repeat read does not go back to the source.
     assert_eq!(
         fetcher.source().calls.load(Ordering::Relaxed),
-        2,
-        "a broken cache degrades to fetching every time"
+        1,
+        "a broken store still serves repeat reads from the hot set"
     );
 
     // A read-only tree must not panic reads either.
@@ -90,10 +92,14 @@ fn a_zero_budget_store_never_panics_and_holds_nothing() {
     }
     // Eviction runs on the background evictor, so wait for it to settle.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline && !(cache.used_bytes() == 0 && cache.stats().evictions == 5) {
+    while Instant::now() < deadline && cache.used_bytes() != 0 {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(cache.used_bytes(), 0);
     assert!(cache.get(&id).is_none());
-    assert_eq!(cache.stats().evictions, 5);
+    // All five puts hit one key. Writes are fast now (no fsync), so several
+    // can overwrite the row before the evictor wakes; how many evictions that
+    // takes is timing, not behaviour.
+    let evictions = cache.stats().evictions;
+    assert!((1..=5).contains(&evictions), "evictions = {evictions}");
 }
