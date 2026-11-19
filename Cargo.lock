@@ -2215,6 +2215,17 @@ dependencies = [
 [[package]]
 name = "nzbvfs-cache"
 version = "0.1.0"
+dependencies = [
+ "atlas",
+ "bytes",
+ "crc32fast",
+ "nzbvfs-article",
+ "nzbvfs-fixture",
+ "rusqlite",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "nzbvfs-catalog"

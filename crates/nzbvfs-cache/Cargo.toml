@@ -7,3 +7,15 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+bytes = "1"
+crc32fast = "1"
+nzbvfs-article.workspace = true
+rusqlite = { version = "0.40", features = ["bundled"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+atlas.workspace = true
+nzbvfs-fixture.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

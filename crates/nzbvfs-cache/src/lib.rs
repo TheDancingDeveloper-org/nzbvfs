@@ -1,1 +1,29 @@
 //! Durable decoded-segment cache: budgeted LRU keyed by message-id hash.
+//!
+//! One decoded article per file at `cache/<xx>/<hash>`, with a small header
+//! that carries the message-id, its member extents and checksums. The LRU
+//! index is sqlite, so re-opening the cache after a restart keeps both the
+//! entries and their recency order. Eviction runs when bytes are written,
+//! never when they are read; a failed cache write degrades to serving from
+//! memory.
+//!
+//! [`Fetcher`] combines the store with an
+//! [`ArticleSource`](nzbvfs_article::ArticleSource): it reads through the
+//! cache, deduplicates concurrent requests for one message-id, and writes
+//! what it fetched. [`Readahead`] is the scheduler the engine drives with a
+//! flat, member-ordered list of segment spans.
+
+mod error;
+mod fetcher;
+mod key;
+mod readahead;
+mod stats;
+mod store;
+
+pub use error::CacheError;
+pub use fetcher::{Fetcher, FetcherMetrics};
+pub use readahead::{
+    READAHEAD_MAX_BYTES, READAHEAD_MIN_BYTES, Readahead, ReadaheadPlan, SegmentSpan,
+};
+pub use stats::CacheStats;
+pub use store::{CacheConfig, SegmentCache};
