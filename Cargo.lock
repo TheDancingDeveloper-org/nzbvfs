@@ -1218,6 +1218,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuser"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb29a3ae32279fe3e79a958fe01899f5fb23eadccee919cf88e145b54ed9367"
+dependencies = [
+ "libc",
+ "log",
+ "memchr",
+ "nix 0.29.0",
+ "page_size",
+ "smallvec",
+ "zerocopy",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2275,6 +2290,19 @@ dependencies = [
 [[package]]
 name = "nzbvfs-fuse"
 version = "0.1.0"
+dependencies = [
+ "atlas",
+ "fuser",
+ "libc",
+ "log",
+ "nzbvfs-article",
+ "nzbvfs-catalog",
+ "nzbvfs-engine",
+ "nzbvfs-fixture",
+ "nzbvfs-nzb",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "nzbvfs-nzb"
@@ -2413,6 +2441,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2fbd56f7631767e61784dc43f8580f403f4475bd4aaa4da003e6295e1bab4a7e"
 dependencies = [
  "stable_deref_trait",
+]
+
+[[package]]
+name = "page_size"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30d5b2194ed13191c1999ae0704b7839fb18384fa22e49b57eeaa97d79ce40da"
+dependencies = [
+ "libc",
+ "winapi",
 ]
 
 [[package]]

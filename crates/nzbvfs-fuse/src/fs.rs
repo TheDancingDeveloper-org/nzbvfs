@@ -1,0 +1,780 @@
+//! The `fuser::Filesystem` implementation over the catalogue.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use fuser::{
+    FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+};
+use nzbvfs_catalog::{Catalog, CatalogError, EntryKind, Stat, State};
+use nzbvfs_engine::{ArticleError, ByteSource, Engine, Member as EngineMember, ReadError};
+
+use crate::mount::MountConfig;
+
+/// Attribute and directory-entry cache lifetime. One second keeps `ls` cheap
+/// without hiding a rename for long; the stored mtime itself never changes.
+pub const TTL: Duration = Duration::from_secs(1);
+
+const ROOT_INO: u64 = 1;
+const FILE_MODE: u16 = 0o644;
+const DIR_MODE: u16 = 0o755;
+const BLOCK_SIZE: u32 = 4096;
+/// One FUSE read is at most this many bytes. The kernel's own read requests
+/// are much smaller; the cap only stops a malformed request from allocating
+/// without bound.
+const MAX_READ: u32 = 16 * 1024 * 1024;
+
+struct OpenHandle<S: ByteSource> {
+    member: Arc<EngineMember<S>>,
+    release_id: String,
+    size: u64,
+    mtime: i64,
+}
+
+/// Read-error mapping and the one-shot `EAGAIN` for a timed-out release/offset.
+#[derive(Default)]
+struct TimeoutGate {
+    seen: HashSet<(String, u64)>,
+}
+
+impl TimeoutGate {
+    fn errno(&mut self, release_id: &str, offset: u64, error: &ReadError) -> i32 {
+        match error {
+            ReadError::Article(ArticleError::Missing { .. }) => libc::EIO,
+            ReadError::Article(ArticleError::Timeout) => {
+                if self.seen.insert((release_id.to_string(), offset)) {
+                    libc::EAGAIN
+                } else {
+                    libc::EIO
+                }
+            }
+            ReadError::OutOfRange { .. } => libc::EINVAL,
+            ReadError::Article(_) | ReadError::InvalidLayout { .. } => libc::EIO,
+        }
+    }
+}
+
+/// Stable inode assignment for this mount. Inodes are derived from the path
+/// (so the same catalogue row gets the same inode across mounts); collisions
+/// are probed forward. A rename moves the existing assignment to the new path.
+#[derive(Default)]
+struct Inodes {
+    by_path: HashMap<String, u64>,
+    by_ino: HashMap<u64, String>,
+}
+
+impl Inodes {
+    fn new() -> Self {
+        let mut inodes = Inodes::default();
+        inodes.by_path.insert("/".into(), ROOT_INO);
+        inodes.by_ino.insert(ROOT_INO, "/".into());
+        inodes
+    }
+
+    fn ino(&mut self, path: &str) -> u64 {
+        if let Some(&ino) = self.by_path.get(path) {
+            return ino;
+        }
+        if path == "/" {
+            return ROOT_INO;
+        }
+        let mut candidate = path_hash(path);
+        while self.by_ino.contains_key(&candidate) {
+            candidate = candidate.wrapping_add(1);
+            if candidate <= ROOT_INO {
+                candidate = ROOT_INO + 1;
+            }
+        }
+        self.by_path.insert(path.to_string(), candidate);
+        self.by_ino.insert(candidate, path.to_string());
+        candidate
+    }
+
+    fn path(&self, ino: u64) -> Option<&str> {
+        self.by_ino.get(&ino).map(String::as_str)
+    }
+
+    fn remap_subtree(&mut self, from: &str, to: &str) {
+        let moves: Vec<(String, u64)> = self
+            .by_path
+            .iter()
+            .filter(|(path, _)| within(path, from))
+            .map(|(path, ino)| (path.clone(), *ino))
+            .collect();
+        for (old, ino) in moves {
+            self.by_path.remove(&old);
+            self.by_ino.remove(&ino);
+            let new = if old == from {
+                to.to_string()
+            } else {
+                format!("{to}{}", &old[from.len()..])
+            };
+            self.by_path.insert(new.clone(), ino);
+            self.by_ino.insert(ino, new);
+        }
+    }
+
+    fn remove_subtree(&mut self, path: &str) {
+        let removed: Vec<(String, u64)> = self
+            .by_path
+            .iter()
+            .filter(|(current, _)| within(current, path))
+            .map(|(current, ino)| (current.clone(), *ino))
+            .collect();
+        for (current, ino) in removed {
+            self.by_path.remove(&current);
+            self.by_ino.remove(&ino);
+        }
+    }
+}
+
+/// Read-only catalogue filesystem.
+///
+/// Construct it with [`FuseFs::new`] and hand it to `fuser::mount2` or, as
+/// [`mount`](crate::mount) does, to a `Session` so signals can unmount it.
+pub struct FuseFs<S: ByteSource> {
+    catalog: Catalog,
+    engine: Arc<Engine<S>>,
+    config: MountConfig,
+    runtime: tokio::runtime::Handle,
+    handles: HashMap<u64, OpenHandle<S>>,
+    next_fh: u64,
+    inodes: Inodes,
+    timeouts: TimeoutGate,
+}
+
+impl<S: ByteSource> FuseFs<S> {
+    /// Build the filesystem. `runtime` drives `Engine::read_at`; the caller
+    /// keeps its runtime alive for the life of the mount. FUSE callbacks run on
+    /// the session thread, never inside an async task, so blocking on the
+    /// handle is safe.
+    pub fn new(
+        catalog: Catalog,
+        engine: Arc<Engine<S>>,
+        config: MountConfig,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        FuseFs {
+            catalog,
+            engine,
+            config,
+            runtime,
+            handles: HashMap::new(),
+            next_fh: 1,
+            inodes: Inodes::new(),
+            timeouts: TimeoutGate::default(),
+        }
+    }
+
+    fn child_path(&self, parent: u64, name: &OsStr) -> Result<String, i32> {
+        let parent = self.inodes.path(parent).ok_or(libc::ENOENT)?;
+        let name = name.to_str().ok_or(libc::EINVAL)?;
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(libc::EINVAL);
+        }
+        if parent == "/" {
+            Ok(format!("/{name}"))
+        } else {
+            Ok(format!("{parent}/{name}"))
+        }
+    }
+
+    fn attr(&mut self, stat: &Stat) -> FileAttr {
+        let ino = self.inodes.ino(&stat.path);
+        attr_from_stat(stat, ino, &self.config)
+    }
+
+    fn attr_for_path(&mut self, path: &str) -> Result<FileAttr, i32> {
+        let stat = self
+            .catalog
+            .stat(path)
+            .map_err(|error| catalog_errno(&error))?
+            .ok_or(libc::ENOENT)?;
+        Ok(self.attr(&stat))
+    }
+
+    fn open_member(&self, path: &str) -> Result<OpenHandle<S>, i32> {
+        let row = self
+            .catalog
+            .member(path)
+            .map_err(|error| catalog_errno(&error))?
+            .ok_or(libc::ENOENT)?;
+        if row.state != State::Ready {
+            return Err(libc::ENOENT);
+        }
+        let layout = row
+            .layout()
+            .map_err(|error| {
+                log::debug!(
+                    "nzbvfs: open {}: stored layout is unreadable: {error}",
+                    row.path
+                );
+                libc::EIO
+            })?
+            .ok_or(libc::EIO)?;
+        let release_id = row.sab_nzo_id.clone().unwrap_or_else(|| row.path.clone());
+        let release = self.engine.reopen(&release_id, layout).map_err(|error| {
+            log::debug!(
+                "nzbvfs: open {} release={}: reopen failed: {error}",
+                row.path,
+                release_id
+            );
+            libc::EIO
+        })?;
+        let index = usize::try_from(row.member_index).map_err(|_| libc::EIO)?;
+        let member = release.member(index).cloned().ok_or(libc::EIO)?;
+        let handle = OpenHandle {
+            member,
+            release_id,
+            size: row.size,
+            mtime: row.mtime,
+        };
+        Ok(handle)
+    }
+}
+
+impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
+    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let path = match self.child_path(parent, name) {
+            Ok(path) => path,
+            Err(errno) => return reply.error(errno),
+        };
+        let stat = match self.catalog.stat(&path) {
+            Ok(Some(stat)) => stat,
+            Ok(None) => return reply.error(libc::ENOENT),
+            Err(error) => return reply.error(catalog_errno(&error)),
+        };
+        let attr = self.attr(&stat);
+        reply.entry(&TTL, &attr, 0);
+    }
+
+    fn getattr(&mut self, _req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
+        if let Some(fh) = fh
+            && let Some(handle) = self.handles.get(&fh)
+        {
+            reply.attr(&TTL, &open_handle_attr(handle, ino, &self.config));
+            return;
+        }
+        let path = match self.inodes.path(ino) {
+            Some(path) => path.to_string(),
+            None => return reply.error(libc::ENOENT),
+        };
+        match self.attr_for_path(&path) {
+            Ok(attr) => reply.attr(&TTL, &attr),
+            Err(errno) => reply.error(errno),
+        }
+    }
+
+    fn readdir(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        mut reply: ReplyDirectory,
+    ) {
+        let path = match self.inodes.path(ino) {
+            Some(path) => path.to_string(),
+            None => return reply.error(libc::ENOENT),
+        };
+        let entries = match self.catalog.list_dir(&path) {
+            Ok(Some(entries)) => entries,
+            Ok(None) => return reply.error(libc::ENOTDIR),
+            Err(error) => return reply.error(catalog_errno(&error)),
+        };
+        let parent_path = match parent_of(&path) {
+            Some(parent) => parent.to_string(),
+            None => path.clone(),
+        };
+        let parent_ino = self.inodes.ino(&parent_path);
+
+        let mut all = Vec::with_capacity(entries.len() + 2);
+        all.push((".".to_string(), ino, FileType::Directory));
+        all.push(("..".to_string(), parent_ino, FileType::Directory));
+        for entry in entries {
+            let kind = match entry.kind {
+                EntryKind::File => FileType::RegularFile,
+                EntryKind::Dir => FileType::Directory,
+            };
+            let entry_ino = self.inodes.ino(&entry.path);
+            all.push((entry.name, entry_ino, kind));
+        }
+
+        let start = usize::try_from(offset).unwrap_or(0);
+        for (index, (name, entry_ino, kind)) in all.iter().enumerate().skip(start) {
+            let next = i64::try_from(index + 1).unwrap_or(i64::MAX);
+            if reply.add(*entry_ino, next, *kind, name) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
+    fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+        if flags & libc::O_ACCMODE != libc::O_RDONLY {
+            return reply.error(libc::EROFS);
+        }
+        let path = match self.inodes.path(ino) {
+            Some(path) => path.to_string(),
+            None => return reply.error(libc::ENOENT),
+        };
+        match self.open_member(&path) {
+            Ok(handle) => {
+                let fh = self.next_fh;
+                self.next_fh = self.next_fh.wrapping_add(1).max(1);
+                self.handles.insert(fh, handle);
+                reply.opened(fh, 0);
+            }
+            Err(errno) => reply.error(errno),
+        }
+    }
+
+    fn read(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        fh: u64,
+        offset: i64,
+        size: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyData,
+    ) {
+        let Some(handle) = self.handles.get(&fh) else {
+            log::debug!("nzbvfs: read fh={fh} offset={offset}: unknown handle");
+            return reply.error(libc::EBADF);
+        };
+        let member = handle.member.clone();
+        let release_id = handle.release_id.clone();
+        let offset = match u64::try_from(offset) {
+            Ok(offset) => offset,
+            Err(_) => {
+                log::debug!("nzbvfs: read release={release_id} offset={offset}: negative offset");
+                return reply.error(libc::EINVAL);
+            }
+        };
+        if size > MAX_READ {
+            log::debug!(
+                "nzbvfs: read release={release_id} offset={offset} len={size}: request too large"
+            );
+            return reply.error(libc::EINVAL);
+        }
+        let mut buf = vec![0u8; size as usize];
+        let outcome = self.runtime.block_on(async {
+            match tokio::time::timeout(self.config.read_timeout, member.read_at(offset, &mut buf))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(ReadError::Article(ArticleError::Timeout)),
+            }
+        });
+
+        match outcome {
+            Ok(read) => reply.data(&buf[..read]),
+            Err(error) => {
+                log::debug!(
+                    "nzbvfs: read release={release_id} offset={offset} len={size} failed: {error}"
+                );
+                let errno = self.timeouts.errno(&release_id, offset, &error);
+                reply.error(errno);
+            }
+        }
+    }
+
+    fn release(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        fh: u64,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.handles.remove(&fh);
+        reply.ok();
+    }
+
+    fn rename(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        _flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        let from = match self.child_path(parent, name) {
+            Ok(path) => path,
+            Err(errno) => return reply.error(errno),
+        };
+        // The kernel returns EXDEV before FUSE for a destination on another
+        // mount. If a destination inode is not one this mount handed out, it is
+        // outside the mount as far as we can tell: refuse it the same way.
+        let Some(new_parent_path) = self.inodes.path(newparent).map(str::to_string) else {
+            return reply.error(libc::EXDEV);
+        };
+        let to = match self.child_path(newparent, newname) {
+            Ok(path) => path,
+            Err(errno) => return reply.error(errno),
+        };
+        if !new_parent_path.starts_with('/') || to == "/" {
+            return reply.error(libc::EXDEV);
+        }
+        match self.catalog.rename(&from, &to) {
+            Ok(()) => {
+                self.inodes.remap_subtree(&from, &to);
+                reply.ok();
+            }
+            Err(error) => reply.error(catalog_errno(&error)),
+        }
+    }
+
+    fn mkdir(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let path = match self.child_path(parent, name) {
+            Ok(path) => path,
+            Err(errno) => return reply.error(errno),
+        };
+        let now = unix_now();
+        if let Err(error) = self.catalog.mkdir(&path, now) {
+            return reply.error(catalog_errno(&error));
+        }
+        match self.attr_for_path(&path) {
+            Ok(attr) => reply.entry(&TTL, &attr, 0),
+            Err(errno) => reply.error(errno),
+        }
+    }
+
+    fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let path = match self.child_path(parent, name) {
+            Ok(path) => path,
+            Err(errno) => return reply.error(errno),
+        };
+        match self.catalog.unlink(&path) {
+            Ok(()) => {
+                self.inodes.remove_subtree(&path);
+                reply.ok();
+            }
+            Err(error) => reply.error(catalog_errno(&error)),
+        }
+    }
+
+    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let path = match self.child_path(parent, name) {
+            Ok(path) => path,
+            Err(errno) => return reply.error(errno),
+        };
+        match self.catalog.rmdir(&path) {
+            Ok(()) => {
+                self.inodes.remove_subtree(&path);
+                reply.ok();
+            }
+            Err(error) => reply.error(catalog_errno(&error)),
+        }
+    }
+
+    fn write(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        _fh: u64,
+        _offset: i64,
+        _data: &[u8],
+        _write_flags: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyWrite,
+    ) {
+        reply.error(libc::EROFS);
+    }
+
+    fn create(
+        &mut self,
+        _req: &Request<'_>,
+        _parent: u64,
+        _name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _flags: i32,
+        reply: ReplyCreate,
+    ) {
+        reply.error(libc::EROFS);
+    }
+
+    fn setattr(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        _mode: Option<u32>,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+        _size: Option<u64>,
+        _atime: Option<fuser::TimeOrNow>,
+        _mtime: Option<fuser::TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        _fh: Option<u64>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<u32>,
+        reply: ReplyAttr,
+    ) {
+        reply.error(libc::EROFS);
+    }
+
+    fn access(&mut self, _req: &Request<'_>, ino: u64, mask: i32, reply: ReplyEmpty) {
+        if mask & libc::W_OK != 0 {
+            return reply.error(libc::EROFS);
+        }
+        if self.inodes.path(ino).is_none() {
+            return reply.error(libc::ENOENT);
+        }
+        reply.ok();
+    }
+
+    fn flush(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        _fh: u64,
+        _lock_owner: u64,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
+    }
+
+    fn fsync(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        _fh: u64,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
+    }
+
+    fn opendir(&mut self, _req: &Request<'_>, _ino: u64, _flags: i32, reply: ReplyOpen) {
+        reply.opened(0, 0);
+    }
+
+    fn releasedir(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        _fh: u64,
+        _flags: i32,
+        reply: ReplyEmpty,
+    ) {
+        reply.ok();
+    }
+
+    fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
+        reply.statfs(0, 0, 0, 0, 0, BLOCK_SIZE, 255, BLOCK_SIZE);
+    }
+
+    fn link(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        _newparent: u64,
+        _newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        reply.error(libc::EROFS);
+    }
+
+    fn symlink(
+        &mut self,
+        _req: &Request<'_>,
+        _parent: u64,
+        _link_name: &OsStr,
+        _target: &std::path::Path,
+        reply: ReplyEntry,
+    ) {
+        reply.error(libc::EROFS);
+    }
+
+    fn mknod(
+        &mut self,
+        _req: &Request<'_>,
+        _parent: u64,
+        _name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _rdev: u32,
+        reply: ReplyEntry,
+    ) {
+        reply.error(libc::EROFS);
+    }
+}
+
+fn attr_from_stat(stat: &Stat, ino: u64, config: &MountConfig) -> FileAttr {
+    let (kind, perm) = match stat.kind {
+        EntryKind::File => (FileType::RegularFile, FILE_MODE),
+        EntryKind::Dir => (FileType::Directory, DIR_MODE),
+    };
+    let mtime = system_time(stat.mtime);
+    FileAttr {
+        ino,
+        size: stat.size,
+        blocks: stat.size.div_ceil(512),
+        atime: mtime,
+        mtime,
+        ctime: mtime,
+        crtime: mtime,
+        kind,
+        perm,
+        nlink: if kind == FileType::Directory { 2 } else { 1 },
+        uid: config.uid,
+        gid: config.gid,
+        rdev: 0,
+        blksize: BLOCK_SIZE,
+        flags: 0,
+    }
+}
+
+fn open_handle_attr<S: ByteSource>(
+    handle: &OpenHandle<S>,
+    ino: u64,
+    config: &MountConfig,
+) -> FileAttr {
+    attr_from_stat(
+        &Stat {
+            path: String::new(),
+            kind: EntryKind::File,
+            size: handle.size,
+            mtime: handle.mtime,
+        },
+        ino,
+        config,
+    )
+}
+
+fn system_time(mtime: i64) -> SystemTime {
+    let seconds = u64::try_from(mtime).unwrap_or(0);
+    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn parent_of(path: &str) -> Option<&str> {
+    if path == "/" {
+        return None;
+    }
+    match path.rfind('/') {
+        Some(0) => Some("/"),
+        Some(index) => Some(&path[..index]),
+        None => None,
+    }
+}
+
+fn within(path: &str, directory: &str) -> bool {
+    if directory == "/" {
+        return path.starts_with('/');
+    }
+    if path == directory {
+        return true;
+    }
+    path.starts_with(directory) && path.as_bytes().get(directory.len()) == Some(&b'/')
+}
+
+fn path_hash(path: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in path.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if hash <= ROOT_INO {
+        hash + ROOT_INO + 1
+    } else {
+        hash
+    }
+}
+
+fn catalog_errno(error: &CatalogError) -> i32 {
+    match error {
+        CatalogError::NotFound(_) => libc::ENOENT,
+        CatalogError::AlreadyExists(_) => libc::EEXIST,
+        CatalogError::NotADirectory(_) => libc::ENOTDIR,
+        CatalogError::IsADirectory(_) => libc::EISDIR,
+        CatalogError::NotEmpty(_) => libc::ENOTEMPTY,
+        CatalogError::InvalidPath(_) => libc::EINVAL,
+        CatalogError::InvalidTransition { .. } => libc::EINVAL,
+        CatalogError::Sqlite(_)
+        | CatalogError::Poisoned
+        | CatalogError::Layout(_)
+        | CatalogError::Corrupt(_)
+        | CatalogError::SchemaTooNew { .. } => libc::EIO,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inodes_are_stable_and_renames_move_them() {
+        let mut inodes = Inodes::new();
+        let first = inodes.ino("/complete/tv/Show/ep.mkv");
+        assert_eq!(first, inodes.ino("/complete/tv/Show/ep.mkv"));
+        assert_eq!(inodes.path(first), Some("/complete/tv/Show/ep.mkv"));
+
+        inodes.remap_subtree("/complete/tv/Show", "/complete/tv/Other");
+        assert_eq!(inodes.path(first), Some("/complete/tv/Other/ep.mkv"));
+        assert_eq!(inodes.ino("/complete/tv/Other/ep.mkv"), first);
+    }
+
+    #[test]
+    fn read_errors_map_per_the_design() {
+        let mut gate = TimeoutGate::default();
+        let timeout = ReadError::Article(ArticleError::Timeout);
+        assert_eq!(gate.errno("release", 10, &timeout), libc::EAGAIN);
+        assert_eq!(gate.errno("release", 10, &timeout), libc::EIO);
+        assert_eq!(gate.errno("release", 20, &timeout), libc::EAGAIN);
+        assert_eq!(
+            gate.errno(
+                "release",
+                10,
+                &ReadError::Article(ArticleError::Missing { tried: Vec::new() })
+            ),
+            libc::EIO
+        );
+        assert_eq!(
+            gate.errno(
+                "release",
+                10,
+                &ReadError::OutOfRange {
+                    offset: 10,
+                    len: 1,
+                    size: 10
+                }
+            ),
+            libc::EINVAL
+        );
+    }
+
+    #[test]
+    fn within_respects_component_boundaries() {
+        assert!(within("/tv/Show/ep.mkv", "/tv"));
+        assert!(within("/tv", "/tv"));
+        assert!(!within("/tvx/ep.mkv", "/tv"));
+    }
+}
