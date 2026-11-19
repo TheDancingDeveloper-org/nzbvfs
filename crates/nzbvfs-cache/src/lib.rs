@@ -3,9 +3,9 @@
 //! One decoded article per file at `cache/<xx>/<hash>`, with a small header
 //! that carries the message-id, its member extents and checksums. The LRU
 //! index is sqlite, so re-opening the cache after a restart keeps both the
-//! entries and their recency order. Eviction runs when bytes are written,
-//! never when they are read; a failed cache write degrades to serving from
-//! memory.
+//! entries and their recency order. A write that leaves the cache over budget
+//! only wakes a dedicated evictor thread; eviction never runs on the read
+//! path. A failed cache write degrades to serving from memory.
 //!
 //! [`Fetcher`] combines the store with an
 //! [`ArticleSource`](nzbvfs_article::ArticleSource): it reads through the
