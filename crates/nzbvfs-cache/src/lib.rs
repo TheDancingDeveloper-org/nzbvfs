@@ -27,3 +27,11 @@ pub use readahead::{
 };
 pub use stats::CacheStats;
 pub use store::{CacheConfig, SegmentCache};
+
+/// A repaired article goes through the same durable cache the fetcher reads,
+/// so a read that timed out while the repair ran finds the article on retry.
+impl nzbvfs_article::RepairSink for SegmentCache {
+    fn store(&self, id: &nzbvfs_article::MessageId, decoded: &nzbvfs_article::Decoded) {
+        let _ = self.put(id, decoded);
+    }
+}

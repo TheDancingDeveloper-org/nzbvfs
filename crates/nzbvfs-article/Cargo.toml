@@ -11,6 +11,7 @@ atlas.workspace = true
 bytes = "1"
 crc32fast = "1"
 nntmux-yenc.workspace = true
+par-rs.workspace = true
 nzbvfs-nzb.workspace = true
 
 [dev-dependencies]

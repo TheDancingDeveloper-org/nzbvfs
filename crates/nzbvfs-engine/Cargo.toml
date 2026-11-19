@@ -8,11 +8,13 @@ repository.workspace = true
 
 [dependencies]
 atlas.workspace = true
+bytes = "1"
 par-rs.workspace = true
 nzbvfs-nzb.workspace = true
 nzbvfs-article.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }
 
 [dev-dependencies]
 nzbvfs-fixture.workspace = true

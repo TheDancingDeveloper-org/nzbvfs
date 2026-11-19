@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{OpenError, invalid};
+use crate::recovery::ParityLayout;
 
 pub const LAYOUT_VERSION: u32 = 1;
 
@@ -76,6 +77,10 @@ pub struct Layout {
     pub container: Container,
     pub members: Vec<MemberLayout>,
     pub volumes: Vec<VolumeLayout>,
+    /// The release's PAR2 recovery set, when it has one. Absent for a release
+    /// with no parity, which is why a reopen needs no NNTP to keep repairing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parity: Option<ParityLayout>,
 }
 
 impl Layout {
@@ -85,6 +90,7 @@ impl Layout {
             container,
             members: Vec::new(),
             volumes: Vec::new(),
+            parity: None,
         }
     }
 

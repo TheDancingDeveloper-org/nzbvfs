@@ -13,16 +13,23 @@ pub use nzbvfs_nzb::MessageId;
 /// The signature is deliberately identical to `nzbvfs-article`'s
 /// [`ArticleSource`]: the engine needs no cache, no readahead and no policy,
 /// only `fetch(id) -> decoded bytes with extents`.
-#[allow(async_fn_in_trait)]
-pub trait ByteSource: Send + Sync {
-    async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError>;
+pub trait ByteSource: Send + Sync + 'static {
+    fn fetch(
+        &self,
+        id: &MessageId,
+        hint: SizeHint,
+    ) -> impl std::future::Future<Output = Result<Decoded, ArticleError>> + Send;
 }
 
 impl<T> ByteSource for T
 where
-    T: ArticleSource + Send + Sync,
+    T: ArticleSource + Send + Sync + 'static,
 {
-    async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
-        ArticleSource::fetch(self, id, hint).await
+    fn fetch(
+        &self,
+        id: &MessageId,
+        hint: SizeHint,
+    ) -> impl std::future::Future<Output = Result<Decoded, ArticleError>> + Send {
+        ArticleSource::fetch(self, id, hint)
     }
 }

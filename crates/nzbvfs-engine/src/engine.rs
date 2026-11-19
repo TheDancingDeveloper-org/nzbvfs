@@ -16,6 +16,7 @@ use crate::error::{OpenError, invalid};
 use crate::layout::Layout;
 use crate::member::Member;
 use crate::open;
+use crate::recovery::RepairPolicy;
 use crate::source::ByteSource;
 use crate::volume::Volume;
 
@@ -24,6 +25,7 @@ pub const DEFAULT_MAX_OPEN: usize = 64;
 pub struct Engine<S: ByteSource> {
     source: Arc<S>,
     max_open: usize,
+    repair: Option<RepairPolicy>,
     cache: Mutex<Cache<S>>,
 }
 
@@ -75,6 +77,19 @@ impl<S: ByteSource> Engine<S> {
         Engine {
             source,
             max_open,
+            repair: None,
+            cache: Mutex::new(Cache::new(max_open)),
+        }
+    }
+
+    /// An engine that repairs missing or corrupt articles from PAR2 when the
+    /// release carries a recovery set. Without a policy the engine is exactly
+    /// the one N4 shipped: a miss is a read error.
+    pub fn with_repair(source: Arc<S>, max_open: usize, repair: RepairPolicy) -> Self {
+        Engine {
+            source,
+            max_open,
+            repair: Some(repair),
             cache: Mutex::new(Cache::new(max_open)),
         }
     }
@@ -94,12 +109,17 @@ impl<S: ByteSource> Engine<S> {
             .unwrap_or(0)
     }
 
+    /// The process-wide repair counters, when repair is enabled.
+    pub fn repair_counters(&self) -> Option<Arc<nzbvfs_article::RepairCounters>> {
+        self.repair.as_ref().map(RepairPolicy::counters)
+    }
+
     /// Open a release, or return the cached one. No NNTP happens on a hit.
     pub async fn open(&self, release_id: &str, nzb: &Nzb) -> Result<Arc<Release<S>>, OpenError> {
         if let Some(release) = self.cached(release_id)? {
             return Ok(release);
         }
-        let (layout, members) = open::build(self.source.clone(), nzb).await?;
+        let (layout, members) = open::build(self.source.clone(), nzb, self.repair.as_ref()).await?;
         let release = Arc::new(Release {
             id: release_id.to_string(),
             layout: layout.clone(),
@@ -117,6 +137,12 @@ impl<S: ByteSource> Engine<S> {
         let mut volumes = Vec::with_capacity(layout.volumes.len());
         for volume in &layout.volumes {
             volumes.push(Arc::new(Volume::from_layout(volume, self.source.clone())?));
+        }
+        if let (Some(policy), Some(parity)) = (self.repair.as_ref(), layout.parity.as_ref()) {
+            let session = policy.session(self.source.clone(), parity, &layout.volumes);
+            for volume in &volumes {
+                volume.attach_repair(session.clone());
+            }
         }
         let members: Vec<Arc<Member<S>>> = layout
             .members

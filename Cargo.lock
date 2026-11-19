@@ -2235,6 +2235,7 @@ dependencies = [
  "nntmux-yenc",
  "nzbvfs-fixture",
  "nzbvfs-nzb",
+ "par-rs",
  "tempfile",
  "tokio",
 ]
@@ -2273,6 +2274,7 @@ name = "nzbvfs-engine"
 version = "0.1.0"
 dependencies = [
  "atlas",
+ "bytes",
  "nzbvfs-article",
  "nzbvfs-fixture",
  "nzbvfs-nzb",

@@ -1,0 +1,213 @@
+//! T16: PAR2 repair in the read path.
+//!
+//! A dropped article is reconstructed from the release's recovery set before
+//! the read returns, the hourly budget refuses repair when it is spent, a read
+//! that outruns its deadline reports `RepairPending` while the repair finishes
+//! in the background, and a release with no PAR2 behaves exactly as it did
+//! before repair existed. Everything runs against the in-process fixture; the
+//! member bytes are compared with the source media.
+
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use atlas::config::UsenetServer;
+use nzbvfs_article::{AtlasArticleSource, Decoded, MessageId, RepairSink, SourceConfig};
+use nzbvfs_engine::{
+    ByteSource, Engine, Member, NullRepairSink, ReadError, RepairPolicy, subject_name,
+};
+use nzbvfs_fixture::fixture::{ArticleRef, FixtureKind, FixtureOptions, generate};
+use nzbvfs_fixture::nntp::{MockNntpServer, MockServerConfig};
+use nzbvfs_fixture::yenc::PostOptions;
+use nzbvfs_nzb::Nzb;
+
+const MEDIA: &str = "Episode.S01E01.mkv";
+const ARTICLE: usize = 32 * 1024;
+const SLICE: u64 = 16 * 1024;
+const DROPPED: usize = 3;
+
+fn media_bytes(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|n| {
+            let mixed = n
+                .wrapping_mul(2_654_435_761)
+                .rotate_left(13)
+                .wrapping_add(n >> 3);
+            (mixed >> 11) as u8
+        })
+        .collect()
+}
+
+fn server_config(port: u16) -> UsenetServer {
+    let mut server = UsenetServer::new("127.0.0.1", "fixture", "fixture", port);
+    server.ssl = Some(false);
+    server.compress = Some(false);
+    server.connections = Some(2);
+    server.priority = 1;
+    server
+}
+
+struct Harness {
+    _tmp: tempfile::TempDir,
+    data: Vec<u8>,
+    nzb: Nzb,
+    source: Arc<AtlasArticleSource>,
+    _server: MockNntpServer,
+}
+
+async fn harness(data: Vec<u8>, keep_parity: bool) -> Harness {
+    let tmp = tempfile::tempdir().unwrap();
+    let media = tmp.path().join(MEDIA);
+    fs::write(&media, &data).unwrap();
+    let fixture = generate(
+        &media,
+        &tmp.path().join("fixture"),
+        &FixtureOptions {
+            kinds: vec![FixtureKind::Plain],
+            post: PostOptions {
+                article_size: ARTICLE,
+                ..Default::default()
+            },
+            slice_size: SLICE,
+            recovery_blocks: 8,
+            drop: vec![ArticleRef::Index(DROPPED)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let release = fixture.release(FixtureKind::Plain).unwrap();
+    let mut nzb = Nzb::open(&release.nzb).unwrap();
+    if !keep_parity {
+        nzb.files
+            .retain(|file| !subject_name(&file.subject).ends_with(".par2"));
+    }
+    let server = MockNntpServer::start(fixture.store.clone(), MockServerConfig::default())
+        .await
+        .unwrap();
+    let source = Arc::new(AtlasArticleSource::with_config(
+        &[server_config(server.port())],
+        SourceConfig::default(),
+    ));
+    Harness {
+        _tmp: tmp,
+        data,
+        nzb,
+        source,
+        _server: server,
+    }
+}
+
+async fn read_all<S: ByteSource>(member: &Member<S>) -> Vec<u8> {
+    let mut out = vec![0u8; usize::try_from(member.size()).unwrap()];
+    let mut at = 0usize;
+    while at < out.len() {
+        let read = member.read_at(at as u64, &mut out[at..]).await.unwrap();
+        assert!(read > 0, "a read inside the member must make progress");
+        at += read;
+    }
+    out
+}
+
+struct CountingSink(Arc<AtomicUsize>);
+
+impl RepairSink for CountingSink {
+    fn store(&self, _id: &MessageId, _decoded: &Decoded) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_article_is_repaired_from_par2() {
+    let data = media_bytes(200 * 1024);
+    let harness = harness(data.clone(), true).await;
+    let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let counters = policy.counters();
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("plain", &harness.nzb).await.unwrap();
+
+    let member = release.member(0).unwrap();
+    let read = read_all(member.as_ref()).await;
+    assert_eq!(read, harness.data, "the repaired member must be byte-exact");
+
+    let metrics = counters.snapshot();
+    assert_eq!(metrics.succeeded, 1, "one repair produced the article");
+    assert!(metrics.blocks >= 1, "the repair reconstructed whole blocks");
+}
+
+#[tokio::test]
+async fn a_release_without_par2_still_fails_the_read() {
+    let data = media_bytes(200 * 1024);
+    let harness = harness(data, false).await;
+    let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("plain", &harness.nzb).await.unwrap();
+
+    let member = release.member(0).unwrap();
+    let mut buf = vec![0u8; 4096];
+    let offset = (DROPPED * ARTICLE) as u64;
+    let error = member.read_at(offset, &mut buf).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ReadError::Article(nzbvfs_engine::ArticleError::Missing { .. })
+        ),
+        "without parity the miss is still a miss, got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_hourly_budget_refuses_a_repair_it_cannot_afford() {
+    let data = media_bytes(200 * 1024);
+    let harness = harness(data, true).await;
+    // The gap spans two 16 KiB slices, so a one-block budget cannot cover it.
+    let policy = RepairPolicy::new(1, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let counters = policy.counters();
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("plain", &harness.nzb).await.unwrap();
+
+    let member = release.member(0).unwrap();
+    let mut buf = vec![0u8; 4096];
+    let offset = (DROPPED * ARTICLE) as u64;
+    let error = member.read_at(offset, &mut buf).await.unwrap_err();
+    assert!(
+        matches!(&error, ReadError::Repair { detail } if detail.contains("budget")),
+        "the budget is a hard refusal, got {error:?}"
+    );
+    assert_eq!(counters.snapshot().budget_denied, 1);
+}
+
+#[tokio::test]
+async fn a_read_that_outruns_its_deadline_reports_pending_then_repairs() {
+    let data = media_bytes(200 * 1024);
+    let harness = harness(data, true).await;
+    let stored = Arc::new(AtomicUsize::new(0));
+    let sink = Arc::new(CountingSink(stored.clone()));
+    let policy = RepairPolicy::new(64, Duration::from_micros(1), sink);
+    let counters = policy.counters();
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("plain", &harness.nzb).await.unwrap();
+
+    let member = release.member(0).unwrap();
+    let mut buf = vec![0u8; 4096];
+    let offset = (DROPPED * ARTICLE) as u64;
+    let error = member.read_at(offset, &mut buf).await.unwrap_err();
+    assert!(
+        matches!(error, ReadError::RepairPending { .. }),
+        "the read gives up at the deadline, got {error:?}"
+    );
+    assert!(counters.snapshot().deadline_exceeded >= 1);
+
+    for _ in 0..200 {
+        if stored.load(Ordering::Relaxed) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        stored.load(Ordering::Relaxed),
+        1,
+        "the repair finished in the background"
+    );
+    assert_eq!(counters.snapshot().succeeded, 1);
+}
