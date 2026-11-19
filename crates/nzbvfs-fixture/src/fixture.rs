@@ -261,7 +261,11 @@ fn artifact_files(
             .enumerate()
             .map(|(i, bytes)| (format!("{stem}.part{}.rar", i + 1), bytes))
             .collect(),
-        FixtureKind::Rar4 => vec![(format!("{stem}.rar"), rar::rar4(media_name, data))],
+        FixtureKind::Rar4 => rar::rar4_volumes(media_name, data, 3)
+            .into_iter()
+            .enumerate()
+            .map(|(i, bytes)| (format!("{stem}.part{}.rar", i + 1), bytes))
+            .collect(),
         FixtureKind::Sevenz => vec![(
             format!("{stem}.7z"),
             sevenz::sevenz_stored(media_name, data),

@@ -43,12 +43,25 @@ fn generated_rar_and_7z_archives_open_with_atlas() {
     }
 
     let rar4 = fixture.release(FixtureKind::Rar4).unwrap();
-    let volume = rar4.files.first().unwrap();
-    let listing = atlas::archive::rar::list(&fs::read(volume).unwrap());
-    assert!(!listing.damaged);
-    assert!(listing.complete);
-    assert_eq!(listing.files.first().unwrap().name, "Episode.S01E01.mkv");
-    assert_eq!(listing.files.first().unwrap().size, Some(data.len() as u64));
+    let volumes: Vec<_> = rar4
+        .files
+        .iter()
+        .filter(|path| path.extension().is_some_and(|e| e == "rar"))
+        .collect();
+    assert_eq!(volumes.len(), 3, "the RAR4 set has three volumes");
+    for volume in &volumes {
+        let bytes = fs::read(volume).unwrap();
+        let listing = atlas::archive::rar::list(&bytes);
+        assert!(!listing.damaged, "{} is not damaged", volume.display());
+        assert!(
+            listing.complete,
+            "{} reaches the end header",
+            volume.display()
+        );
+        let entry = listing.files.first().expect("one member");
+        assert_eq!(entry.name, "Episode.S01E01.mkv");
+        assert_eq!(entry.size, Some(data.len() as u64));
+    }
 
     let sevenz = fixture.release(FixtureKind::Sevenz).unwrap();
     let bytes = fs::read(sevenz.files.first().unwrap()).unwrap();
