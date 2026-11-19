@@ -69,6 +69,8 @@ struct Signal {
     /// A write left the index over budget and the evictor has not seen it.
     pending: bool,
     shutdown: bool,
+    /// Tests hold the evictor here to prove the read path never evicts.
+    held: bool,
 }
 
 struct Inner {
@@ -214,6 +216,34 @@ impl SegmentCache {
             evict_errors: self.shared.evict_errors.load(Ordering::Relaxed),
             used_bytes,
         }
+    }
+
+    /// Hold the evictor at its wait point. Tests use this to assert that a
+    /// read or a write never evicts on the caller's thread: with the evictor
+    /// held, the counters cannot move until [`release_eviction`] is called.
+    ///
+    /// [`release_eviction`]: SegmentCache::release_eviction
+    #[doc(hidden)]
+    pub fn hold_eviction(&self) {
+        let mut signal = self
+            .shared
+            .signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        signal.held = true;
+    }
+
+    /// Let a held evictor run again, and trim now if it is behind.
+    #[doc(hidden)]
+    pub fn release_eviction(&self) {
+        let mut signal = self
+            .shared
+            .signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        signal.held = false;
+        drop(signal);
+        self.shared.wake.notify_all();
     }
 
     pub fn used_bytes(&self) -> u64 {
@@ -528,6 +558,15 @@ fn evictor_main(shared: Arc<Shared>) {
                 return;
             }
             signal.pending = false;
+            while signal.held && !signal.shutdown {
+                signal = shared
+                    .wake
+                    .wait(signal)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if signal.shutdown {
+                return;
+            }
         }
         shared.evict_to_budget();
     }

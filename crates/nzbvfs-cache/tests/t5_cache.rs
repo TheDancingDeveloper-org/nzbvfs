@@ -315,6 +315,9 @@ async fn fetcher_get_returns_before_background_eviction() {
     // evicts, so the store starts far over its new budget.
     let cache = Arc::new(SegmentCache::open(CacheConfig::new(&root, SEGMENT as u64)).unwrap());
     assert!(cache.used_bytes() > cache.budget_bytes());
+    // Hold the evictor so "the read path did not evict" is a fact, not a race
+    // against a fast disk: while it is held the counters cannot move.
+    cache.hold_eviction();
 
     let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Notify::new());
@@ -360,12 +363,14 @@ async fn fetcher_get_returns_before_background_eviction() {
         cache.used_bytes() > cache.budget_bytes(),
         "get returned while the store was still over budget"
     );
-    assert!(
-        cache.stats().evictions < SEEDED,
-        "eviction was still in the background when get returned"
+    assert_eq!(
+        cache.stats().evictions,
+        0,
+        "the read path evicted nothing: the evictor was still held"
     );
 
     // And the background evictor then trims the store to the budget.
+    cache.release_eviction();
     assert!(wait_until(|| settled(&cache, SEEDED)));
     assert_eq!(cache.used_bytes(), SEGMENT as u64);
     assert_eq!(cache.stats().evictions, SEEDED);
