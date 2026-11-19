@@ -227,4 +227,14 @@ async fn t11_mount_list_stat_dd_rename_and_read_only() {
 
     fs::remove_file(&renamed).expect("unlink removes the member row");
     assert!(!renamed.exists());
+
+    // The *arr root-folder probe: one allowlisted name may be written, read
+    // back and unlinked. Nothing about it reaches the store.
+    let probe = mounted.path.join("complete/tv/sonarr_write_test.txt");
+    fs::write(&probe, b"sonarr probe").expect("an arr write probe is accepted");
+    assert_eq!(fs::read(&probe).unwrap(), b"sonarr probe");
+    assert_eq!(fs::metadata(&probe).unwrap().len(), 12);
+    fs::remove_file(&probe).expect("the probe unlinks");
+    assert!(!probe.exists());
+    assert_erofs(&fs::write(mounted.path.join("complete/tv/other.txt"), b"nope").unwrap_err());
 }
