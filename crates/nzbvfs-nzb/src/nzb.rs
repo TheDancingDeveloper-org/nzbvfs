@@ -14,6 +14,9 @@ use crate::message_id::MessageId;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Nzb {
     pub files: Vec<NzbFile>,
+    /// The head's `<meta type="password">` value, trimmed; `None` when absent
+    /// or empty. Indexers put the archive password here.
+    pub password: Option<String>,
 }
 
 impl Nzb {
@@ -29,6 +32,11 @@ impl Nzb {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, NzbError> {
         Self::parse_bytes(&fs::read(path)?)
+    }
+
+    /// The archive password the NZB head carries, if any.
+    pub fn password(&self) -> Option<&str> {
+        self.password.as_deref()
     }
 
     /// Sum of the encoded `bytes` attributes over every segment.
@@ -75,10 +83,12 @@ struct Parser {
     target: Option<Target>,
     text: String,
     saw_nzb: bool,
+    password: Option<String>,
 }
 
 enum Target {
     Group,
+    Password,
     Segment(SegmentStart),
 }
 
@@ -103,6 +113,7 @@ impl Parser {
             target: None,
             text: String::new(),
             saw_nzb: false,
+            password: None,
         }
     }
 
@@ -141,7 +152,10 @@ impl Parser {
         if self.files.is_empty() {
             return Err(NzbError::Invalid("document contains no files".into()));
         }
-        Ok(Nzb { files: self.files })
+        Ok(Nzb {
+            files: self.files,
+            password: self.password,
+        })
     }
 
     fn start(&mut self, event: &BytesStart<'_>) -> Result<(), NzbError> {
@@ -165,6 +179,14 @@ impl Parser {
             "segment" => {
                 self.target = Some(Target::Segment(SegmentStart::start(event)?));
                 self.text.clear();
+            }
+            "meta" => {
+                let password = attribute(event, "type")?
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("password"));
+                if password && self.current.is_none() {
+                    self.target = Some(Target::Password);
+                    self.text.clear();
+                }
             }
             _ => {}
         }
@@ -202,6 +224,16 @@ impl Parser {
                 }
                 self.target = None;
                 self.text.clear();
+            }
+            "meta" => {
+                if matches!(self.target, Some(Target::Password)) {
+                    let password = self.text.trim();
+                    if !password.is_empty() && self.password.is_none() {
+                        self.password = Some(password.to_string());
+                    }
+                    self.target = None;
+                    self.text.clear();
+                }
             }
             "segment" => {
                 let Some(Target::Segment(start)) = self.target.take() else {

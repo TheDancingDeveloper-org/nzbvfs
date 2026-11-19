@@ -3,18 +3,29 @@
 use std::sync::Arc;
 
 use crate::error::ReadError;
-use crate::layout::MemberLayout;
+use crate::layout::{Chunk, MemberLayout};
+use crate::rar5_crypt::{self, BLOCK};
 use crate::source::ByteSource;
 use crate::volume::Volume;
 
 pub struct Member<S: ByteSource> {
     layout: MemberLayout,
     volumes: Vec<Arc<Volume<S>>>,
+    /// The data key for chunks that carry an IV.
+    key: Option<[u8; 32]>,
 }
 
 impl<S: ByteSource> Member<S> {
-    pub(crate) fn new(layout: MemberLayout, volumes: Vec<Arc<Volume<S>>>) -> Self {
-        Member { layout, volumes }
+    pub(crate) fn new(
+        layout: MemberLayout,
+        volumes: Vec<Arc<Volume<S>>>,
+        key: Option<[u8; 32]>,
+    ) -> Self {
+        Member {
+            layout,
+            volumes,
+            key,
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -80,11 +91,58 @@ impl<S: ByteSource> Member<S> {
                 .ok_or_else(|| ReadError::InvalidLayout {
                     detail: "read buffer is too short".into(),
                 })?;
-            volume.read_at(volume_offset, room).await?;
+            match chunk.iv {
+                None => volume.read_at(volume_offset, room).await?,
+                Some(iv) => self.read_sealed(volume, chunk, &iv, within, room).await?,
+            }
             done += take;
             at += take as u64;
         }
         Ok(done)
+    }
+
+    /// Fill `room` with plaintext from `within` bytes into an encrypted chunk.
+    ///
+    /// Only the 16-byte blocks the read covers are fetched and decrypted, plus
+    /// the ciphertext block before them as the CBC chaining value (the chunk's
+    /// IV when the read starts in its first block). The cost is O(read), not
+    /// O(offset).
+    async fn read_sealed(
+        &self,
+        volume: &Volume<S>,
+        chunk: &Chunk,
+        iv: &[u8; 16],
+        within: u64,
+        room: &mut [u8],
+    ) -> Result<(), ReadError> {
+        let key = self.key.as_ref().ok_or_else(|| ReadError::InvalidLayout {
+            detail: format!("member {:?} is encrypted but has no key", self.layout.name),
+        })?;
+        let overflow = || ReadError::InvalidLayout {
+            detail: "encrypted chunk offset overflows".into(),
+        };
+        let first = within - within % BLOCK as u64;
+        let end = within
+            .checked_add(room.len() as u64)
+            .and_then(rar5_crypt::align)
+            .ok_or_else(overflow)?;
+        let mut prev = *iv;
+        if first > 0 {
+            let at = chunk
+                .data_start
+                .checked_add(first - BLOCK as u64)
+                .ok_or_else(overflow)?;
+            volume.read_at(at, &mut prev).await?;
+        }
+        let len = usize::try_from(end - first).map_err(|_| overflow())?;
+        let mut sealed = vec![0u8; len];
+        let at = chunk.data_start.checked_add(first).ok_or_else(overflow)?;
+        volume.read_at(at, &mut sealed).await?;
+        rar5_crypt::decrypt(key, &prev, &mut sealed);
+        let skip = usize::try_from(within - first).map_err(|_| overflow())?;
+        let plain = sealed.get(skip..skip + room.len()).ok_or_else(overflow)?;
+        room.copy_from_slice(plain);
+        Ok(())
     }
 
     /// Return `(chunk index, offset inside the chunk, bytes to take)`.

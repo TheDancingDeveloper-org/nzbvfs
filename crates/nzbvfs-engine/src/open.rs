@@ -9,8 +9,9 @@ use nzbvfs_nzb::{Nzb, NzbFile};
 
 use crate::classify::{self, Analysis};
 use crate::error::{OpenError, invalid, mismatch, unsupported};
-use crate::layout::{Chunk, Container, Layout, MemberLayout, SegmentRef, VolumeLayout};
+use crate::layout::{Chunk, Container, Crypt, Layout, MemberLayout, SegmentRef, VolumeLayout};
 use crate::member::Member;
+use crate::rar5_crypt::{BLOCK, Password};
 use crate::rar_layout::{self, RarFileHead, RarFormat};
 use crate::recovery::{self, RepairContext};
 use crate::source::ByteSource;
@@ -117,6 +118,8 @@ async fn open_rar<S: ByteSource>(
     analysis: &Analysis,
     repair: Option<RepairContext<'_>>,
 ) -> Opened<S> {
+    let password = Password::new(nzb.password());
+    let password = &password;
     let entries: Vec<usize> = analysis.rar.iter().map(|(_, index)| *index).collect();
     let mut volumes = Vec::with_capacity(entries.len());
     for index in entries {
@@ -149,7 +152,7 @@ async fn open_rar<S: ByteSource>(
         if probes.contains_key(&index) {
             continue;
         }
-        let probe = probe_rar(volumes[index].clone(), format).await?;
+        let probe = probe_rar(volumes[index].clone(), format, password).await?;
         probes.insert(index, probe);
     }
     let first = probes
@@ -157,6 +160,10 @@ async fn open_rar<S: ByteSource>(
         .cloned()
         .ok_or_else(|| invalid("first RAR volume was not probed"))?;
     check_same_member(&probes, &first.head)?;
+    // An encrypted set needs every volume's data range to find each part's
+    // CBC chaining value: no volume's header may be assumed from its
+    // neighbours.
+    let encrypted = first.head.crypt.is_some();
 
     let mut starts: Vec<u64> = Vec::with_capacity(count);
     let mut lens: Vec<u64> = Vec::with_capacity(count);
@@ -184,7 +191,7 @@ async fn open_rar<S: ByteSource>(
         if count == 2 {
             starts.extend([first.head.data_start, last.head.data_start]);
             lens.extend([first.head.data_len, last.head.data_len]);
-        } else if starts_agree {
+        } else if starts_agree && !encrypted {
             starts.push(first.head.data_start);
             lens.push(first.head.data_len);
             for _ in 1..count - 1 {
@@ -198,7 +205,7 @@ async fn open_rar<S: ByteSource>(
 
     if starts.is_empty() {
         for (index, volume) in volumes.iter().enumerate() {
-            let probe = probe_rar(volume.clone(), format).await?;
+            let probe = probe_rar(volume.clone(), format, password).await?;
             check_same_member(&BTreeMap::from([(index, probe.clone())]), &first.head)?;
             starts.push(probe.head.data_start);
             lens.push(probe.head.data_len);
@@ -208,7 +215,9 @@ async fn open_rar<S: ByteSource>(
 
     let sum = sum_u64(&lens)?;
     let declared = first.head.member_size;
-    if let Some(declared) = declared
+    if encrypted {
+        unpad(&mut lens, declared)?;
+    } else if let Some(declared) = declared
         && declared != sum
     {
         // The probe-and-assume-uniform guess disagrees with the header's own
@@ -217,7 +226,7 @@ async fn open_rar<S: ByteSource>(
         starts.clear();
         lens.clear();
         for (index, volume) in volumes.iter().enumerate() {
-            let probe = probe_rar(volume.clone(), format).await?;
+            let probe = probe_rar(volume.clone(), format, password).await?;
             check_same_member(&BTreeMap::from([(index, probe.clone())]), &first.head)?;
             starts.push(probe.head.data_start);
             lens.push(probe.head.data_len);
@@ -256,28 +265,102 @@ async fn open_rar<S: ByteSource>(
     for volume in &volumes {
         volume_layouts.push(volume.layout().map_err(OpenError::from)?);
     }
-    let chunks: Vec<Chunk> = starts
-        .iter()
-        .zip(&lens)
-        .enumerate()
-        .map(|(index, (start, len))| Chunk {
+    let mut crypt: Option<Crypt> = None;
+    let mut chunks: Vec<Chunk> = Vec::with_capacity(count);
+    // RAR encrypts the member as one CBC stream across volumes: only the
+    // first volume's record IV chains; a later part chains from the last
+    // ciphertext block of the part before it. `Chunk.iv` holds that
+    // effective chaining value, so a read never leaves its own volume.
+    let mut chain: Option<[u8; 16]> = None;
+    for (index, (start, len)) in starts.iter().zip(&lens).enumerate() {
+        let packed = probes.get(&index).map_or(0, |probe| probe.head.data_len);
+        let iv = match probes
+            .get(&index)
+            .and_then(|probe| probe.head.crypt.as_ref())
+        {
+            Some(file) => {
+                let key = Crypt {
+                    key: file.key,
+                    kdf_count: file.kdf_count,
+                    salt: file.salt,
+                };
+                match &crypt {
+                    None => crypt = Some(key),
+                    Some(known) if known.key == key.key => {}
+                    Some(_) => {
+                        return Err(unsupported(
+                            "RAR5 volumes encrypt the member under different keys",
+                        ));
+                    }
+                }
+                let effective = chain.unwrap_or(file.iv);
+                if packed >= BLOCK as u64 {
+                    let mut last = [0u8; BLOCK];
+                    let at = start
+                        .checked_add(packed - BLOCK as u64)
+                        .ok_or_else(|| invalid("RAR data end overflows"))?;
+                    volumes[index]
+                        .read_at(at, &mut last)
+                        .await
+                        .map_err(OpenError::from)?;
+                    chain = Some(last);
+                } else {
+                    // An empty part carries the chaining value forward.
+                    chain = Some(effective);
+                }
+                Some(effective)
+            }
+            None if encrypted => {
+                return Err(invalid(format!(
+                    "encrypted RAR5 volume {index} has no encryption record"
+                )));
+            }
+            None => None,
+        };
+        chunks.push(Chunk {
             volume: index,
             data_start: *start,
             len: *len,
-        })
-        .collect();
+            iv,
+        });
+    }
 
     let mut layout = Layout::new(match format {
         RarFormat::Rar4 => Container::Rar4,
         RarFormat::Rar5 => Container::Rar5,
     });
     layout.volumes = volume_layouts;
+    layout.crypt = crypt;
     layout.members.push(MemberLayout {
         name: first.head.name.clone(),
         size: member_size,
         chunks,
     });
     finish(layout, volumes, &source, nzb, repair).await
+}
+
+/// Turn an encrypted set's packed lengths into member bytes. Every part but
+/// the last holds whole blocks of member data; the last is padded to a block,
+/// and the header's member size says by how much.
+fn unpad(lens: &mut [u64], declared: Option<u64>) -> Result<(), OpenError> {
+    let declared =
+        declared.ok_or_else(|| unsupported("encrypted RAR5 member does not declare its size"))?;
+    let packed = sum_u64(lens)?;
+    let padding = packed
+        .checked_sub(declared)
+        .filter(|pad| *pad < BLOCK as u64);
+    let last = lens.last_mut();
+    match (padding, last) {
+        (Some(padding), Some(last)) if *last > padding => {
+            *last -= padding;
+            Ok(())
+        }
+        _ => Err(mismatch(
+            declared,
+            packed,
+            "encrypted RAR volumes' data lengths do not cover the member size",
+        )),
+    }
 }
 
 fn probe_indices(count: usize) -> Vec<usize> {
@@ -305,6 +388,11 @@ fn check_same_member<S: ByteSource>(
                 "RAR volume {index} is a different format from volume 0"
             )));
         }
+        if probe.head.crypt.is_some() != first.crypt.is_some() {
+            return Err(invalid(format!(
+                "RAR volume {index} and volume 0 disagree on encryption"
+            )));
+        }
         if probe.head.member_size != first.member_size {
             return Err(invalid(format!(
                 "RAR volume {index} declares member size {:?}, volume 0 declares {:?}",
@@ -318,13 +406,14 @@ fn check_same_member<S: ByteSource>(
 async fn probe_rar<S: ByteSource>(
     volume: Arc<Volume<S>>,
     format: RarFormat,
+    password: &Password,
 ) -> Result<Probe<S>, OpenError> {
     let (_first, last) = volume.init().await?;
     let length = last.end;
     let mut cap = FIRST_PREFIX;
     loop {
         let head_bytes = volume.prefix(cap).await?;
-        match rar_layout::parse_head(&head_bytes, format)? {
+        match rar_layout::parse_head(&head_bytes, format, password)? {
             rar_layout::ParsedHead::Complete(head) => {
                 let data_end = head
                     .data_start
@@ -340,7 +429,9 @@ async fn probe_rar<S: ByteSource>(
                         ),
                     ));
                 }
-                let expected = rar_layout::expected_end(&volume, format, data_end).await?;
+                let expected =
+                    rar_layout::expected_end(&volume, format, head.header_key.as_ref(), data_end)
+                        .await?;
                 if expected != length {
                     return Err(mismatch(
                         expected,
@@ -429,6 +520,7 @@ async fn open_plain<S: ByteSource>(
             volume: 0,
             data_start: 0,
             len: size,
+            iv: None,
         }],
     });
     finish(layout, vec![volume], &source, nzb, repair).await
@@ -521,6 +613,7 @@ async fn open_sevenz<S: ByteSource>(
             volume: 0,
             data_start: 32,
             len: start.offset,
+            iv: None,
         }],
     });
     finish(layout, vec![volume], &source, nzb, repair).await
@@ -553,10 +646,11 @@ async fn finish<S: ByteSource>(
             volume.attach_repair(session.clone());
         }
     }
+    let key = layout.crypt.as_ref().map(|crypt| crypt.key);
     let members: Vec<Arc<Member<S>>> = layout
         .members
         .iter()
-        .map(|member| Arc::new(Member::new(member.clone(), volumes.clone())))
+        .map(|member| Arc::new(Member::new(member.clone(), volumes.clone(), key)))
         .collect();
     Ok((Arc::new(layout), members))
 }

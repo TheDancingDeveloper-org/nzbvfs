@@ -146,3 +146,19 @@ fn a_file_without_segments_is_refused() {
     let error = Nzb::parse_str(xml).unwrap_err();
     assert!(error.to_string().contains("has no segments"), "{error}");
 }
+
+#[test]
+fn the_head_password_is_exposed_and_absent_is_none() {
+    let file = r#"<file poster="p" date="1" subject="a.rar"><groups><group>g</group></groups><segments><segment bytes="1" number="1">&lt;a@b&gt;</segment></segments></file>"#;
+    let with = format!(
+        r#"<?xml version="1.0"?><nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><head><meta type="title">T</meta><meta type="password"> s3cr&amp;t </meta></head>{file}</nzb>"#
+    );
+    let nzb = Nzb::parse_str(&with).unwrap();
+    assert_eq!(nzb.password(), Some("s3cr&t"));
+
+    let without = format!(r#"<nzb><head><meta type="title">T</meta></head>{file}</nzb>"#);
+    assert_eq!(Nzb::parse_str(&without).unwrap().password(), None);
+
+    let empty = format!(r#"<nzb><head><meta type="password"></meta></head>{file}</nzb>"#);
+    assert_eq!(Nzb::parse_str(&empty).unwrap().password(), None);
+}

@@ -175,10 +175,11 @@ impl<S: ByteSource> Engine<S> {
                 volume.attach_repair(session.clone());
             }
         }
+        let key = layout.crypt.as_ref().map(|crypt| crypt.key);
         let members: Vec<Arc<Member<S>>> = layout
             .members
             .iter()
-            .map(|member| Arc::new(Member::new(member.clone(), volumes.clone())))
+            .map(|member| Arc::new(Member::new(member.clone(), volumes.clone(), key)))
             .collect();
         let release = Arc::new(Release {
             id: release_id.to_string(),

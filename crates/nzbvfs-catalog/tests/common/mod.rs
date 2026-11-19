@@ -12,9 +12,11 @@ pub fn layout(name: &str, size: u64) -> Layout {
                 volume: 0,
                 data_start: 0,
                 len: size,
+                iv: None,
             }],
         }],
         parity: None,
+        crypt: None,
         volumes: vec![VolumeLayout {
             name: name.to_string(),
             length: size,

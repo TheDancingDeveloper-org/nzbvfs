@@ -6,8 +6,10 @@
 //!
 //! The engine's contract is the POC's: one open, `size`, `name`, `read_at`.
 //! It serves stored members from RAR4, RAR5 and 7z archives and plain files.
-//! Compressed or encrypted members are refused with [`OpenError::Unsupported`]
-//! at intake, never guessed at; a file whose chunks, archive headers and yEnc
+//! Password-protected RAR5 (`-p`, `-hp`) is served with the NZB's head
+//! password. Compressed members, other encryption, and encryption with no
+//! password are refused with [`OpenError::Unsupported`] at intake, never
+//! guessed at; a file whose chunks, archive headers and yEnc
 //! extents disagree is refused with [`OpenError::SizeMismatch`].
 
 mod classify;
@@ -16,6 +18,7 @@ mod error;
 mod layout;
 mod member;
 mod open;
+mod rar5_crypt;
 mod rar_layout;
 mod recovery;
 mod source;
@@ -29,7 +32,7 @@ pub use classify::{ReleaseKind, classify, subject_name};
 pub use engine::{DEFAULT_MAX_OPEN, Engine, Release};
 pub use error::{OpenError, ReadError};
 pub use layout::{
-    Chunk, Container, LAYOUT_VERSION, Layout, MemberLayout, SegmentRef, VolumeLayout,
+    Chunk, Container, Crypt, LAYOUT_VERSION, Layout, MemberLayout, SegmentRef, VolumeLayout,
 };
 pub use member::Member;
 pub use recovery::{
