@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use nzbvfs_article::{ArticleError, ArticleSource, Decoded, MessageId, SizeHint};
@@ -86,6 +87,11 @@ fn a_zero_budget_store_never_panics_and_holds_nothing() {
                 },
             )
             .unwrap();
+    }
+    // Eviction runs on the background evictor, so wait for it to settle.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !(cache.used_bytes() == 0 && cache.stats().evictions == 5) {
+        std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(cache.used_bytes(), 0);
     assert!(cache.get(&id).is_none());

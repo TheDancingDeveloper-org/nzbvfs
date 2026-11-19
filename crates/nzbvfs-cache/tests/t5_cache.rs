@@ -1,8 +1,11 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use atlas::config::UsenetServer;
 use bytes::Bytes;
-use nzbvfs_article::{AtlasArticleSource, Decoded, MessageId, SizeHint};
+use nzbvfs_article::{
+    ArticleError, ArticleSource, AtlasArticleSource, Decoded, MessageId, SizeHint,
+};
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_fixture::fixture::{FixtureKind, FixtureOptions, generate};
 use nzbvfs_fixture::nntp::{MockNntpServer, MockServerConfig};
@@ -35,6 +38,39 @@ fn segment(begin: u64, byte: u8, len: usize) -> Decoded {
 fn mode(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// Eviction now runs on its own thread; wait for it to settle instead of
+/// asserting on the instant a write returns.
+fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    condition()
+}
+
+fn settled(cache: &SegmentCache, evictions: u64) -> bool {
+    cache.stats().evictions >= evictions && cache.used_bytes() <= cache.budget_bytes()
+}
+
+/// A source that holds its reply until the test releases it, so the test
+/// controls exactly when the fetched bytes reach `SegmentCache::put`.
+struct GatedSource {
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Notify>,
+    len: usize,
+}
+
+impl ArticleSource for GatedSource {
+    async fn fetch(&self, _id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+        self.started.send(()).expect("test is listening");
+        self.release.notified().await;
+        Ok(segment(0, 0x5a, self.len))
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -146,27 +182,74 @@ async fn concurrent_gets_for_one_id_share_one_fetch() {
 fn survives_restart_with_its_lru_order() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("cache");
-    let (a, b, c, d) = (id("a"), id("b"), id("c"), id("d"));
+    let cache = SegmentCache::open(CacheConfig::new(&root, 3 * 1000)).unwrap();
+
+    // Assign roles by the on-disk key so a store that forgot the recency
+    // order and fell back to `key ASC` would pick a different victim. `c` has
+    // the largest key, `a` the next largest, `d` the smallest.
+    let mut candidates: Vec<MessageId> = (0..6)
+        .map(|n| MessageId::new(format!("lru-{n}@cache.test")))
+        .collect();
+    candidates.sort_by_key(|candidate| {
+        cache
+            .path_for(candidate)
+            .file_name()
+            .expect("a key file name")
+            .to_owned()
+    });
+    let d = candidates[0].clone();
+    let b = candidates[1].clone();
+    let e = candidates[2].clone();
+    let f = candidates[3].clone();
+    let a = candidates[4].clone();
+    let c = candidates[5].clone();
     let payload = |byte| segment(0, byte, 1000);
 
     {
-        let cache = SegmentCache::open(CacheConfig::new(&root, 3 * 1000)).unwrap();
         cache.put(&a, &payload(1)).unwrap();
         cache.put(&b, &payload(2)).unwrap();
         cache.put(&c, &payload(3)).unwrap();
         assert!(cache.get(&a).is_some(), "touching a makes b the LRU");
         cache.put(&d, &payload(4)).unwrap();
-        assert_eq!(cache.stats().evictions, 1);
+        assert!(wait_until(|| settled(&cache, 1)), "b was evicted");
         assert_eq!(cache.used_bytes(), 3000);
     }
+    drop(cache);
 
+    // Recency survives the restart as c, a, d (oldest first).
     let cache = SegmentCache::open(CacheConfig::new(&root, 3 * 1000)).unwrap();
     assert_eq!(cache.used_bytes(), 3000, "the index kept its budget use");
     assert!(cache.get(&b).is_none(), "b was the LRU before the restart");
-    for (message_id, byte) in [(&a, 1u8), (&c, 3), (&d, 4)] {
-        let decoded = cache.get(message_id).expect("entry survived the restart");
-        assert_eq!(decoded.data.as_ref(), vec![byte; 1000].as_slice());
-    }
+
+    // A put after the restart must evict c: the row nobody touched since
+    // before the restart. If opening had lost the order, insertion order
+    // would pick a and key order would pick d.
+    cache.put(&e, &payload(5)).unwrap();
+    assert!(
+        wait_until(|| settled(&cache, 1)),
+        "c was evicted after the restart"
+    );
+    assert_eq!(cache.used_bytes(), 3000);
+    assert!(!cache.path_for(&c).exists(), "c was the oldest row");
+    assert!(cache.path_for(&a).is_file());
+    assert!(cache.path_for(&d).is_file());
+    assert!(cache.path_for(&e).is_file());
+
+    // The next put evicts a, not d: the whole order survived, not just rows.
+    cache.put(&f, &payload(6)).unwrap();
+    assert!(wait_until(|| settled(&cache, 2)), "a was evicted next");
+    assert_eq!(cache.used_bytes(), 3000);
+    assert!(
+        !cache.path_for(&a).exists(),
+        "a was next in the pre-restart order"
+    );
+    assert!(cache.path_for(&d).is_file());
+    assert!(cache.path_for(&e).is_file());
+    assert!(cache.path_for(&f).is_file());
+    assert_eq!(
+        cache.get(&f).unwrap().data.as_ref(),
+        vec![6u8; 1000].as_slice()
+    );
 }
 
 #[test]
@@ -177,8 +260,12 @@ fn reads_never_evict() {
     for (message_id, byte) in [(&a, 1u8), (&b, 2), (&c, 3)] {
         cache.put(message_id, &segment(0, byte, 1000)).unwrap();
     }
+    assert!(
+        wait_until(|| settled(&cache, 2)),
+        "the background evictor trimmed each over-budget write"
+    );
     let before = cache.stats();
-    assert_eq!(before.evictions, 2, "each put evicted the previous entry");
+    assert_eq!(before.evictions, 2, "each put left one entry to evict");
     assert_eq!(before.used_bytes, 1000);
 
     let path = cache.path_for(&c);
@@ -196,9 +283,96 @@ fn reads_never_evict() {
 
     let zero = SegmentCache::open(CacheConfig::new(tmp.path().join("zero"), 0)).unwrap();
     zero.put(&a, &segment(0, 1, 1000)).unwrap();
+    assert!(wait_until(|| settled(&zero, 1)));
     assert_eq!(zero.stats().evictions, 1);
     assert!(zero.get(&a).is_none());
     assert!(!zero.path_for(&a).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetcher_get_returns_before_background_eviction() {
+    const SEGMENT: usize = 1000;
+    const SEEDED: u64 = 128;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cache");
+
+    // Seed a durable store far larger than the budget the next open uses.
+    {
+        let cache = SegmentCache::open(CacheConfig::new(&root, SEEDED * SEGMENT as u64)).unwrap();
+        for n in 0..SEEDED {
+            cache
+                .put(
+                    &id(&format!("seed-{n}")),
+                    &segment(n * SEGMENT as u64, n as u8, SEGMENT),
+                )
+                .unwrap();
+        }
+        assert_eq!(cache.used_bytes(), SEEDED * SEGMENT as u64);
+    }
+
+    // Re-opening restores the rows and their order; it neither reads nor
+    // evicts, so the store starts far over its new budget.
+    let cache = Arc::new(SegmentCache::open(CacheConfig::new(&root, SEGMENT as u64)).unwrap());
+    assert!(cache.used_bytes() > cache.budget_bytes());
+
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let source = GatedSource {
+        started: started_tx,
+        release: release.clone(),
+        len: SEGMENT,
+    };
+    let fetcher = Arc::new(Fetcher::new(source, cache.clone()));
+
+    let new_id = id("after-seed");
+    let get = tokio::spawn({
+        let fetcher = fetcher.clone();
+        let new_id = new_id.clone();
+        async move { fetcher.get(&new_id, SizeHint::default()).await }
+    });
+
+    // Hold the source in fetch. Nothing has been written, so nothing can
+    // have been evicted yet.
+    tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
+        .await
+        .expect("fetch started")
+        .expect("source signalled");
+    assert!(cache.used_bytes() > cache.budget_bytes());
+
+    // Release it. If `put` evicted inline, `get` could not return until the
+    // whole 400-row backlog was gone; instead it returns while the store is
+    // still over budget and the evictor is still working.
+    let started = Instant::now();
+    release.notify_one();
+    let decoded = tokio::time::timeout(Duration::from_secs(10), get)
+        .await
+        .expect("get did not wait for eviction")
+        .expect("get task")
+        .expect("get result");
+    let elapsed = started.elapsed();
+    assert_eq!(decoded.data.len(), SEGMENT);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "get returned promptly, in {elapsed:?}"
+    );
+    assert!(
+        cache.used_bytes() > cache.budget_bytes(),
+        "get returned while the store was still over budget"
+    );
+    assert!(
+        cache.stats().evictions < SEEDED,
+        "eviction was still in the background when get returned"
+    );
+
+    // And the background evictor then trims the store to the budget.
+    assert!(wait_until(|| settled(&cache, SEEDED)));
+    assert_eq!(cache.used_bytes(), SEGMENT as u64);
+    assert_eq!(cache.stats().evictions, SEEDED);
+    assert!(
+        cache.get(&new_id).is_some(),
+        "the freshly written row survived"
+    );
 }
 
 #[test]

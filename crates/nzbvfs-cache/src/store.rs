@@ -2,7 +2,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 use bytes::Bytes;
 use nzbvfs_article::{Decoded, MessageId, YencMeta};
@@ -38,8 +39,15 @@ impl CacheConfig {
 ///
 /// Every operation is synchronous: the files are small, the index is local,
 /// and the fetcher runs them beside the network wait rather than on the
-/// reactor's hot path.
+/// reactor's hot path. Eviction is the exception: a write that leaves the
+/// index over budget only wakes the evictor thread, which trims the store
+/// beside the read path instead of on it.
 pub struct SegmentCache {
+    shared: Arc<Shared>,
+    evictor: Option<JoinHandle<()>>,
+}
+
+struct Shared {
     root: PathBuf,
     tmp: PathBuf,
     budget: u64,
@@ -52,6 +60,15 @@ pub struct SegmentCache {
     read_errors: AtomicU64,
     write_errors: AtomicU64,
     evict_errors: AtomicU64,
+    signal: Mutex<Signal>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct Signal {
+    /// A write left the index over budget and the evictor has not seen it.
+    pending: bool,
+    shutdown: bool,
 }
 
 struct Inner {
@@ -111,7 +128,7 @@ impl SegmentCache {
             |row| row.get(0),
         )?;
 
-        Ok(SegmentCache {
+        let shared = Arc::new(Shared {
             root,
             tmp,
             budget: config.budget_bytes,
@@ -128,15 +145,25 @@ impl SegmentCache {
             read_errors: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
             evict_errors: AtomicU64::new(0),
+            signal: Mutex::new(Signal::default()),
+            wake: Condvar::new(),
+        });
+        let evictor_shared = Arc::clone(&shared);
+        let evictor = std::thread::Builder::new()
+            .name("nzbvfs-cache-evictor".into())
+            .spawn(move || evictor_main(evictor_shared))?;
+        Ok(SegmentCache {
+            shared,
+            evictor: Some(evictor),
         })
     }
 
     pub fn root(&self) -> &Path {
-        &self.root
+        &self.shared.root
     }
 
     pub fn budget_bytes(&self) -> u64 {
-        self.budget
+        self.shared.budget
     }
 
     /// Where the decoded segment for `id` lives once it is stored.
@@ -150,26 +177,27 @@ impl SegmentCache {
     pub fn get(&self, id: &MessageId) -> Option<Decoded> {
         match self.read(id) {
             Ok(Some(decoded)) => {
-                self.hits.fetch_add(1, Ordering::Relaxed);
+                self.shared.hits.fetch_add(1, Ordering::Relaxed);
                 Some(decoded)
             }
             Ok(None) => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
+                self.shared.misses.fetch_add(1, Ordering::Relaxed);
                 None
             }
             Err(_) => {
-                self.read_errors.fetch_add(1, Ordering::Relaxed);
+                self.shared.read_errors.fetch_add(1, Ordering::Relaxed);
                 None
             }
         }
     }
 
-    /// Write one decoded segment through the cache, then evict least-recently
-    /// used entries until the budget holds again.
+    /// Write one decoded segment through the cache. A write that leaves the
+    /// index over budget wakes the background evictor; it never evicts on the
+    /// caller's thread.
     pub fn put(&self, id: &MessageId, decoded: &Decoded) -> Result<(), CacheError> {
         let result = self.store(id, decoded);
         if result.is_err() {
-            self.write_errors.fetch_add(1, Ordering::Relaxed);
+            self.shared.write_errors.fetch_add(1, Ordering::Relaxed);
         }
         result
     }
@@ -177,13 +205,13 @@ impl SegmentCache {
     pub fn stats(&self) -> CacheStats {
         let used_bytes = self.lock().used;
         CacheStats {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            evictions: self.evictions.load(Ordering::Relaxed),
-            evicted_bytes: self.evicted_bytes.load(Ordering::Relaxed),
-            read_errors: self.read_errors.load(Ordering::Relaxed),
-            write_errors: self.write_errors.load(Ordering::Relaxed),
-            evict_errors: self.evict_errors.load(Ordering::Relaxed),
+            hits: self.shared.hits.load(Ordering::Relaxed),
+            misses: self.shared.misses.load(Ordering::Relaxed),
+            evictions: self.shared.evictions.load(Ordering::Relaxed),
+            evicted_bytes: self.shared.evicted_bytes.load(Ordering::Relaxed),
+            read_errors: self.shared.read_errors.load(Ordering::Relaxed),
+            write_errors: self.shared.write_errors.load(Ordering::Relaxed),
+            evict_errors: self.shared.evict_errors.load(Ordering::Relaxed),
             used_bytes,
         }
     }
@@ -322,67 +350,23 @@ impl SegmentCache {
             .used
             .saturating_sub(old.unwrap_or(0).max(0) as u64)
             .saturating_add(len);
-        self.evict(&mut inner);
+        let over_budget = inner.used > self.shared.budget;
+        drop(inner);
+        if over_budget {
+            self.shared.request_eviction();
+        }
         Ok(())
     }
 
-    /// Evict least-recently-used rows until the byte budget holds. Runs only
-    /// from `put`, never from `get`.
-    fn evict(&self, inner: &mut Inner) {
-        while inner.used > self.budget {
-            let victim: Option<(String, i64)> = match inner
-                .conn
-                .query_row(
-                    "SELECT key, len FROM segments
-                     ORDER BY accessed ASC, key ASC LIMIT 1",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-            {
-                Ok(victim) => victim,
-                Err(_) => {
-                    self.evict_errors.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-            };
-            let Some((key, len)) = victim else {
-                inner.used = 0;
-                return;
-            };
-            if inner
-                .conn
-                .execute("DELETE FROM segments WHERE key = ?1", params![key])
-                .is_err()
-            {
-                self.evict_errors.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            inner.used = inner.used.saturating_sub(len.max(0) as u64);
-            if key.len() >= 2 {
-                let path = self.root.join(&key[..2]).join(&key);
-                match fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(_) => {
-                        self.evict_errors.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            self.evictions.fetch_add(1, Ordering::Relaxed);
-            self.evicted_bytes
-                .fetch_add(len.max(0) as u64, Ordering::Relaxed);
-        }
-    }
-
     fn write_segment_file(&self, key: &SegmentKey, encoded: &[u8]) -> Result<(), CacheError> {
-        let dir = self.root.join(key.shard());
+        let dir = self.shared.root.join(key.shard());
         create_private_dir(&dir)?;
         let final_path = dir.join(key.hex());
-        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self
-            .tmp
-            .join(format!("{}.{}.{seq}.tmp", key.hex(), std::process::id()));
+        let seq = self.shared.temp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path =
+            self.shared
+                .tmp
+                .join(format!("{}.{}.{seq}.tmp", key.hex(), std::process::id()));
 
         let mut file = open_private_file(&tmp_path)?;
         if let Err(error) = file.write_all(encoded).and_then(|()| file.sync_all()) {
@@ -415,15 +399,137 @@ impl SegmentCache {
     }
 
     fn path_for_key(&self, key: &SegmentKey) -> PathBuf {
-        self.root.join(key.shard()).join(key.hex())
+        self.shared.root.join(key.shard()).join(key.hex())
     }
 
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.shared.lock()
+    }
+}
+
+impl Shared {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // A panic while the index was locked does not make the rows unsafe to
         // use; recover the guard rather than propagating a panic into reads.
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Wake the evictor. A write calls this after it has released the index
+    /// lock, so the eviction it asks for can never run on the write path.
+    fn request_eviction(&self) {
+        let mut signal = self
+            .signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        signal.pending = true;
+        self.wake.notify_one();
+    }
+
+    fn shutting_down(&self) -> bool {
+        self.signal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .shutdown
+    }
+
+    /// Evict least-recently-used rows until the byte budget holds. Runs only
+    /// on the evictor thread, taking the index lock one victim at a time so a
+    /// read is never held behind a whole batch.
+    fn evict_to_budget(&self) {
+        while !self.shutting_down() {
+            let victim = {
+                let mut inner = self.lock();
+                if inner.used <= self.budget {
+                    return;
+                }
+                let victim: Option<(String, i64)> = match inner
+                    .conn
+                    .query_row(
+                        "SELECT key, len FROM segments
+                         ORDER BY accessed ASC, key ASC LIMIT 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                {
+                    Ok(victim) => victim,
+                    Err(_) => {
+                        self.evict_errors.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                };
+                let Some((key, len)) = victim else {
+                    inner.used = 0;
+                    return;
+                };
+                if inner
+                    .conn
+                    .execute("DELETE FROM segments WHERE key = ?1", params![key])
+                    .is_err()
+                {
+                    self.evict_errors.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                inner.used = inner.used.saturating_sub(len.max(0) as u64);
+                Some((key, len.max(0) as u64))
+            };
+            let Some((key, len)) = victim else {
+                return;
+            };
+            if key.len() >= 2 {
+                let path = self.root.join(&key[..2]).join(&key);
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        self.evict_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+            self.evicted_bytes.fetch_add(len, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for SegmentCache {
+    fn drop(&mut self) {
+        {
+            let mut signal = self
+                .shared
+                .signal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            signal.shutdown = true;
+            self.shared.wake.notify_all();
+        }
+        if let Some(evictor) = self.evictor.take() {
+            let _ = evictor.join();
+        }
+    }
+}
+
+fn evictor_main(shared: Arc<Shared>) {
+    loop {
+        {
+            let mut signal = shared
+                .signal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !signal.pending && !signal.shutdown {
+                signal = shared
+                    .wake
+                    .wait(signal)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if signal.shutdown {
+                return;
+            }
+            signal.pending = false;
+        }
+        shared.evict_to_budget();
     }
 }
 
