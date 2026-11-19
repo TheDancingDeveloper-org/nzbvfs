@@ -130,6 +130,16 @@ async fn start_service(
     cache: Option<CacheHealth>,
     mount: PathBuf,
 ) -> Harness {
+    start_service_with_complete_dir(fixture, gate, cache, mount, COMPLETE_DIR).await
+}
+
+async fn start_service_with_complete_dir(
+    fixture: FixtureRelease,
+    gate: Arc<tokio::sync::Semaphore>,
+    cache: Option<CacheHealth>,
+    mount: PathBuf,
+    complete_dir: &str,
+) -> Harness {
     let tmp = tempfile::tempdir().unwrap();
     fs::create_dir_all(tmp.path().join("complete/tv")).unwrap();
     let catalog = Catalog::open(tmp.path().join("catalogue.sqlite")).unwrap();
@@ -146,7 +156,7 @@ async fn start_service(
     let service = SabService::new(
         SabConfig {
             api_key: API_KEY.into(),
-            complete_dir: COMPLETE_DIR.into(),
+            complete_dir: complete_dir.into(),
             mount_path: mount,
             categories: vec![
                 Category::new("*", ""),
@@ -943,6 +953,39 @@ async fn categories_map_to_complete_dir_subdirectories() {
     assert_eq!(
         path,
         format!("{COMPLETE_DIR}/movies/Movie.2026.1080p-GROUP/{MEDIA}")
+    );
+}
+
+/// The mount root is `/` to the filesystem, so a catalogue row must not carry
+/// the host mount prefix: a row that does is invisible to `readdir` and
+/// `stat`, and Sonarr reports "No files found are eligible for import".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn complete_dir_below_the_mount_is_stored_mount_relative() {
+    let fixture = fixture_release(false).await;
+    let nzb = fixture.nzb.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let _release_on_drop = GateReleaser(gate.clone());
+    let harness = start_service_with_complete_dir(
+        fixture,
+        gate.clone(),
+        None,
+        PathBuf::from("/mnt/nzbvfs"),
+        "/mnt/nzbvfs/complete",
+    )
+    .await;
+
+    let nzo_id = addfile(harness.addr, "Show.S01E01.1080p-GROUP.nzb", &nzb, "tv").await;
+    let slot = wait_for_history(harness.addr, &nzo_id, "Completed").await;
+    assert_eq!(
+        slot["storage"],
+        "/mnt/nzbvfs/complete/tv/Show.S01E01.1080p-GROUP"
+    );
+    let path = harness.catalog.members_for_nzo(&nzo_id).unwrap()[0]
+        .path
+        .clone();
+    assert_eq!(
+        path,
+        format!("/complete/tv/Show.S01E01.1080p-GROUP/{MEDIA}")
     );
 }
 

@@ -382,6 +382,65 @@ impl Catalog {
         Ok(stat)
     }
 
+    /// Strip a host mount prefix from every stored path, so the catalogue is
+    /// relative to the mount root the filesystem serves as `/`.
+    ///
+    /// The filesystem answers `readdir` and `lookup` against catalogue paths
+    /// directly, so a row carrying `/mnt/nzbvfs/complete/...` is invisible at
+    /// `/complete/...`: the *arr sees an empty directory and refuses to import.
+    /// Rows are written relative now; this repairs a catalogue written before
+    /// that, and is a no-op on one that is already relative.
+    ///
+    /// Returns the number of rows rewritten.
+    pub fn rebind_mount_prefix(&self, prefix: &str) -> Result<usize> {
+        let prefix = normalize(prefix)?;
+        if prefix == "/" {
+            return Ok(0);
+        }
+        let subtree = format!("{prefix}/");
+        let like = like_subtree(&prefix);
+
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut members =
+            tx.prepare("SELECT id, path FROM members WHERE path LIKE ?1 ESCAPE '\\'")?;
+        let rows: Vec<(i64, String)> = members
+            .query_map([&like], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(members);
+
+        let mut rewritten = 0;
+        for (id, path) in rows {
+            let Some(rest) = path.strip_prefix(&subtree) else {
+                continue;
+            };
+            let rebound = format!("/{rest}");
+            tx.execute(
+                "UPDATE members SET path = ?2 WHERE id = ?1",
+                params![id, rebound],
+            )
+            .map_err(|error| {
+                if is_unique_violation(&error) {
+                    CatalogError::AlreadyExists(rebound.clone())
+                } else {
+                    CatalogError::from(error)
+                }
+            })?;
+            rewritten += 1;
+        }
+
+        tx.execute("DELETE FROM directories WHERE path = ?1", [&prefix])?;
+        let changed = tx.execute(
+            "UPDATE directories
+             SET path = '/' || substr(path, length(?1) + 2)
+             WHERE path LIKE ?2 ESCAPE '\\'",
+            params![prefix, like],
+        )?;
+        tx.commit()?;
+        Ok(rewritten + changed)
+    }
+
     /// List a directory's direct children, files and directories together,
     /// sorted by name. An absent path or a file is `None`.
     pub fn list_dir(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {

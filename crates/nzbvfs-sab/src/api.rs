@@ -73,9 +73,11 @@ pub struct CacheHealth {
 pub struct SabConfig {
     /// The API key Sonarr sends as `apikey`. It is never logged.
     pub api_key: String,
-    /// `misc.complete_dir`: an absolute path *on the mount*.
+    /// `misc.complete_dir`: an absolute path *on the mount*. It is what SAB
+    /// reports as `storage`, so it must keep the mount prefix the *arr sees.
     pub complete_dir: String,
-    /// The host path `/health` stats to prove the mount is there.
+    /// The host path `/health` stats to prove the mount is there, and the
+    /// prefix a catalogue path must not carry.
     pub mount_path: PathBuf,
     pub categories: Vec<Category>,
     pub pool: PoolHealth,
@@ -89,6 +91,25 @@ impl SabConfig {
             .find(|category| category.name == "*")
             .cloned()
             .unwrap_or_else(|| Category::new("*", ""))
+    }
+
+    /// `complete_dir` in the catalogue's own namespace. The filesystem serves
+    /// the mount root as `/`, so a catalogue row never carries the host mount
+    /// prefix; a row that did would be invisible to both `readdir` and `stat`.
+    pub fn catalog_complete_dir(&self) -> String {
+        let mount = self.mount_path.to_string_lossy();
+        let mount = mount.trim_end_matches('/');
+        if mount.is_empty() || mount == "/" {
+            return self.complete_dir.clone();
+        }
+        let dir = self.complete_dir.trim_end_matches('/');
+        if dir == mount {
+            return "/".to_string();
+        }
+        match dir.strip_prefix(mount) {
+            Some(rest) if rest.starts_with('/') => rest.to_string(),
+            _ => self.complete_dir.clone(),
+        }
     }
 
     fn category(&self, requested: Option<&str>) -> Category {
@@ -662,7 +683,7 @@ impl<S: ByteSource + 'static> SabService<S> {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| derive_release_name(&nzb));
 
-        let prefix = join_path(&self.inner.config.complete_dir, &[&category.dir]);
+        let prefix = join_path(&self.inner.config.catalog_complete_dir(), &[&category.dir]);
         let mut release = base.clone();
         let mut suffix = 1;
         while self
@@ -929,24 +950,29 @@ impl<S: ByteSource + 'static> SabService<S> {
     /// The release name and its storage directory. Both come from the stored
     /// path, so they follow a rename Sonarr makes after the download completes.
     fn release_of(&self, row: &Member) -> (String, String) {
-        let base = join_path(
-            &self.inner.config.complete_dir,
-            &[&self.inner.config.category(row.category.as_deref()).dir],
-        );
-        let prefix = if base == "/" {
-            "/".to_string()
-        } else {
-            format!("{base}/")
-        };
-        if let Some(rest) = row.path.strip_prefix(&prefix)
-            && let Some((release, _)) = rest.split_once('/')
-            && !release.is_empty()
-        {
-            return (release.to_string(), format!("{prefix}{release}"));
+        let category = self.inner.config.category(row.category.as_deref());
+        let catalog_base = join_path(&self.inner.config.catalog_complete_dir(), &[&category.dir]);
+        let absolute_base = join_path(&self.inner.config.complete_dir, &[&category.dir]);
+        // Rows written now are mount-relative; rows written before that fix
+        // carry the absolute mount prefix. Name the release from either, but
+        // always hand SAB the absolute path the *arr can open.
+        for base in [&catalog_base, &absolute_base] {
+            let prefix = if base == "/" {
+                "/".to_string()
+            } else {
+                format!("{base}/")
+            };
+            if let Some(rest) = row.path.strip_prefix(&prefix)
+                && let Some((release, _)) = rest.split_once('/')
+                && !release.is_empty()
+            {
+                return (release.to_string(), join_path(&absolute_base, &[release]));
+            }
         }
-        let storage = parent_path(&row.path).unwrap_or_else(|| "/".into());
-        let release = name_of(&storage).unwrap_or("download").to_string();
-        (release, storage)
+        let release = parent_path(&row.path)
+            .and_then(|storage| name_of(&storage).map(str::to_string))
+            .unwrap_or_else(|| "download".to_string());
+        (release.clone(), join_path(&absolute_base, &[&release]))
     }
 
     fn bump_history(&self) {
