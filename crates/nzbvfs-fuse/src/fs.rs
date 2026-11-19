@@ -27,6 +27,30 @@ const BLOCK_SIZE: u32 = 4096;
 /// without bound.
 const MAX_READ: u32 = 16 * 1024 * 1024;
 
+/// The *arr apps validate a root folder by writing one of these files into it
+/// and immediately unlinking it. They are the only names this mount accepts a
+/// write for, the bytes live in memory only, and nothing is ever persisted.
+const SCRATCH_NAMES: [&str; 3] = [
+    "sonarr_write_test.txt",
+    "radarr_write_test.txt",
+    "prowlarr_write_test.txt",
+];
+/// Cap on a single scratch file, and on how many may exist at once.
+const MAX_SCRATCH_BYTES: usize = 64 * 1024;
+const MAX_SCRATCH_FILES: usize = 32;
+
+/// An in-memory scratch file: a write probe, never a stored member.
+struct Scratch {
+    data: Vec<u8>,
+    mtime: i64,
+}
+
+/// A handle is either a catalogue member or a scratch file.
+enum Handle<S: ByteSource> {
+    Member(OpenHandle<S>),
+    Scratch(String),
+}
+
 struct OpenHandle<S: ByteSource> {
     member: Arc<EngineMember<S>>,
     release_id: String,
@@ -143,10 +167,11 @@ pub struct FuseFs<S: ByteSource> {
     engine: Arc<Engine<S>>,
     config: MountConfig,
     runtime: tokio::runtime::Handle,
-    handles: HashMap<u64, OpenHandle<S>>,
+    handles: HashMap<u64, Handle<S>>,
     next_fh: u64,
     inodes: Inodes,
     timeouts: TimeoutGate,
+    scratch: HashMap<String, Scratch>,
 }
 
 impl<S: ByteSource> FuseFs<S> {
@@ -169,7 +194,14 @@ impl<S: ByteSource> FuseFs<S> {
             next_fh: 1,
             inodes: Inodes::new(),
             timeouts: TimeoutGate::default(),
+            scratch: HashMap::new(),
         }
+    }
+
+    fn alloc_fh(&mut self) -> u64 {
+        let fh = self.next_fh;
+        self.next_fh = self.next_fh.wrapping_add(1).max(1);
+        fh
     }
 
     fn child_path(&self, parent: u64, name: &OsStr) -> Result<String, i32> {
@@ -190,7 +222,29 @@ impl<S: ByteSource> FuseFs<S> {
         attr_from_stat(stat, ino, &self.config)
     }
 
+    fn scratch_allowed(name: &str) -> bool {
+        SCRATCH_NAMES.contains(&name)
+    }
+
+    fn scratch_attr(&mut self, path: &str) -> Option<FileAttr> {
+        let (size, mtime) = {
+            let file = self.scratch.get(path)?;
+            (file.data.len() as u64, file.mtime)
+        };
+        let stat = Stat {
+            path: path.to_string(),
+            kind: EntryKind::File,
+            size,
+            mtime,
+        };
+        let ino = self.inodes.ino(path);
+        Some(attr_from_stat(&stat, ino, &self.config))
+    }
+
     fn attr_for_path(&mut self, path: &str) -> Result<FileAttr, i32> {
+        if let Some(attr) = self.scratch_attr(path) {
+            return Ok(attr);
+        }
         let stat = self
             .catalog
             .stat(path)
@@ -245,21 +299,29 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
             Ok(path) => path,
             Err(errno) => return reply.error(errno),
         };
-        let stat = match self.catalog.stat(&path) {
-            Ok(Some(stat)) => stat,
-            Ok(None) => return reply.error(libc::ENOENT),
-            Err(error) => return reply.error(catalog_errno(&error)),
-        };
-        let attr = self.attr(&stat);
-        reply.entry(&TTL, &attr, 0);
+        match self.attr_for_path(&path) {
+            Ok(attr) => reply.entry(&TTL, &attr, 0),
+            Err(errno) => reply.error(errno),
+        }
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
-        if let Some(fh) = fh
-            && let Some(handle) = self.handles.get(&fh)
-        {
-            reply.attr(&TTL, &open_handle_attr(handle, ino, &self.config));
-            return;
+        if let Some(fh) = fh {
+            match self.handles.get(&fh) {
+                Some(Handle::Member(handle)) => {
+                    reply.attr(&TTL, &open_handle_attr(handle, ino, &self.config));
+                    return;
+                }
+                Some(Handle::Scratch(path)) => {
+                    let path = path.clone();
+                    match self.scratch_attr(&path) {
+                        Some(attr) => reply.attr(&TTL, &attr),
+                        None => reply.error(libc::ENOENT),
+                    }
+                    return;
+                }
+                None => {}
+            }
         }
         let path = match self.inodes.path(ino) {
             Some(path) => path.to_string(),
@@ -305,6 +367,21 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
             let entry_ino = self.inodes.ino(&entry.path);
             all.push((entry.name, entry_ino, kind));
         }
+        let scratch: Vec<String> = self
+            .scratch
+            .keys()
+            .filter(|candidate| parent_of(candidate) == Some(path.as_str()))
+            .filter_map(|candidate| candidate.rsplit('/').next().map(str::to_string))
+            .collect();
+        for name in scratch {
+            let child = if path == "/" {
+                format!("/{name}")
+            } else {
+                format!("{path}/{name}")
+            };
+            let entry_ino = self.inodes.ino(&child);
+            all.push((name, entry_ino, FileType::RegularFile));
+        }
 
         let start = usize::try_from(offset).unwrap_or(0);
         for (index, (name, entry_ino, kind)) in all.iter().enumerate().skip(start) {
@@ -317,18 +394,28 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        if flags & libc::O_ACCMODE != libc::O_RDONLY {
-            return reply.error(libc::EROFS);
-        }
         let path = match self.inodes.path(ino) {
             Some(path) => path.to_string(),
             None => return reply.error(libc::ENOENT),
         };
+        if self.scratch.contains_key(&path) {
+            if flags & libc::O_TRUNC != 0
+                && let Some(file) = self.scratch.get_mut(&path)
+            {
+                file.data.clear();
+                file.mtime = unix_now();
+            }
+            let fh = self.alloc_fh();
+            self.handles.insert(fh, Handle::Scratch(path));
+            return reply.opened(fh, 0);
+        }
+        if flags & libc::O_ACCMODE != libc::O_RDONLY {
+            return reply.error(libc::EROFS);
+        }
         match self.open_member(&path) {
             Ok(handle) => {
-                let fh = self.next_fh;
-                self.next_fh = self.next_fh.wrapping_add(1).max(1);
-                self.handles.insert(fh, handle);
+                let fh = self.alloc_fh();
+                self.handles.insert(fh, Handle::Member(handle));
                 reply.opened(fh, 0);
             }
             Err(errno) => reply.error(errno),
@@ -346,7 +433,23 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
-        let Some(handle) = self.handles.get(&fh) else {
+        if let Some(Handle::Scratch(path)) = self.handles.get(&fh) {
+            let path = path.clone();
+            let data = match self.scratch.get(&path) {
+                Some(file) => file.data.clone(),
+                None => return reply.error(libc::ENOENT),
+            };
+            let offset = match usize::try_from(offset) {
+                Ok(offset) => offset,
+                Err(_) => return reply.error(libc::EINVAL),
+            };
+            if offset >= data.len() {
+                return reply.data(&[]);
+            }
+            let end = offset.saturating_add(size as usize).min(data.len());
+            return reply.data(&data[offset..end]);
+        }
+        let Some(Handle::Member(handle)) = self.handles.get(&fh) else {
             log::debug!("nzbvfs: read fh={fh} offset={offset}: unknown handle");
             return reply.error(libc::EBADF);
         };
@@ -465,6 +568,10 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
             Ok(path) => path,
             Err(errno) => return reply.error(errno),
         };
+        if self.scratch.remove(&path).is_some() {
+            self.inodes.remove_subtree(&path);
+            return reply.ok();
+        }
         match self.catalog.unlink(&path) {
             Ok(()) => {
                 self.inodes.remove_subtree(&path);
@@ -492,38 +599,89 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         &mut self,
         _req: &Request<'_>,
         _ino: u64,
-        _fh: u64,
-        _offset: i64,
-        _data: &[u8],
+        fh: u64,
+        offset: i64,
+        data: &[u8],
         _write_flags: u32,
         _flags: i32,
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
-        reply.error(libc::EROFS);
+        let path = match self.handles.get(&fh) {
+            Some(Handle::Scratch(path)) => path.clone(),
+            Some(Handle::Member(_)) => return reply.error(libc::EROFS),
+            None => return reply.error(libc::EBADF),
+        };
+        let offset = match usize::try_from(offset) {
+            Ok(offset) => offset,
+            Err(_) => return reply.error(libc::EINVAL),
+        };
+        let end = offset.saturating_add(data.len());
+        if end > MAX_SCRATCH_BYTES {
+            return reply.error(libc::EFBIG);
+        }
+        let Some(file) = self.scratch.get_mut(&path) else {
+            return reply.error(libc::ENOENT);
+        };
+        if file.data.len() < end {
+            file.data.resize(end, 0);
+        }
+        file.data[offset..end].copy_from_slice(data);
+        file.mtime = unix_now();
+        reply.written(data.len() as u32);
     }
 
     fn create(
         &mut self,
         _req: &Request<'_>,
-        _parent: u64,
-        _name: &OsStr,
+        parent: u64,
+        name: &OsStr,
         _mode: u32,
         _umask: u32,
         _flags: i32,
         reply: ReplyCreate,
     ) {
-        reply.error(libc::EROFS);
+        let Some(name_str) = name.to_str() else {
+            return reply.error(libc::EINVAL);
+        };
+        if !Self::scratch_allowed(name_str) || self.scratch.len() >= MAX_SCRATCH_FILES {
+            return reply.error(libc::EROFS);
+        }
+        let path = match self.child_path(parent, name) {
+            Ok(path) => path,
+            Err(errno) => return reply.error(errno),
+        };
+        let Some(parent_path) = parent_of(&path).map(str::to_string) else {
+            return reply.error(libc::EINVAL);
+        };
+        match self.catalog.stat(&parent_path) {
+            Ok(Some(stat)) if stat.kind == EntryKind::Dir => {}
+            Ok(_) => return reply.error(libc::ENOENT),
+            Err(error) => return reply.error(catalog_errno(&error)),
+        }
+        self.scratch.insert(
+            path.clone(),
+            Scratch {
+                data: Vec::new(),
+                mtime: unix_now(),
+            },
+        );
+        let fh = self.alloc_fh();
+        self.handles.insert(fh, Handle::Scratch(path.clone()));
+        match self.scratch_attr(&path) {
+            Some(attr) => reply.created(&TTL, &attr, 0, fh, 0),
+            None => reply.error(libc::ENOENT),
+        }
     }
 
     fn setattr(
         &mut self,
         _req: &Request<'_>,
-        _ino: u64,
+        ino: u64,
         _mode: Option<u32>,
         _uid: Option<u32>,
         _gid: Option<u32>,
-        _size: Option<u64>,
+        size: Option<u64>,
         _atime: Option<fuser::TimeOrNow>,
         _mtime: Option<fuser::TimeOrNow>,
         _ctime: Option<SystemTime>,
@@ -534,12 +692,38 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
-        reply.error(libc::EROFS);
+        let Some(path) = self.inodes.path(ino).map(str::to_string) else {
+            return reply.error(libc::ENOENT);
+        };
+        if !self.scratch.contains_key(&path) {
+            return reply.error(libc::EROFS);
+        }
+        if let Some(size) = size {
+            let size = match usize::try_from(size) {
+                Ok(size) if size <= MAX_SCRATCH_BYTES => size,
+                _ => return reply.error(libc::EFBIG),
+            };
+            if let Some(file) = self.scratch.get_mut(&path) {
+                file.data.resize(size, 0);
+                file.mtime = unix_now();
+            }
+        }
+        match self.scratch_attr(&path) {
+            Some(attr) => reply.attr(&TTL, &attr),
+            None => reply.error(libc::ENOENT),
+        }
     }
 
     fn access(&mut self, _req: &Request<'_>, ino: u64, mask: i32, reply: ReplyEmpty) {
         if mask & libc::W_OK != 0 {
-            return reply.error(libc::EROFS);
+            let scratch = self
+                .inodes
+                .path(ino)
+                .map(|path| self.scratch.contains_key(path))
+                .unwrap_or(false);
+            if !scratch {
+                return reply.error(libc::EROFS);
+            }
         }
         if self.inodes.path(ino).is_none() {
             return reply.error(libc::ENOENT);

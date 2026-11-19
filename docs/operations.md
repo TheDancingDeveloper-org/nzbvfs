@@ -16,6 +16,17 @@ Anything that breaks that — a second root, a hardlink import, a bind mount of 
 subdirectory under a different parent — turns every import back into a full
 copy. Keep the three paths on one mount.
 
+## The *arr write probe
+
+The mount is read-only: a `create`, `open(O_WRONLY)`, `write` or `setattr` on
+a catalogue path returns `EROFS`. The one exception is the root-folder probe
+Sonarr, Radarr and Prowlarr run when a folder is added: each writes
+`<app>_write_test.txt` into the folder it is checking and unlinks it again.
+Those three names are accepted into an in-memory buffer capped at 64 KiB and
+dropped on `unlink`; nothing is written to the store and no other name is
+writable. Without it the apps report the folder as "not writable by user
+'abc'" even though the import rename works.
+
 ## Start order
 
 1. The nzbvfs stack (`personal/nzbvfs` in the ops repo) comes up first: it
