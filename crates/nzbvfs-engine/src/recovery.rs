@@ -35,7 +35,7 @@ pub const INDEX_SCAN_CAP: u64 = 8 * 1024 * 1024;
 /// How much recovery data is inspected at open, across volumes. Recovery
 /// volumes are read on demand at repair time; this only answers "how much
 /// parity does this set have".
-pub const RECOVERY_SCAN_CAP: u64 = 32 * 1024 * 1024;
+pub const RECOVERY_SCAN_CAP: u64 = 256 * 1024 * 1024;
 /// The most source data one repair may hold in memory. Past it the read fails
 /// as it did before repair existed, and the title is counted `too_large`.
 pub const REPAIR_MAX_BYTES: u64 = 512 * 1024 * 1024;
@@ -121,7 +121,7 @@ pub struct RepairSession<S: ByteSource> {
     source: Arc<S>,
     layout: ParityLayout,
     descriptors: Vec<VolumeDescriptor>,
-    budget: RepairBudget,
+    budget: Arc<RepairBudget>,
     counters: Arc<RepairCounters>,
     sink: Arc<dyn RepairSink>,
     deadline: Duration,
@@ -151,7 +151,7 @@ pub(crate) fn session_from_layout<S: ByteSource>(
     volumes: &[VolumeLayout],
     counters: Arc<RepairCounters>,
     sink: Arc<dyn RepairSink>,
-    budget: RepairBudget,
+    budget: Arc<RepairBudget>,
     deadline: Duration,
 ) -> Arc<RepairSession<S>> {
     let descriptors = volumes
@@ -177,6 +177,23 @@ pub(crate) fn session_from_layout<S: ByteSource>(
 
 fn base_name(name: &str) -> &str {
     name.rsplit('/').next().unwrap_or(name)
+}
+
+/// Coalesce sorted article spans so a slice that straddles an article
+/// boundary still counts as covered.
+fn merge_spans(spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for &(from, to) in spans {
+        match merged.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => merged.push((from, to)),
+        }
+    }
+    merged
+}
+
+fn covered(merged: &[(u64, u64)], start: u64, end: u64) -> bool {
+    merged.iter().any(|(from, to)| *from <= start && *to >= end)
 }
 
 /// Discover a release's PAR2 set from the NZB.
@@ -294,6 +311,17 @@ async fn fetch_volume<S: ByteSource>(
     layout: &VolumeLayout,
     cap: u64,
 ) -> Result<Vec<u8>, String> {
+    // Refuse before downloading: the encoded size bounds the decoded size, so
+    // a volume over the cap must not be pulled into memory to find that out.
+    let encoded: u64 = layout.segments.iter().fold(0u64, |total, segment| {
+        total.saturating_add(segment.encoded_bytes)
+    });
+    if encoded > cap {
+        return Err(format!(
+            "{:?} encodes {encoded} bytes, over the {cap}-byte scan cap",
+            layout.name
+        ));
+    }
     let mut spans = Vec::with_capacity(layout.segments.len());
     let mut length = layout.length;
     for (index, segment) in layout.segments.iter().enumerate() {
@@ -355,6 +383,14 @@ impl<S: ByteSource> RepairSession<S> {
         {
             return Err(RepairFailure::Busy);
         }
+        /// Clears the busy flag even when the repair panics.
+        struct Busy<'a>(&'a AtomicBool);
+        impl Drop for Busy<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _busy = Busy(&self.busy);
         self.counters.attempt();
         let outcome = self.repair_locked(&volume, seg_index).await;
         match &outcome {
@@ -363,7 +399,6 @@ impl<S: ByteSource> RepairSession<S> {
                 .succeed(outcome.blocks, outcome.decoded.data.len()),
             Err(_) => self.counters.fail(),
         }
-        self.busy.store(false, Ordering::Release);
         outcome
     }
 
@@ -445,28 +480,36 @@ impl<S: ByteSource> RepairSession<S> {
             source_bytes.insert(file.name.clone(), bytes);
             spans.insert(file.name.clone(), file_spans);
         }
+        // A slice is present when the articles that were read between them
+        // cover it; an article boundary in the middle of a slice is normal,
+        // because the poster's article size and the set's slice size are
+        // independent.
+        let merged: HashMap<String, Vec<(u64, u64)>> = spans
+            .iter()
+            .map(|(file, spans)| (file.clone(), merge_spans(spans)))
+            .collect();
         let covers = |file: &str, block_start: u64, block_end: u64, length: u64| -> bool {
             let block_end = block_end.min(length);
-            spans.get(file).is_some_and(|spans| {
-                spans
-                    .iter()
-                    .any(|(from, to)| *from <= block_start && *to >= block_end)
-            })
+            merged
+                .get(file)
+                .is_some_and(|spans| covered(spans, block_start, block_end))
         };
-        // The slices this repair must reconstruct: those of the gap.
+        // Slice numbers are set-wide: the file's first slice plus the local
+        // index. `begin` and `end` are offsets inside this volume, which is
+        // this file.
+        let block_size_u64 = self.layout.block_size;
         let mut wanted = Vec::new();
-        let first_block = begin / self.layout.block_size;
-        let last_block = (end.saturating_sub(1)) / self.layout.block_size;
-        for block in first_block..=last_block {
-            let local = usize::try_from(block.saturating_sub(plan.first_slice))
-                .map_err(|_| RepairFailure::Geometry("slice index overflow".into()))?;
-            let global = usize::try_from(block)
-                .map_err(|_| RepairFailure::Geometry("slice index overflow".into()))?;
-            let block_start = block * self.layout.block_size;
-            let block_end = block_start.saturating_add(self.layout.block_size);
+        let first_local = begin / block_size_u64;
+        let last_local = (end.saturating_sub(1)) / block_size_u64;
+        for local in first_local..=last_local {
+            let global = plan.first_slice.saturating_add(local);
+            let block_start = local * block_size_u64;
+            let block_end = block_start.saturating_add(block_size_u64);
             if !covers(&plan.name, block_start, block_end, plan.size) {
-                let _ = local;
-                wanted.push(global);
+                wanted.push(
+                    usize::try_from(global)
+                        .map_err(|_| RepairFailure::Geometry("slice index overflow".into()))?,
+                );
             }
         }
         if wanted.is_empty() {
@@ -552,10 +595,10 @@ impl<S: ByteSource> RepairSession<S> {
         .map_err(|error| RepairFailure::Repair(error.to_string()))?;
         // Fill the gap from the reconstructed slices.
         let mut gap = vec![0u8; usize::try_from(end - begin).map_err(|_| RepairFailure::TooLarge)?];
-        let block_size = self.layout.block_size;
         for (global, data) in &repaired {
-            let slice_start = (*global as u64) * block_size;
-            let slice_end = slice_start.saturating_add(block_size);
+            let local = (*global as u64).saturating_sub(plan.first_slice);
+            let slice_start = local * block_size_u64;
+            let slice_end = slice_start.saturating_add(block_size_u64);
             let from = slice_start.max(begin);
             let to = slice_end.min(end);
             if to <= from {
@@ -667,6 +710,7 @@ pub struct RepairPolicy {
     deadline: Duration,
     sink: Arc<dyn RepairSink>,
     counters: Arc<RepairCounters>,
+    budget: Arc<RepairBudget>,
 }
 
 impl RepairPolicy {
@@ -676,6 +720,7 @@ impl RepairPolicy {
             deadline,
             sink,
             counters: Arc::new(RepairCounters::default()),
+            budget: Arc::new(RepairBudget::new(max_blocks_per_hour)),
         }
     }
 
@@ -703,7 +748,7 @@ impl RepairPolicy {
             volumes,
             self.counters.clone(),
             self.sink.clone(),
-            RepairBudget::new(self.max_blocks_per_hour),
+            self.budget.clone(),
             self.deadline,
         )
     }

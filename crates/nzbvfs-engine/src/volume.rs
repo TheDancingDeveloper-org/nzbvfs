@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{OpenError, ReadError, invalid};
 use crate::layout::{SegmentRef, VolumeLayout};
-use crate::recovery::RepairSession;
+use crate::recovery::{RepairFailure, RepairSession};
 use crate::source::{ByteSource, Decoded, MessageId, SizeHint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub(crate) struct Volume<S: ByteSource> {
     /// Articles this volume repaired itself. The durable cache is the sink in
     /// production, but a read of the volume that follows a repair must not
     /// repair the same article again when no cache is configured.
-    repaired: Mutex<HashMap<usize, Decoded>>,
+    repaired: Arc<Mutex<HashMap<usize, Decoded>>>,
 }
 
 impl<S: ByteSource> Volume<S> {
@@ -66,7 +66,7 @@ impl<S: ByteSource> Volume<S> {
                 ratio: None,
             }),
             repair: OnceLock::new(),
-            repaired: Mutex::new(HashMap::new()),
+            repaired: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -356,21 +356,23 @@ impl<S: ByteSource> Volume<S> {
         let name = self.name.clone();
         let deadline = session.deadline();
         let counters = session.counters().clone();
-        let mut task = tokio::spawn(async move { session.repair(name, index).await });
-        match tokio::time::timeout(deadline, &mut task).await {
-            Ok(Ok(Ok(outcome))) => {
-                let decoded = outcome.decoded;
-                if let Ok(mut repaired) = self.repaired.lock() {
-                    repaired.insert(index, decoded.clone());
-                }
-                Ok((
-                    Span {
-                        begin: decoded.begin,
-                        end: decoded.end,
-                    },
-                    decoded,
-                ))
+        let repaired = self.repaired.clone();
+        let mut task = tokio::spawn(async move {
+            let outcome = session.repair(name, index).await;
+            if let (Ok(outcome), Ok(mut map)) = (&outcome, repaired.lock()) {
+                map.insert(index, outcome.decoded.clone());
             }
+            outcome
+        });
+        match tokio::time::timeout(deadline, &mut task).await {
+            Ok(Ok(Ok(outcome))) => Ok((
+                Span {
+                    begin: outcome.decoded.begin,
+                    end: outcome.decoded.end,
+                },
+                outcome.decoded,
+            )),
+            Ok(Ok(Err(RepairFailure::Busy))) => Err(ReadError::RepairPending { id }),
             Ok(Ok(Err(failure))) => Err(ReadError::Repair {
                 detail: failure.to_string(),
             }),
