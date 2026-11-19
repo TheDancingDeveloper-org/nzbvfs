@@ -6,7 +6,8 @@ media.
 
 ## Status
 
-`incubating` — MVP1 in progress. Design: `design/mvp1-design.md`.
+`incubating` — MVP1 in progress. Design: `design/mvp1-design.md`. Current
+state, evidence and the open queue: `docs/handover-2026-11-19.md`.
 
 ## Layout
 
