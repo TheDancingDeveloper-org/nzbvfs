@@ -2230,6 +2230,16 @@ dependencies = [
 [[package]]
 name = "nzbvfs-catalog"
 version = "0.1.0"
+dependencies = [
+ "atlas",
+ "nzbvfs-article",
+ "nzbvfs-engine",
+ "nzbvfs-fixture",
+ "nzbvfs-nzb",
+ "rusqlite",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "nzbvfs-engine"

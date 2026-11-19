@@ -1,0 +1,686 @@
+//! The catalogue connection and its operations.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use nzbvfs_engine::Layout;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::error::{CatalogError, Result, is_unique_violation};
+use crate::migrate;
+use crate::model::{DirEntry, EntryKind, Member, NewMember, Stat, State};
+use crate::path::{ancestors, like_subtree, name, normalize, parent, within};
+
+const MEMBER_COLUMNS: &str = "id, path, nzb_blob, member_index, size, mtime, layout_json, \
+                              state, sab_nzo_id, category, error";
+
+/// A sqlite catalogue shared cheaply between threads.
+#[derive(Clone)]
+pub struct Catalog {
+    inner: Arc<Mutex<Connection>>,
+}
+
+impl std::fmt::Debug for Catalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Catalog").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DirState {
+    explicit_mtime: Option<i64>,
+    descendant_mtime: i64,
+}
+
+impl DirState {
+    fn mtime(self) -> i64 {
+        self.explicit_mtime.unwrap_or(0).max(self.descendant_mtime)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Namespace {
+    files: BTreeMap<String, Stat>,
+    dirs: BTreeMap<String, DirState>,
+}
+
+impl Catalog {
+    /// Open (or create) a catalogue database and run its migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_connection(Connection::open(path)?)
+    }
+
+    /// Open a private in-memory catalogue, for tests and one-shot imports.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(mut connection: Connection) -> Result<Self> {
+        connection.busy_timeout(Duration::from_secs(5))?;
+        // `journal_mode` returns a row; execute_batch passes the statement to
+        // sqlite3_exec, which ignores the result instead of failing on it.
+        connection.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;",
+        )?;
+        migrate::apply(&mut connection)?;
+        Ok(Catalog {
+            inner: Arc::new(Mutex::new(connection)),
+        })
+    }
+
+    /// The applied schema version.
+    pub fn schema_version(&self) -> Result<u32> {
+        let connection = self.lock()?;
+        migrate::version(&connection)
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.inner.lock().map_err(|_| CatalogError::Poisoned)
+    }
+
+    /// Insert one member in `pending`. The path is normalised and checked
+    /// against the member and directory namespaces before the schema's unique
+    /// constraints see it.
+    pub fn insert(&self, member: &NewMember) -> Result<i64> {
+        let path = normalize(&member.path)?;
+        if path == "/" {
+            return Err(CatalogError::InvalidPath(
+                "the root cannot be a member".into(),
+            ));
+        }
+        if member.nzb_blob.is_empty() {
+            return Err(CatalogError::InvalidPath(
+                "a member must carry its NZB".into(),
+            ));
+        }
+        let size = i64::try_from(member.size)
+            .map_err(|_| CatalogError::InvalidPath("size does not fit sqlite".into()))?;
+        let member_index = i64::from(member.member_index);
+
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_file_destination(&tx, &path, None)?;
+
+        let inserted = tx.execute(
+            "INSERT INTO members
+                (path, nzb_blob, member_index, size, mtime, layout_json,
+                 state, sab_nzo_id, category, error)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'pending', ?6, ?7, NULL)",
+            params![
+                path,
+                member.nzb_blob,
+                member_index,
+                size,
+                member.mtime,
+                member.sab_nzo_id,
+                member.category,
+            ],
+        );
+        match inserted {
+            Ok(_) => {}
+            Err(error) if is_unique_violation(&error) => {
+                return Err(CatalogError::AlreadyExists(path));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Publish a pending member: validate and store the layout, take the final
+    /// member size from it, store the caller's mtime, and set `ready` in one
+    /// statement. A bad layout leaves the row untouched and `pending`.
+    pub fn mark_ready(&self, id: i64, layout: &Layout, mtime: i64) -> Result<()> {
+        let json = layout.to_json().map_err(CatalogError::from)?;
+
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, i64, String)> = tx
+            .query_row(
+                "SELECT path, member_index, state FROM members WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((path, member_index, state)) = row else {
+            return Err(CatalogError::NotFound(format!("member id {id}")));
+        };
+        let state = State::parse(&state)?;
+        if state != State::Pending {
+            return Err(CatalogError::InvalidTransition {
+                path,
+                state: state.as_str(),
+            });
+        }
+        let member_index = u32::try_from(member_index)
+            .map_err(|_| CatalogError::Corrupt("negative member index".into()))?;
+        let member = layout.members.get(member_index as usize).ok_or_else(|| {
+            CatalogError::Corrupt(format!(
+                "layout has no member index {member_index} for {path:?}"
+            ))
+        })?;
+        let size = i64::try_from(member.size)
+            .map_err(|_| CatalogError::InvalidPath("size does not fit sqlite".into()))?;
+
+        let changed = tx.execute(
+            "UPDATE members
+             SET state = 'ready', layout_json = ?2, size = ?3, mtime = ?4, error = NULL
+             WHERE id = ?1 AND state = 'pending'",
+            params![id, json, size, mtime],
+        )?;
+        if changed != 1 {
+            let now: Option<String> = tx
+                .query_row("SELECT state FROM members WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let Some(now) = now else {
+                return Err(CatalogError::NotFound(format!("member id {id}")));
+            };
+            let state = State::parse(&now)?;
+            return Err(CatalogError::InvalidTransition {
+                path,
+                state: state.as_str(),
+            });
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fail a pending member with the reason Sonarr will see. Only `pending`
+    /// rows move; a ready or failed row is refused.
+    pub fn mark_failed(&self, id: i64, error: &str) -> Result<()> {
+        if error.trim().is_empty() {
+            return Err(CatalogError::InvalidPath(
+                "a failed member needs an error".into(),
+            ));
+        }
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT path, state FROM members WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((path, state)) = row else {
+            return Err(CatalogError::NotFound(format!("member id {id}")));
+        };
+        let state = State::parse(&state)?;
+        if state != State::Pending {
+            return Err(CatalogError::InvalidTransition {
+                path,
+                state: state.as_str(),
+            });
+        }
+        let changed = tx.execute(
+            "UPDATE members
+             SET state = 'failed', layout_json = NULL, error = ?2
+             WHERE id = ?1 AND state = 'pending'",
+            params![id, error],
+        )?;
+        if changed != 1 {
+            return Err(CatalogError::InvalidTransition {
+                path,
+                state: state.as_str(),
+            });
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// One row by path, in any state. An absent path is `None`, never a panic.
+    pub fn member(&self, path: &str) -> Result<Option<Member>> {
+        let path = normalize(path)?;
+        let connection = self.lock()?;
+        self.member_on(&connection, &path)
+    }
+
+    /// One row by id, in any state.
+    pub fn member_by_id(&self, id: i64) -> Result<Option<Member>> {
+        let connection = self.lock()?;
+        let sql = format!("SELECT {MEMBER_COLUMNS} FROM members WHERE id = ?1");
+        let row = connection.query_row(&sql, [id], raw_member).optional()?;
+        row.map(build_member).transpose()
+    }
+
+    fn member_on(&self, connection: &Connection, path: &str) -> Result<Option<Member>> {
+        let sql = format!("SELECT {MEMBER_COLUMNS} FROM members WHERE path = ?1");
+        let row = connection.query_row(&sql, [path], raw_member).optional()?;
+        row.map(build_member).transpose()
+    }
+
+    /// Stat a path. Only `ready` members are visible as files; every ancestor
+    /// of one is a directory, as is an explicit `mkdir`.
+    pub fn stat(&self, path: &str) -> Result<Option<Stat>> {
+        let path = normalize(path)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let namespace = namespace(&tx)?;
+        let stat = if let Some(file) = namespace.files.get(&path) {
+            Some(file.clone())
+        } else {
+            namespace.dirs.get(&path).map(|dir| Stat {
+                path: path.clone(),
+                kind: EntryKind::Dir,
+                size: 0,
+                mtime: dir.mtime(),
+            })
+        };
+        tx.commit()?;
+        Ok(stat)
+    }
+
+    /// List a directory's direct children, files and directories together,
+    /// sorted by name. An absent path or a file is `None`.
+    pub fn list_dir(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
+        let path = normalize(path)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let namespace = namespace(&tx)?;
+        if namespace.files.contains_key(&path) || !namespace.dirs.contains_key(&path) {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let mut children: BTreeMap<String, DirEntry> = BTreeMap::new();
+        for (child_path, file) in &namespace.files {
+            if parent(child_path) == Some(path.as_str())
+                && let Some(child_name) = name(child_path)
+            {
+                children.insert(
+                    child_name.to_string(),
+                    DirEntry {
+                        name: child_name.to_string(),
+                        path: child_path.clone(),
+                        kind: EntryKind::File,
+                        size: file.size,
+                        mtime: file.mtime,
+                    },
+                );
+            }
+        }
+        for (child_path, dir) in &namespace.dirs {
+            if child_path != &path
+                && parent(child_path) == Some(path.as_str())
+                && let Some(child_name) = name(child_path)
+            {
+                children.insert(
+                    child_name.to_string(),
+                    DirEntry {
+                        name: child_name.to_string(),
+                        path: child_path.clone(),
+                        kind: EntryKind::Dir,
+                        size: 0,
+                        mtime: dir.mtime(),
+                    },
+                );
+            }
+        }
+        tx.commit()?;
+        Ok(Some(children.into_values().collect()))
+    }
+
+    /// Create an explicit directory. Its parent must already be a directory;
+    /// unlike a rename, `mkdir` does not invent a chain of parents.
+    pub fn mkdir(&self, path: &str, mtime: i64) -> Result<()> {
+        let path = normalize(path)?;
+        if path == "/" {
+            return Err(CatalogError::AlreadyExists(path));
+        }
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_dir_destination(&tx, &path)?;
+        let parent_path = parent(&path).ok_or_else(|| CatalogError::NotFound(path.clone()))?;
+        if !is_dir(&tx, parent_path)? {
+            return Err(CatalogError::NotADirectory(parent_path.to_string()));
+        }
+        let inserted = tx.execute(
+            "INSERT INTO directories (path, mtime) VALUES (?1, ?2)",
+            params![path, mtime],
+        );
+        match inserted {
+            Ok(_) => {}
+            Err(error) if is_unique_violation(&error) => {
+                return Err(CatalogError::AlreadyExists(path));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Rename a member or a directory. Only `path` is rewritten; a directory
+    /// rewrites the rows underneath it. Missing intermediate directories are
+    /// derived from the new path.
+    pub fn rename(&self, from: &str, to: &str) -> Result<()> {
+        let from = normalize(from)?;
+        let to = normalize(to)?;
+        if from == "/" {
+            return Err(CatalogError::InvalidPath(
+                "the root cannot be renamed".into(),
+            ));
+        }
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let source: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, state FROM members WHERE path = ?1",
+                [&from],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((id, _state)) = source {
+            if from == to {
+                tx.commit()?;
+                return Ok(());
+            }
+            if to == "/" {
+                return Err(CatalogError::AlreadyExists(to));
+            }
+            check_file_destination(&tx, &to, Some(id))?;
+            let updated = tx.execute(
+                "UPDATE members SET path = ?2 WHERE id = ?1",
+                params![id, to],
+            );
+            match updated {
+                Ok(_) => {}
+                Err(error) if is_unique_violation(&error) => {
+                    return Err(CatalogError::AlreadyExists(to));
+                }
+                Err(error) => return Err(error.into()),
+            }
+            tx.commit()?;
+            return Ok(());
+        }
+
+        if !is_dir(&tx, &from)? {
+            return Err(CatalogError::NotFound(from));
+        }
+        if from == to {
+            tx.commit()?;
+            return Ok(());
+        }
+        if within(&to, &from) {
+            return Err(CatalogError::InvalidPath(format!(
+                "cannot move {from:?} inside itself at {to:?}"
+            )));
+        }
+        check_dir_destination(&tx, &to)?;
+
+        let member_prefix = like_subtree(&from);
+        tx.execute(
+            "UPDATE members
+             SET path = ?2 || substr(path, length(?1) + 1)
+             WHERE path = ?1 OR path LIKE ?3 ESCAPE '\\'",
+            params![from, to, member_prefix],
+        )?;
+        let dir_prefix = like_subtree(&from);
+        tx.execute(
+            "UPDATE directories
+             SET path = ?2 || substr(path, length(?1) + 1)
+             WHERE path = ?1 OR path LIKE ?3 ESCAPE '\\'",
+            params![from, to, dir_prefix],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove one member row. A directory is refused here; use `rmdir`.
+    pub fn unlink(&self, path: &str) -> Result<()> {
+        let path = normalize(path)?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute("DELETE FROM members WHERE path = ?1", [&path])?;
+        if removed == 0 {
+            if is_dir(&tx, &path)? {
+                return Err(CatalogError::IsADirectory(path));
+            }
+            return Err(CatalogError::NotFound(path));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove an empty explicit directory. Derived directories disappear with
+    /// their last leaf and are not removed here.
+    pub fn rmdir(&self, path: &str) -> Result<()> {
+        let path = normalize(path)?;
+        if path == "/" {
+            return Err(CatalogError::NotEmpty(path));
+        }
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !is_dir(&tx, &path)? {
+            return Err(CatalogError::NotFound(path));
+        }
+        let has_members: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM members WHERE path LIKE ?1 ESCAPE '\\')",
+            [like_subtree(&path)],
+            |row| row.get(0),
+        )?;
+        if has_members {
+            return Err(CatalogError::NotEmpty(path));
+        }
+        let child_dirs: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM directories WHERE path LIKE ?1 ESCAPE '\\')",
+            [like_subtree(&path)],
+            |row| row.get(0),
+        )?;
+        if child_dirs {
+            return Err(CatalogError::NotEmpty(path));
+        }
+        let removed = tx.execute("DELETE FROM directories WHERE path = ?1", [&path])?;
+        if removed == 0 {
+            return Err(CatalogError::NotEmpty(path));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+type RawMember = (
+    i64,
+    String,
+    Vec<u8>,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn raw_member(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMember> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+    ))
+}
+
+fn build_member(raw: RawMember) -> Result<Member> {
+    let (
+        id,
+        path,
+        nzb_blob,
+        member_index,
+        size,
+        mtime,
+        layout_json,
+        state,
+        sab_nzo_id,
+        category,
+        error,
+    ) = raw;
+    let member_index = u32::try_from(member_index)
+        .map_err(|_| CatalogError::Corrupt("negative member index".into()))?;
+    let size = u64::try_from(size)
+        .map_err(|_| CatalogError::Corrupt(format!("negative size for {path:?}")))?;
+    Ok(Member {
+        id,
+        path,
+        nzb_blob,
+        member_index,
+        size,
+        mtime,
+        layout_json,
+        state: State::parse(&state)?,
+        sab_nzo_id,
+        category,
+        error,
+    })
+}
+
+fn namespace(connection: &Connection) -> Result<Namespace> {
+    let mut namespace = Namespace::default();
+    namespace.dirs.insert(
+        "/".into(),
+        DirState {
+            explicit_mtime: Some(0),
+            descendant_mtime: 0,
+        },
+    );
+
+    let mut files =
+        connection.prepare("SELECT path, size, mtime FROM members WHERE state = 'ready'")?;
+    let mut rows = files.query([])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let size: i64 = row.get(1)?;
+        let mtime: i64 = row.get(2)?;
+        let size = u64::try_from(size)
+            .map_err(|_| CatalogError::Corrupt(format!("negative size for {path:?}")))?;
+        if !path.starts_with('/') {
+            return Err(CatalogError::Corrupt(format!(
+                "stored path is not absolute: {path:?}"
+            )));
+        }
+        for directory in ancestors(&path) {
+            let dir = namespace.dirs.entry(directory).or_default();
+            dir.descendant_mtime = dir.descendant_mtime.max(mtime);
+        }
+        namespace.files.insert(
+            path.clone(),
+            Stat {
+                path,
+                kind: EntryKind::File,
+                size,
+                mtime,
+            },
+        );
+    }
+
+    let mut directories = connection.prepare("SELECT path, mtime FROM directories")?;
+    let mut rows = directories.query([])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let mtime: i64 = row.get(1)?;
+        if !path.starts_with('/') {
+            return Err(CatalogError::Corrupt(format!(
+                "stored directory is not absolute: {path:?}"
+            )));
+        }
+        for directory in ancestors(&path) {
+            let dir = namespace.dirs.entry(directory).or_default();
+            dir.descendant_mtime = dir.descendant_mtime.max(mtime);
+        }
+        namespace.dirs.entry(path).or_default().explicit_mtime = Some(mtime);
+    }
+
+    Ok(namespace)
+}
+
+fn check_file_destination(connection: &Connection, path: &str, ignore: Option<i64>) -> Result<()> {
+    let mut members = connection.prepare("SELECT id, path FROM members")?;
+    let mut rows = members.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let existing: String = row.get(1)?;
+        if Some(id) == ignore {
+            continue;
+        }
+        if existing == path {
+            return Err(CatalogError::AlreadyExists(path.to_string()));
+        }
+        if within(path, &existing) {
+            return Err(CatalogError::NotADirectory(existing));
+        }
+        if within(&existing, path) {
+            return Err(CatalogError::AlreadyExists(path.to_string()));
+        }
+    }
+    let mut directories = connection.prepare("SELECT path FROM directories")?;
+    let mut rows = directories.query([])?;
+    while let Some(row) = rows.next()? {
+        let existing: String = row.get(0)?;
+        if within(&existing, path) {
+            return Err(CatalogError::AlreadyExists(path.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn check_dir_destination(connection: &Connection, path: &str) -> Result<()> {
+    let mut members = connection.prepare("SELECT path FROM members")?;
+    let mut rows = members.query([])?;
+    while let Some(row) = rows.next()? {
+        let existing: String = row.get(0)?;
+        if existing == path || within(&existing, path) {
+            return Err(CatalogError::AlreadyExists(path.to_string()));
+        }
+        if within(path, &existing) {
+            return Err(CatalogError::NotADirectory(existing));
+        }
+    }
+    let mut directories = connection.prepare("SELECT path FROM directories")?;
+    let mut rows = directories.query([])?;
+    while let Some(row) = rows.next()? {
+        let existing: String = row.get(0)?;
+        if within(&existing, path) {
+            return Err(CatalogError::AlreadyExists(path.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn is_dir(connection: &Connection, path: &str) -> Result<bool> {
+    if path == "/" {
+        return Ok(true);
+    }
+    let explicit: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM directories WHERE path = ?1)",
+        [path],
+        |row| row.get(0),
+    )?;
+    if explicit {
+        return Ok(true);
+    }
+    let derived: bool = connection.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM members
+            WHERE state = 'ready' AND path LIKE ?1 ESCAPE '\\'
+        )",
+        [like_subtree(path)],
+        |row| row.get(0),
+    )?;
+    Ok(derived)
+}
