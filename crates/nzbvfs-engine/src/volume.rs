@@ -8,8 +8,10 @@
 //! reads and seeks inside a volume converge in a fetch or two.
 
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
+
+use tokio::sync::Semaphore;
 
 use crate::error::{OpenError, ReadError, invalid};
 use crate::layout::{SegmentRef, VolumeLayout};
@@ -34,6 +36,26 @@ struct State {
     ratio: Option<f64>,
 }
 
+/// The window a fresh, or freshly seeked, reader prefetches.
+pub const PREFETCH_MIN_BYTES: u64 = 4 * 1024 * 1024;
+/// The window sequential reads grow to.
+pub const PREFETCH_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Started indices remembered per volume before the set is reset.
+const PREFETCH_TRACKED: usize = 4096;
+
+/// Readahead for one volume (#32). Articles are fetched one at a time by the
+/// read path; this starts the ones a read covers, and a window past it,
+/// concurrently in the background. The source is single-flight, so the read
+/// that follows joins a fetch already in flight instead of repeating it.
+struct Prefetch {
+    /// Bounds background fetches engine-wide.
+    permits: Arc<Semaphore>,
+    window: u64,
+    expected: Option<u64>,
+    /// Article indices already started in the current sequential run.
+    started: HashSet<usize>,
+}
+
 pub(crate) struct Volume<S: ByteSource> {
     pub name: String,
     pub segments: Vec<SegmentRef>,
@@ -45,6 +67,7 @@ pub(crate) struct Volume<S: ByteSource> {
     /// production, but a read of the volume that follows a repair must not
     /// repair the same article again when no cache is configured.
     repaired: Arc<Mutex<HashMap<usize, Decoded>>>,
+    prefetch: OnceLock<Mutex<Prefetch>>,
 }
 
 impl<S: ByteSource> Volume<S> {
@@ -67,6 +90,7 @@ impl<S: ByteSource> Volume<S> {
             }),
             repair: OnceLock::new(),
             repaired: Arc::new(Mutex::new(HashMap::new())),
+            prefetch: OnceLock::new(),
         })
     }
 
@@ -75,6 +99,95 @@ impl<S: ByteSource> Volume<S> {
     /// as it did before repair existed.
     pub fn attach_repair(&self, session: Arc<RepairSession<S>>) {
         let _ = self.repair.set(session);
+    }
+
+    /// Turn on background readahead, bounded by `permits`. Only worth it when
+    /// the source keeps what it fetches (the segment cache); without one the
+    /// prefetched bytes would be discarded.
+    pub fn attach_prefetch(&self, permits: Arc<Semaphore>) {
+        let _ = self.prefetch.set(Mutex::new(Prefetch {
+            permits,
+            window: PREFETCH_MIN_BYTES,
+            expected: None,
+            started: HashSet::new(),
+        }));
+    }
+
+    /// Start background fetches for `[offset, end)` and the readahead window
+    /// past it. Never waits: a full semaphore queues the tasks.
+    fn start_prefetch(&self, offset: u64, end: u64) {
+        let Some(prefetch) = self.prefetch.get() else {
+            return;
+        };
+        let Ok(mut prefetch) = prefetch.lock() else {
+            return;
+        };
+        let sequential = prefetch.expected == Some(offset);
+        if sequential {
+            prefetch.window = prefetch.window.saturating_mul(2).min(PREFETCH_MAX_BYTES);
+        } else {
+            prefetch.window = PREFETCH_MIN_BYTES;
+            prefetch.started.clear();
+        }
+        prefetch.expected = Some(end);
+        let length = self.length().unwrap_or(0);
+        let last_byte = end
+            .saturating_add(prefetch.window)
+            .min(length)
+            .saturating_sub(1);
+        let (Ok(first), Ok(last)) = (self.index_for(offset), self.index_for(last_byte)) else {
+            return;
+        };
+        // An estimate can land one article off either way; widen by one.
+        let first = first.saturating_sub(1);
+        let last = (last + 1).min(self.segments.len().saturating_sub(1));
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        for index in first..=last {
+            if !prefetch.started.insert(index) {
+                continue;
+            }
+            let Some(segment) = self.segments.get(index) else {
+                continue;
+            };
+            let Ok(id) = MessageId::parse(&segment.message_id) else {
+                continue;
+            };
+            let hint = SizeHint::encoded(segment.encoded_bytes);
+            let source = self.source.clone();
+            let permits = prefetch.permits.clone();
+            handle.spawn(async move {
+                let Ok(_permit) = permits.acquire_owned().await else {
+                    return;
+                };
+                // The result lands in the cache; a failure is retried, with
+                // repair, by the read that needs the article.
+                let _ = source.fetch(&id, hint).await;
+            });
+        }
+        // A long sequential run must not grow the set without bound; losing
+        // it only means a later read may start an already-cached fetch.
+        if prefetch.started.len() > PREFETCH_TRACKED {
+            prefetch.started.clear();
+        }
+    }
+
+    /// The article covering `offset`: a learned span if one covers it, else
+    /// the estimate.
+    fn index_for(&self, offset: u64) -> Result<usize, ReadError> {
+        let known = {
+            let state = self.lock_state()?;
+            state
+                .spans
+                .iter()
+                .find(|(_, span)| span.begin <= offset && offset < span.end)
+                .map(|(index, _)| *index)
+        };
+        match known {
+            Some(index) => Ok(index),
+            None => self.estimate_index(offset),
+        }
     }
 
     pub fn from_layout(layout: &VolumeLayout, source: Arc<S>) -> Result<Self, OpenError> {
@@ -159,6 +272,7 @@ impl<S: ByteSource> Volume<S> {
                 len: buf.len() as u64,
                 size: length,
             })?;
+        self.start_prefetch(offset, end);
         let mut filled = 0usize;
         while offset < end {
             let (index, span, decoded) = self.locate(offset).await?;
@@ -453,5 +567,107 @@ impl<S: ByteSource> Volume<S> {
             }
         }
         Ok(self.segments.len() - 1)
+    }
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::source::{ArticleError, ArticleSource};
+
+    const ARTICLE: u64 = 64 * 1024;
+    const ARTICLES: usize = 20;
+
+    /// Article `n` covers `[n*ARTICLE, (n+1)*ARTICLE)`. Each fetch takes a
+    /// while, so concurrent fetches overlap and can be counted.
+    #[derive(Default)]
+    struct SlowSource {
+        calls: AtomicUsize,
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl ArticleSource for SlowSource {
+        async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let n: u64 = id
+                .as_str()
+                .trim_start_matches(['<', 'a'])
+                .split('@')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            Ok(Decoded {
+                begin: n * ARTICLE,
+                end: (n + 1) * ARTICLE,
+                data: Bytes::from(vec![n as u8; ARTICLE as usize]),
+                crc_ok: Some(true),
+                meta: Default::default(),
+            })
+        }
+    }
+
+    fn volume(source: Arc<SlowSource>) -> Volume<SlowSource> {
+        let segments = (0..ARTICLES)
+            .map(|n| SegmentRef {
+                message_id: format!("<a{n}@prefetch.test>"),
+                number: n as u32 + 1,
+                encoded_bytes: ARTICLE,
+            })
+            .collect();
+        let volume = Volume::new("v".into(), segments, source).unwrap();
+        volume.set_length(ARTICLES as u64 * ARTICLE).unwrap();
+        volume
+    }
+
+    async fn settle(source: &SlowSource, calls: usize) {
+        for _ in 0..200 {
+            if source.calls.load(Ordering::SeqCst) >= calls
+                && source.in_flight.load(Ordering::SeqCst) == 0
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn without_prefetch_a_read_fetches_only_its_article() {
+        let source = Arc::new(SlowSource::default());
+        let volume = volume(source.clone());
+        let mut buf = [0u8; 16];
+        volume.read_at(0, &mut buf).await.unwrap();
+        settle(&source, 1).await;
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_starts_the_window_concurrently_and_within_the_bound() {
+        let source = Arc::new(SlowSource::default());
+        let volume = volume(source.clone());
+        volume.attach_prefetch(Arc::new(Semaphore::new(4)));
+        let mut buf = [0u8; 16];
+        volume.read_at(0, &mut buf).await.unwrap();
+        assert_eq!(buf, [0u8; 16]);
+        // The 4 MiB window covers all 20 articles of 64 KiB.
+        settle(&source, ARTICLES).await;
+        assert!(
+            source.calls.load(Ordering::SeqCst) >= ARTICLES,
+            "every article in the window was fetched: {}",
+            source.calls.load(Ordering::SeqCst)
+        );
+        let peak = source.peak.load(Ordering::SeqCst);
+        // Four prefetch permits plus the read's own fetch.
+        assert!((2..=5).contains(&peak), "peak in flight = {peak}");
     }
 }

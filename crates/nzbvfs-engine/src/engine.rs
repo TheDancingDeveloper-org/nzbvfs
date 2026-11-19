@@ -26,6 +26,7 @@ pub struct Engine<S: ByteSource> {
     source: Arc<S>,
     max_open: usize,
     repair: Option<RepairPolicy>,
+    prefetch: Option<Arc<tokio::sync::Semaphore>>,
     cache: Mutex<Cache<S>>,
 }
 
@@ -92,6 +93,7 @@ impl<S: ByteSource> Engine<S> {
             source,
             max_open,
             repair: None,
+            prefetch: None,
             cache: Mutex::new(Cache::new(max_open)),
         }
     }
@@ -104,12 +106,22 @@ impl<S: ByteSource> Engine<S> {
             source,
             max_open,
             repair: Some(repair),
+            prefetch: None,
             cache: Mutex::new(Cache::new(max_open)),
         }
     }
 
     pub fn with_default_capacity(source: Arc<S>) -> Self {
         Self::new(source, DEFAULT_MAX_OPEN)
+    }
+
+    /// Prefetch articles ahead of reads on reopened releases, with at most
+    /// `concurrency` background fetches in flight engine-wide. Use only with
+    /// a caching source. `0` leaves prefetch off.
+    pub fn with_prefetch(mut self, concurrency: usize) -> Self {
+        self.prefetch =
+            (concurrency > 0).then(|| Arc::new(tokio::sync::Semaphore::new(concurrency)));
+        self
     }
 
     pub fn max_open(&self) -> usize {
@@ -189,7 +201,11 @@ impl<S: ByteSource> Engine<S> {
         let status = Arc::new(RepairStatus::default());
         let mut volumes = Vec::with_capacity(layout.volumes.len());
         for volume in &layout.volumes {
-            volumes.push(Arc::new(Volume::from_layout(volume, self.source.clone())?));
+            let volume = Volume::from_layout(volume, self.source.clone())?;
+            if let Some(permits) = &self.prefetch {
+                volume.attach_prefetch(permits.clone());
+            }
+            volumes.push(Arc::new(volume));
         }
         if let (Some(policy), Some(parity)) = (self.repair.as_ref(), layout.parity.as_ref()) {
             let session =

@@ -246,11 +246,17 @@ async fn run() -> io::Result<()> {
         Duration::from_millis(env_u64("NZBVFS_REPAIR_DEADLINE_MS", 2_000)?),
         sink,
     );
-    let engine = Arc::new(Engine::with_repair(
-        Arc::new(source),
-        nzbvfs_engine::DEFAULT_MAX_OPEN,
-        repair,
-    ));
+    // Readahead only pays when fetched articles are kept (#32).
+    let prefetch = if cache.is_some() {
+        env_u32("NZBVFS_PREFETCH_CONCURRENCY", 16)? as usize
+    } else {
+        0
+    };
+    let engine = Arc::new(
+        Engine::with_repair(Arc::new(source), nzbvfs_engine::DEFAULT_MAX_OPEN, repair)
+            .with_prefetch(prefetch),
+    );
+    log::info!("nzbvfs: prefetch concurrency {prefetch}");
 
     let mountpoint = env::var_os("NZBVFS_MOUNT")
         .map(PathBuf::from)
