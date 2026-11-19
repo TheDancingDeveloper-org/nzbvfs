@@ -119,6 +119,15 @@ where
     S: ByteSource + 'static,
 {
     if !config.mount_path.is_dir() {
+        // A killed container leaves its FUSE mount behind: the path still
+        // exists but stat fails with ENOTCONN, so `is_dir` is false and every
+        // restart would fail the same way, with no way back that does not
+        // need host access. The mount belongs to the uid this process runs
+        // as, so a lazy unmount clears it; with nothing mounted the call is
+        // an error that is deliberately ignored.
+        clear_stale_mount(&config.mount_path);
+    }
+    if !config.mount_path.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
@@ -147,6 +156,29 @@ where
         .map_err(|error| io::Error::other(format!("nzbvfs: FUSE session task failed: {error}")))?;
     log::info!("nzbvfs: unmounted from {}", config.mount_path.display());
     result
+}
+
+/// Try to unmount a mountpoint that a previous process left behind.
+///
+/// `fusermount3` refuses a mount owned by another user, and that refusal is
+/// fine: it means this process has nothing it may clear, and the caller's
+/// `is_dir` check reports the real problem. Nothing here is fatal.
+fn clear_stale_mount(mount_path: &Path) {
+    match std::process::Command::new("fusermount3")
+        .arg("-u")
+        .arg("-z")
+        .arg(mount_path)
+        .status()
+    {
+        Ok(status) if status.success() => {
+            log::info!("nzbvfs: cleared a stale mount at {}", mount_path.display());
+        }
+        Ok(_) => {}
+        Err(error) => log::debug!(
+            "nzbvfs: could not run fusermount3 for {}: {error}",
+            mount_path.display()
+        ),
+    }
 }
 
 fn spawn_signal_unmounter(mut unmounter: SessionUnmounter, handle: tokio::runtime::Handle) {
