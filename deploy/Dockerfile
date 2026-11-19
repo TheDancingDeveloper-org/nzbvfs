@@ -25,10 +25,14 @@ RUN cargo build --release --locked -p nzbvfs
 
 FROM debian:bookworm-slim
 
+# The mount uses allow_other so Plex and the Sonarr containers, which are not
+# the mounting user, can traverse it; fusermount3 refuses that option for a
+# non-root user unless /etc/fuse.conf says so, and the runtime user is `abc`.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         fuse3 ca-certificates curl jq \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && printf 'user_allow_other\n' >> /etc/fuse.conf
 
 RUN groupadd --gid 1000 abc \
     && useradd --uid 1000 --gid 1000 --no-create-home \
