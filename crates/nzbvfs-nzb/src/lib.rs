@@ -2,8 +2,9 @@
 //!
 //! The parser is deliberately forgiving about element order and namespace
 //! prefixes, and strict about the invariants the rest of nzbvfs relies on:
-//! every file has at least one segment, segment numbers are unique, and every
-//! message-id is enclosed in angle brackets.
+//! every file has at least one segment, and segment numbers are unique. A
+//! message-id may be bracketed or bare, as SABnzbd accepts; it is stored
+//! bracketed either way.
 
 mod date;
 mod error;
