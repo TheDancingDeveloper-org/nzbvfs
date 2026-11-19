@@ -2212,6 +2212,17 @@ dependencies = [
 [[package]]
 name = "nzbvfs"
 version = "0.1.0"
+dependencies = [
+ "atlas",
+ "nzbvfs-article",
+ "nzbvfs-cache",
+ "nzbvfs-catalog",
+ "nzbvfs-engine",
+ "nzbvfs-fuse",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "nzbvfs-article"

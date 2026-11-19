@@ -1,1 +1,247 @@
-fn main() {}
+//! nzbvfs entry point: mount the catalogue over FUSE.
+//!
+//! The process is configured by one JSON file named by `NZBVFS_CONFIG`:
+//!
+//! ```json
+//! {
+//!   "usenet": { "servers": [ { "host": "news.example", "port": 563,
+//!                              "username": "u", "password": "p" } ] },
+//!   "cache": { "dir": "/var/cache/nzbvfs", "budget_bytes": 268435456 },
+//!   "fuse": { "mountpoint": "/mnt/nzbvfs", "complete_dir": "/complete" }
+//! }
+//! ```
+//!
+//! `cache` is optional. `NZBVFS_MOUNT`, `NZBVFS_CACHE` and `NZBVFS_CATALOGUE`
+//! override the mount point, the cache directory and the catalogue path. The
+//! catalogue defaults to `catalogue.sqlite` beside the config file.
+
+use std::env;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use atlas::config::UsenetServer;
+use nzbvfs_article::{ArticleSource, AtlasArticleSource};
+use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
+use nzbvfs_catalog::Catalog;
+use nzbvfs_engine::{ArticleError, ByteSource, Decoded, Engine, MessageId, SizeHint};
+use nzbvfs_fuse::{MountConfig, mount};
+use serde::Deserialize;
+
+/// Default decoded-segment cache budget, matching the fixture's config.
+const DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Config {
+    usenet: Usenet,
+    #[serde(default)]
+    cache: Option<Cache>,
+    #[serde(default)]
+    fuse: Option<Fuse>,
+}
+
+#[derive(Deserialize)]
+struct Usenet {
+    servers: Vec<ServerEndpoint>,
+}
+
+/// One provider entry, field-for-field what `atlas::config::UsenetServer` reads.
+#[derive(Deserialize)]
+struct ServerEndpoint {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    #[serde(default)]
+    ssl: Option<bool>,
+    #[serde(default)]
+    connections: Option<u32>,
+    #[serde(default = "default_priority")]
+    priority: i64,
+    #[serde(default)]
+    compress: Option<bool>,
+    #[serde(default)]
+    index: Option<bool>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    fallback: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Cache {
+    #[serde(default)]
+    dir: Option<PathBuf>,
+    #[serde(default = "default_cache_bytes")]
+    budget_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct Fuse {
+    #[serde(default)]
+    mountpoint: Option<PathBuf>,
+    complete_dir: PathBuf,
+    #[serde(default = "default_uid")]
+    uid: u32,
+    #[serde(default = "default_gid")]
+    gid: u32,
+}
+
+fn default_priority() -> i64 {
+    1
+}
+
+fn default_cache_bytes() -> u64 {
+    DEFAULT_CACHE_BYTES
+}
+
+fn default_uid() -> u32 {
+    1000
+}
+
+fn default_gid() -> u32 {
+    1000
+}
+
+/// Atlas's source with or without the durable segment cache in front of it.
+enum Source {
+    Direct(AtlasArticleSource),
+    Cached(Fetcher<AtlasArticleSource>),
+}
+
+impl ByteSource for Source {
+    async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+        match self {
+            Source::Direct(source) => ArticleSource::fetch(source, id, hint).await,
+            Source::Cached(fetcher) => fetcher.get(id, hint).await,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(error) = run().await {
+        eprintln!("nzbvfs: {error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> io::Result<()> {
+    let config_path = env::var_os("NZBVFS_CONFIG")
+        .map(PathBuf::from)
+        .ok_or_else(|| invalid("NZBVFS_CONFIG is not set: point it at the nzbvfs JSON config"))?;
+    let config: Config = serde_json::from_slice(&fs::read(&config_path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot read {}: {error}", config_path.display()),
+        )
+    })?)
+    .map_err(|error| {
+        invalid(format!(
+            "cannot parse {} as JSON: {error}",
+            config_path.display()
+        ))
+    })?;
+
+    let fuse = config.fuse.as_ref().ok_or_else(|| {
+        invalid(format!(
+            "{} has no `fuse` section: nothing to mount",
+            config_path.display()
+        ))
+    })?;
+    if config.usenet.servers.is_empty() {
+        return Err(invalid("`usenet.servers` is empty"));
+    }
+
+    let catalogue_path = env::var_os("NZBVFS_CATALOGUE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| config_path.with_file_name("catalogue.sqlite"));
+    let catalogue = Catalog::open(&catalogue_path).map_err(|error| {
+        io::Error::other(format!(
+            "cannot open catalogue {}: {error}",
+            catalogue_path.display()
+        ))
+    })?;
+
+    let servers = atlas_servers(&config.usenet.servers);
+    let cache_root = env::var_os("NZBVFS_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| config.cache.as_ref().and_then(|cache| cache.dir.clone()));
+    if config.cache.is_some() && cache_root.is_none() {
+        return Err(invalid(
+            "the `cache` section has no `dir` and NZBVFS_CACHE is not set",
+        ));
+    }
+    let source = match cache_root {
+        Some(root) => {
+            let budget = config
+                .cache
+                .as_ref()
+                .map_or(DEFAULT_CACHE_BYTES, |cache| cache.budget_bytes);
+            let cache =
+                SegmentCache::open(CacheConfig::new(root.clone(), budget)).map_err(|error| {
+                    io::Error::other(format!(
+                        "cannot open segment cache at {}: {error}",
+                        root.display()
+                    ))
+                })?;
+            Source::Cached(Fetcher::new(
+                AtlasArticleSource::new(&servers),
+                Arc::new(cache),
+            ))
+        }
+        None => Source::Direct(AtlasArticleSource::new(&servers)),
+    };
+    let engine = Arc::new(Engine::with_default_capacity(Arc::new(source)));
+
+    let mountpoint = env::var_os("NZBVFS_MOUNT")
+        .map(PathBuf::from)
+        .or_else(|| fuse.mountpoint.clone())
+        .ok_or_else(|| {
+            invalid("the `fuse` section has no `mountpoint` and NZBVFS_MOUNT is not set")
+        })?;
+    let mut mount_config = MountConfig::new(mountpoint);
+    mount_config.uid = fuse.uid;
+    mount_config.gid = fuse.gid;
+
+    eprintln!(
+        "nzbvfs: mounting {} with complete_dir {} from {}",
+        mount_config.mount_path.display(),
+        fuse.complete_dir.display(),
+        catalogue_path.display(),
+    );
+    mount(
+        catalogue,
+        engine,
+        mount_config,
+        tokio::runtime::Handle::current(),
+    )
+    .await
+}
+
+fn atlas_servers(endpoints: &[ServerEndpoint]) -> Vec<UsenetServer> {
+    endpoints
+        .iter()
+        .map(|endpoint| {
+            let mut server = UsenetServer::new(
+                &endpoint.host,
+                &endpoint.username,
+                &endpoint.password,
+                endpoint.port,
+            );
+            server.ssl = endpoint.ssl;
+            server.connections = endpoint.connections;
+            server.priority = endpoint.priority;
+            server.compress = endpoint.compress;
+            server.index = endpoint.index;
+            server.key = endpoint.key.clone();
+            server.fallback = endpoint.fallback;
+            server
+        })
+        .collect()
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}

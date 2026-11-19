@@ -1,4 +1,4 @@
-//! Mount configuration and the blocking `mount()` entry point.
+//! Mount configuration and the `mount()` entry point.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -103,13 +103,17 @@ impl fmt::Display for MountConfig {
 
 /// Mount the catalogue and serve it until SIGTERM/SIGINT.
 ///
-/// The call blocks while mounted. On either signal the session is unmounted;
-/// `fusermount3 -u` is tried afterwards as a fallback for a mount that is still
-/// present. The filesystem is read-only apart from catalogue path metadata.
-pub fn mount<S>(
+/// The caller supplies its runtime [`Handle`](tokio::runtime::Handle); this
+/// function never builds or owns a runtime. The blocking `Session::run` loop
+/// is handed to `spawn_blocking` on that handle, so the caller's reactor stays
+/// free. On either signal the session is unmounted; `fusermount3 -u` is tried
+/// afterwards as a fallback for a mount that is still present. The filesystem
+/// is read-only apart from catalogue path metadata.
+pub async fn mount<S>(
     catalog: Catalog,
     engine: std::sync::Arc<Engine<S>>,
     config: MountConfig,
+    handle: tokio::runtime::Handle,
 ) -> io::Result<()>
 where
     S: ByteSource + 'static,
@@ -130,68 +134,46 @@ where
         ));
     }
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_name("nzbvfs-fuse")
-        .enable_all()
-        .build()?;
-    let filesystem = FuseFs::new(catalog, engine, config.clone(), runtime.handle().clone());
+    let filesystem = FuseFs::new(catalog, engine, config.clone(), handle.clone());
     let mut session = Session::new(filesystem, &config.mount_path, &config.options())?;
     log::info!("nzbvfs: mounted at {config}");
 
     let unmounter = session.unmount_callable();
-    spawn_signal_unmounter(unmounter);
+    spawn_signal_unmounter(unmounter, handle.clone());
 
-    let result = session.run();
-    drop(session);
+    let result = handle.spawn_blocking(move || session.run()).await;
     unmount_fallback(&config.mount_path);
-    drop(runtime);
+    let result = result
+        .map_err(|error| io::Error::other(format!("nzbvfs: FUSE session task failed: {error}")))?;
     log::info!("nzbvfs: unmounted from {}", config.mount_path.display());
     result
 }
 
-fn spawn_signal_unmounter(mut unmounter: SessionUnmounter) {
-    let spawned = std::thread::Builder::new()
-        .name("nzbvfs-signals".into())
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            let runtime = match runtime {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    log::error!("nzbvfs: cannot start signal watcher: {error}");
-                    return;
-                }
-            };
-            runtime.block_on(async {
-                use tokio::signal::unix::{SignalKind, signal};
-                let mut terminate = match signal(SignalKind::terminate()) {
-                    Ok(signal) => signal,
-                    Err(error) => {
-                        log::error!("nzbvfs: cannot watch SIGTERM: {error}");
-                        return;
-                    }
-                };
-                let mut interrupt = match signal(SignalKind::interrupt()) {
-                    Ok(signal) => signal,
-                    Err(error) => {
-                        log::error!("nzbvfs: cannot watch SIGINT: {error}");
-                        return;
-                    }
-                };
-                tokio::select! {
-                    _ = terminate.recv() => log::info!("nzbvfs: SIGTERM, unmounting"),
-                    _ = interrupt.recv() => log::info!("nzbvfs: SIGINT, unmounting"),
-                }
-            });
-            if let Err(error) = unmounter.unmount() {
-                log::debug!("nzbvfs: session unmount returned: {error}");
+fn spawn_signal_unmounter(mut unmounter: SessionUnmounter, handle: tokio::runtime::Handle) {
+    handle.spawn(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                log::error!("nzbvfs: cannot watch SIGTERM: {error}");
+                return;
             }
-        });
-    if let Err(error) = spawned {
-        log::error!("nzbvfs: cannot start signal watcher: {error}");
-    }
+        };
+        let mut interrupt = match signal(SignalKind::interrupt()) {
+            Ok(signal) => signal,
+            Err(error) => {
+                log::error!("nzbvfs: cannot watch SIGINT: {error}");
+                return;
+            }
+        };
+        tokio::select! {
+            _ = terminate.recv() => log::info!("nzbvfs: SIGTERM, unmounting"),
+            _ = interrupt.recv() => log::info!("nzbvfs: SIGINT, unmounting"),
+        }
+        if let Err(error) = unmounter.unmount() {
+            log::debug!("nzbvfs: session unmount returned: {error}");
+        }
+    });
 }
 
 /// Best-effort `fusermount3 -u` (then `fusermount -u`) after the session loop

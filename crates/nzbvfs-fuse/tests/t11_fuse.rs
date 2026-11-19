@@ -2,12 +2,11 @@
 //!
 //! The test mounts the filesystem in-process, then checks the view with the
 //! same tools Sonarr/Plex use (`ls -R`, `stat`, `dd`, `mv`) plus a write that
-//! must fail `EROFS`. It skips cleanly when this host has no usable
-//! `/dev/fuse`; the CI pod this runs in cannot mount FUSE.
+//! must fail `EROFS`. It skips only when this host has no `/dev/fuse`; a mount
+//! failure on a host that has the device is a test failure.
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -47,18 +46,6 @@ fn server_config(port: u16) -> UsenetServer {
     server.connections = Some(2);
     server.priority = 1;
     server
-}
-
-fn skip_reason() -> Option<String> {
-    let device = Path::new("/dev/fuse");
-    if !device.exists() {
-        return Some("/dev/fuse is absent".into());
-    }
-    match fs::metadata(device) {
-        Ok(metadata) if metadata.is_file() || metadata.file_type().is_char_device() => None,
-        Ok(_) => Some("/dev/fuse is not a character device".into()),
-        Err(error) => Some(format!("/dev/fuse cannot be inspected: {error}")),
-    }
 }
 
 struct Mounted {
@@ -146,8 +133,8 @@ fn assert_erofs(error: &io::Error) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t11_mount_list_stat_dd_rename_and_read_only() {
-    if let Some(reason) = skip_reason() {
-        eprintln!("T11 skipped: {reason}");
+    if !Path::new("/dev/fuse").exists() {
+        eprintln!("T11 skipped: /dev/fuse is absent");
         return;
     }
 
@@ -194,17 +181,8 @@ async fn t11_mount_list_stat_dd_rename_and_read_only() {
         .unwrap();
     catalog.mark_ready(id, opened.layout(), MTIME).unwrap();
 
-    let mounted = match mount(catalog, engine.clone()) {
-        Ok(mounted) => mounted,
-        Err(error) => {
-            eprintln!("T11 skipped: /dev/fuse is unusable: {error}");
-            return;
-        }
-    };
-    if let Err(error) = wait_for_mount(&mounted.path) {
-        eprintln!("T11 skipped: /dev/fuse is unusable: {error}");
-        return;
-    }
+    let mounted = mount(catalog, engine.clone()).expect("mount the nzbvfs filesystem");
+    wait_for_mount(&mounted.path).expect("mount point did not become listable");
 
     let path = mounted.path.join("complete/tv/Show/Episode.S01E01.mkv");
 
