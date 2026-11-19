@@ -17,10 +17,12 @@ read of that range.
 
 | Read | Time | Rate |
 | --- | --- | --- |
-| warm 32 MiB at 3000 MiB | 1.14 s | ~28 MB/s |
-| cold 32 MiB at 3000 MiB | 93.6 s | ~0.35 MB/s |
+| warm 32 MiB at 3000 MiB | 1.14 s | ~29 MB/s |
+| cold 32 MiB at 3000 MiB | 93.6 s | ~0.36 MB/s |
 | cold 1 MiB at 4500 MiB (time to first byte) | 4.12 s | — |
 | cold 4 MiB at ~260 MiB | 22.8 s | ~0.18 MB/s |
+
+Rates are decimal MB/s (10^6 bytes/s); read sizes are MiB.
 
 A cold `ls -la` of the six-member season directory also took tens of seconds
 (roughly 40 s, not instrumented). Metadata cost is not separately measured.
@@ -38,12 +40,13 @@ Single client, one provider, 8 NNTP connections, NVMe cache:
 
 ## Reading the two side by side
 
-- Warm reads are ~6.7× the POC's sequential rate, but they are served from the
+- Warm reads are ~7× the POC's sequential rate, but they are served from the
   local cache and say nothing about Usenet.
 - Cold reads are 12–23× slower than the POC and 7–14× below the content
   bitrate, so playback cannot be sustained. This is the open defect (#32).
-- Time to first byte (4.1 s for 1 MiB at a 4.5 GiB offset) is within the POC's
-  seek range; the stall is sustained throughput, not the first read.
+- The first byte arrives in 4.1 s at a 4.5 GiB offset. The POC has no
+  first-byte figure, so this is not comparable to its seek number; the stall
+  is sustained throughput, not the first read.
 - The POC copied whole 200 MB volumes (1.44× amplification). This
   implementation fetches decoded segments on demand, so amplification should
   be lower, but no reliable number exists yet: `/metrics` has no fetch
