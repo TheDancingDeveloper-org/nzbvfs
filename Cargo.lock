@@ -2201,6 +2201,16 @@ version = "0.1.0"
 [[package]]
 name = "nzbvfs-article"
 version = "0.1.0"
+dependencies = [
+ "atlas",
+ "bytes",
+ "crc32fast",
+ "nntmux-yenc",
+ "nzbvfs-fixture",
+ "nzbvfs-nzb",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "nzbvfs-cache"
