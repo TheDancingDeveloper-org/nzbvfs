@@ -34,5 +34,6 @@ pub use layout::{
 pub use member::Member;
 pub use recovery::{
     NullRepairSink, ParityFileLayout, ParityLayout, RepairFailure, RepairPolicy, RepairSession,
+    RepairState, RepairStatus,
 };
 pub use source::{ArticleError, ArticleSource, ByteSource, Decoded, MessageId, SizeHint};

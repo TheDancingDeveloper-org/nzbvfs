@@ -12,7 +12,7 @@ use crate::error::{OpenError, invalid, mismatch, unsupported};
 use crate::layout::{Chunk, Container, Layout, MemberLayout, SegmentRef, VolumeLayout};
 use crate::member::Member;
 use crate::rar_layout::{self, RarFileHead, RarFormat};
-use crate::recovery::{self, ParityLayout, RepairPolicy};
+use crate::recovery::{self, ParityLayout, RepairContext};
 use crate::source::ByteSource;
 use crate::volume::Volume;
 
@@ -26,7 +26,7 @@ type Opened<S> = Result<(Arc<Layout>, Vec<Arc<Member<S>>>), OpenError>;
 pub(crate) async fn build<S: ByteSource>(
     source: Arc<S>,
     nzb: &Nzb,
-    repair: Option<&RepairPolicy>,
+    repair: Option<RepairContext<'_>>,
 ) -> Opened<S> {
     let analysis = classify::analyse(nzb);
     if analysis.is_empty() {
@@ -118,7 +118,7 @@ async fn open_rar<S: ByteSource>(
     nzb: &Nzb,
     analysis: &Analysis,
     parity: Option<ParityLayout>,
-    repair: Option<&RepairPolicy>,
+    repair: Option<RepairContext<'_>>,
 ) -> Opened<S> {
     let entries: Vec<usize> = analysis.rar.iter().map(|(_, index)| *index).collect();
     let mut volumes = Vec::with_capacity(entries.len());
@@ -391,7 +391,7 @@ async fn open_plain<S: ByteSource>(
     nzb: &Nzb,
     analysis: &Analysis,
     parity: Option<ParityLayout>,
-    repair: Option<&RepairPolicy>,
+    repair: Option<RepairContext<'_>>,
 ) -> Opened<S> {
     let index = analysis
         .plain
@@ -443,7 +443,7 @@ async fn open_sevenz<S: ByteSource>(
     nzb: &Nzb,
     analysis: &Analysis,
     parity: Option<ParityLayout>,
-    repair: Option<&RepairPolicy>,
+    repair: Option<RepairContext<'_>>,
 ) -> Opened<S> {
     if analysis.sevenz.len() != 1 {
         return Err(unsupported(
@@ -536,12 +536,17 @@ fn finish<S: ByteSource>(
     volumes: Vec<Arc<Volume<S>>>,
     source: &Arc<S>,
     parity: Option<ParityLayout>,
-    repair: Option<&RepairPolicy>,
+    repair: Option<RepairContext<'_>>,
 ) -> Opened<S> {
     layout.parity = parity;
     layout.validate()?;
-    if let (Some(policy), Some(parity)) = (repair, layout.parity.as_ref()) {
-        let session = policy.session(source.clone(), parity, &layout.volumes);
+    if let (Some(context), Some(parity)) = (repair, layout.parity.as_ref()) {
+        let session = context.policy.session(
+            source.clone(),
+            parity,
+            &layout.volumes,
+            context.status.clone(),
+        );
         for volume in &volumes {
             volume.attach_repair(session.clone());
         }

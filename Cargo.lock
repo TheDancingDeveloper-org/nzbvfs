@@ -2276,6 +2276,7 @@ dependencies = [
  "atlas",
  "bytes",
  "nzbvfs-article",
+ "nzbvfs-cache",
  "nzbvfs-fixture",
  "nzbvfs-nzb",
  "par-rs",

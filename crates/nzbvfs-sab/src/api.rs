@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nzbvfs_catalog::{Catalog, Member, NewMember, State};
-use nzbvfs_engine::{ByteSource, Engine};
+use nzbvfs_engine::{ByteSource, Engine, RepairState};
 use nzbvfs_nzb::Nzb;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -320,7 +320,7 @@ impl<S: ByteSource + 'static> SabService<S> {
             if !nzo_ids.is_empty() && !nzo_ids.iter().any(|wanted| wanted == nzo_id) {
                 continue;
             }
-            let status = if paused { "Paused" } else { "Downloading" };
+            let status = slot_status(paused, self.inner.engine.repair_state(nzo_id));
             if !statuses.is_empty() && !statuses.iter().any(|wanted| wanted == status) {
                 continue;
             }
@@ -963,6 +963,18 @@ impl<S: ByteSource + 'static> Handler for SabService<S> {
     }
 }
 
+/// The queue slot status. A paused job stays paused; a title whose repair
+/// could not proceed is `degraded`, never a healthy download still running.
+fn slot_status(paused: bool, repair: Option<RepairState>) -> &'static str {
+    if paused {
+        "Paused"
+    } else if matches!(repair, Some(RepairState::Failed | RepairState::Degraded)) {
+        "degraded"
+    } else {
+        "Downloading"
+    }
+}
+
 fn respond(xml_output: bool, root: &str, data: &Value) -> Response {
     if xml_output {
         let root = if root.is_empty() { "result" } else { root };
@@ -1202,5 +1214,17 @@ mod tests {
         assert!(constant_eq("abc", "abc"));
         assert!(!constant_eq("abc", "abd"));
         assert!(!constant_eq("abc", "ab"));
+    }
+
+    #[test]
+    fn a_failed_repair_slot_is_degraded_not_downloading() {
+        assert_eq!(slot_status(false, Some(RepairState::Failed)), "degraded");
+        assert_eq!(slot_status(false, Some(RepairState::Degraded)), "degraded");
+        assert_eq!(
+            slot_status(false, Some(RepairState::Repaired)),
+            "Downloading"
+        );
+        assert_eq!(slot_status(false, None), "Downloading");
+        assert_eq!(slot_status(true, Some(RepairState::Failed)), "Paused");
     }
 }

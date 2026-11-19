@@ -17,6 +17,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "time"] }
 
 [dev-dependencies]
+nzbvfs-cache.workspace = true
 nzbvfs-fixture.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
