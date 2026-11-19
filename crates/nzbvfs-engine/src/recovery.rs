@@ -39,6 +39,11 @@ pub const RECOVERY_SCAN_CAP: u64 = 256 * 1024 * 1024;
 /// The most source data one repair may hold in memory. Past it the read fails
 /// as it did before repair existed, and the title is counted `too_large`.
 pub const REPAIR_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// The most recovery data one repair may hold, counting the volumes it keeps
+/// and the slices it hands to the arithmetic. The session drops the cached
+/// volumes when the repair finishes, so this bounds a repair, not a release's
+/// whole lifetime.
+pub const RECOVERY_TOTAL_CAP: u64 = 256 * 1024 * 1024;
 
 /// What the layout remembers about a release's PAR2 set, so a reopen needs no
 /// NNTP and no re-inspection.
@@ -399,6 +404,13 @@ impl<S: ByteSource> RepairSession<S> {
                 .succeed(outcome.blocks, outcome.decoded.data.len()),
             Err(_) => self.counters.fail(),
         }
+        // Recovery volumes are only useful to the repair that fetched them.
+        // Dropping them here keeps a session with many repairs from holding
+        // every recovery volume of the set in memory for its whole life.
+        self.recovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         outcome
     }
 
@@ -632,6 +644,7 @@ impl<S: ByteSource> RepairSession<S> {
 
     async fn recovery_slices(&self, need: usize) -> Result<Vec<(u32, Vec<u8>)>, RepairFailure> {
         let mut out = Vec::new();
+        let mut held = 0u64;
         for volume in &self.layout.volumes {
             if out.len() >= need {
                 break;
@@ -645,6 +658,16 @@ impl<S: ByteSource> RepairSession<S> {
             let bytes = match cached {
                 Some(bytes) => bytes,
                 None => {
+                    // Bound the repair before the fetch, not after: the encoded
+                    // size is an upper bound on what decoding will hold.
+                    let encoded = volume.segments.iter().fold(0u64, |total, segment| {
+                        total.saturating_add(segment.encoded_bytes)
+                    });
+                    if held.saturating_add(encoded) > RECOVERY_TOTAL_CAP {
+                        self.counters.too_large();
+                        return Err(RepairFailure::TooLarge);
+                    }
+                    held = held.saturating_add(encoded);
                     let bytes = fetch_volume(self.source.as_ref(), volume, RECOVERY_SCAN_CAP)
                         .await
                         .map_err(RepairFailure::Repair)?;
@@ -668,6 +691,11 @@ impl<S: ByteSource> RepairSession<S> {
                 let Some(data) = bytes.get(begin..end) else {
                     continue;
                 };
+                if held.saturating_add(data.len() as u64) > RECOVERY_TOTAL_CAP {
+                    self.counters.too_large();
+                    return Err(RepairFailure::TooLarge);
+                }
+                held = held.saturating_add(data.len() as u64);
                 out.push((slice.exponent, data.to_vec()));
             }
         }
