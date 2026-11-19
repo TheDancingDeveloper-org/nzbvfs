@@ -38,6 +38,7 @@ nzbvfs-engine = { path = "crates/nzbvfs-engine" }
 nzbvfs-catalog = { path = "crates/nzbvfs-catalog" }
 nzbvfs-fuse = { path = "crates/nzbvfs-fuse" }
 nzbvfs-sab = { path = "crates/nzbvfs-sab" }
+nzbvfs-fixture = { path = "crates/nzbvfs-fixture" }
 
 [patch.crates-io]
 # Atlas patches crates.io's tiny_http with its own bounded request-drain build

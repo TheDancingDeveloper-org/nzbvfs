@@ -7,3 +7,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+quick-xml = "0.42"
+
+[dev-dependencies]
+nzbvfs-fixture.workspace = true
+tempfile = "3"
