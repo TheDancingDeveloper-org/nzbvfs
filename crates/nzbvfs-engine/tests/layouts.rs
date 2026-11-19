@@ -54,6 +54,18 @@ struct Harness {
 }
 
 async fn harness(kind: FixtureKind, data: Vec<u8>) -> Harness {
+    harness_with(
+        kind,
+        data,
+        PostOptions {
+            article_size: 48 * 1024,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn harness_with(kind: FixtureKind, data: Vec<u8>, post: PostOptions) -> Harness {
     let tmp = tempfile::tempdir().unwrap();
     let media = tmp.path().join(MEDIA);
     fs::write(&media, &data).unwrap();
@@ -62,10 +74,7 @@ async fn harness(kind: FixtureKind, data: Vec<u8>) -> Harness {
         &tmp.path().join("fixture"),
         &FixtureOptions {
             kinds: vec![kind],
-            post: PostOptions {
-                article_size: 48 * 1024,
-                ..Default::default()
-            },
+            post,
             ..Default::default()
         },
     )
@@ -537,4 +546,33 @@ async fn five_rar5_volumes_fall_back_to_walking_every_head() {
     assert_eq!(read, data.len());
     assert_eq!(got, data);
     drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hostile_ybegin_metadata_does_not_set_the_volume_length() {
+    // POC §6: `=ybegin size`, `name` and `total` lie on every article while
+    // `=ypart begin/end` stay truthful. The volume length must come from the
+    // extents, never from the header.
+    let data = media_bytes(160 * 1024);
+    let harness = harness_with(
+        FixtureKind::Rar5,
+        data.clone(),
+        PostOptions {
+            article_size: 48 * 1024,
+            randomise_ybegin: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let release = Engine::with_default_capacity(harness.source.clone())
+        .open("hostile", &harness.nzb)
+        .await
+        .unwrap();
+    let member = release.member(0).unwrap();
+    assert_eq!(member.size(), data.len() as u64);
+
+    let mut got = vec![0u8; data.len()];
+    let read = member.read_at(0, &mut got).await.unwrap();
+    assert_eq!(read, data.len());
+    assert_eq!(got, data);
 }
