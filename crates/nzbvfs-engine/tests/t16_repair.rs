@@ -385,3 +385,37 @@ async fn a_slice_that_straddles_an_article_boundary_counts_as_present() {
     );
     assert_eq!(counters.snapshot().succeeded, 1);
 }
+
+#[tokio::test]
+async fn a_repair_works_when_the_nzb_understates_every_article_size() {
+    let data = media_bytes(200 * 1024);
+    let harness = harness_opts(
+        FixtureKind::Plain,
+        data,
+        ARTICLE,
+        SLICE,
+        true,
+        vec![ArticleRef::Index(DROPPED)],
+        Vec::new(),
+    )
+    .await;
+    // A hostile poster can write any hint it likes into the NZB. The memory
+    // cap charges what was decoded rather than the hint, and the read still
+    // has to be correct.
+    let mut nzb = harness.nzb.clone();
+    for file in &mut nzb.files {
+        for segment in &mut file.segments {
+            segment.bytes = 1;
+        }
+    }
+    let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("plain", &nzb).await.unwrap();
+
+    let member = release.member(0).unwrap();
+    let read = read_all(member.as_ref()).await;
+    assert_eq!(
+        read, harness.data,
+        "a lying size hint cannot change the bytes"
+    );
+}

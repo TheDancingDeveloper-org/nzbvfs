@@ -11,8 +11,8 @@
 //! be read, opens exactly as it did before this module existed.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use atlas::parity::{self, Par2Inspection};
@@ -130,7 +130,6 @@ pub struct RepairSession<S: ByteSource> {
     counters: Arc<RepairCounters>,
     sink: Arc<dyn RepairSink>,
     deadline: Duration,
-    recovery: Mutex<HashMap<String, Arc<Vec<u8>>>>,
     busy: AtomicBool,
 }
 
@@ -175,7 +174,6 @@ pub(crate) fn session_from_layout<S: ByteSource>(
         counters,
         sink,
         deadline,
-        recovery: Mutex::new(HashMap::new()),
         busy: AtomicBool::new(false),
     })
 }
@@ -404,13 +402,6 @@ impl<S: ByteSource> RepairSession<S> {
                 .succeed(outcome.blocks, outcome.decoded.data.len()),
             Err(_) => self.counters.fail(),
         }
-        // Recovery volumes are only useful to the repair that fetched them.
-        // Dropping them here keeps a session with many repairs from holding
-        // every recovery volume of the set in memory for its whole life.
-        self.recovery
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
         outcome
     }
 
@@ -649,36 +640,25 @@ impl<S: ByteSource> RepairSession<S> {
             if out.len() >= need {
                 break;
             }
-            let cached = self
-                .recovery
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&volume.name)
-                .cloned();
-            let bytes = match cached {
-                Some(bytes) => bytes,
-                None => {
-                    // Bound the repair before the fetch, not after: the encoded
-                    // size is an upper bound on what decoding will hold.
-                    let encoded = volume.segments.iter().fold(0u64, |total, segment| {
-                        total.saturating_add(segment.encoded_bytes)
-                    });
-                    if held.saturating_add(encoded) > RECOVERY_TOTAL_CAP {
-                        self.counters.too_large();
-                        return Err(RepairFailure::TooLarge);
-                    }
-                    held = held.saturating_add(encoded);
-                    let bytes = fetch_volume(self.source.as_ref(), volume, RECOVERY_SCAN_CAP)
-                        .await
-                        .map_err(RepairFailure::Repair)?;
-                    let bytes = Arc::new(bytes);
-                    self.recovery
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .insert(volume.name.clone(), bytes.clone());
-                    bytes
-                }
-            };
+            // Fail fast on the NZB's hint, then charge what was actually
+            // decoded. A poster can understate `bytes`, so the hint alone
+            // cannot be the bound.
+            let stated = volume.segments.iter().fold(0u64, |total, segment| {
+                total.saturating_add(segment.encoded_bytes)
+            });
+            if held.saturating_add(stated) > RECOVERY_TOTAL_CAP {
+                self.counters.too_large();
+                return Err(RepairFailure::TooLarge);
+            }
+            let bytes = fetch_volume(self.source.as_ref(), volume, RECOVERY_SCAN_CAP)
+                .await
+                .map_err(RepairFailure::Repair)?;
+            let decoded = bytes.len() as u64;
+            if held.saturating_add(decoded) > RECOVERY_TOTAL_CAP {
+                self.counters.too_large();
+                return Err(RepairFailure::TooLarge);
+            }
+            held = held.saturating_add(decoded);
             let inspection = parity::inspect(&bytes);
             for slice in &inspection.recovery {
                 if slice.set_id != self.layout.set_id
@@ -691,11 +671,6 @@ impl<S: ByteSource> RepairSession<S> {
                 let Some(data) = bytes.get(begin..end) else {
                     continue;
                 };
-                if held.saturating_add(data.len() as u64) > RECOVERY_TOTAL_CAP {
-                    self.counters.too_large();
-                    return Err(RepairFailure::TooLarge);
-                }
-                held = held.saturating_add(data.len() as u64);
                 out.push((slice.exponent, data.to_vec()));
             }
         }
