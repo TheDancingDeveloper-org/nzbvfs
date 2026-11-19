@@ -76,3 +76,27 @@ From the source, not yet fixed:
   number yet.
 - These numbers predate any throughput fix. This page is rewritten with the
   post-fix numbers when #32 lands; the POC table above is the target.
+
+## Concurrency sweep (A3, 2026-11-19)
+
+Image `:wi32-ce7df1ab` (bounded readahead). A side container on Node B
+(`nzbvfs-sweep`, same image, copy of the live catalogue, its own empty 4 GiB
+cache, live stack untouched) at each `NZBVFS_PREFETCH_CONCURRENCY`. Read:
+`dd bs=1M skip=2048 count=1024` (1 GiB sequential from 2 GiB) of
+`The Expanse S06E05 … HONE)-1.mkv`, cache cleared before each run, so every
+byte is cold. The live nzbvfs shared the provider pool during the runs.
+
+| Concurrency | Time | Cold throughput | `slow read` warnings |
+| --- | --- | --- | --- |
+| 16 (default) | 120.7 s | 8.9 MB/s | 1 |
+| 32 | 51.1 s | 21.0 MB/s | 0 |
+| 64 | 34.2 s | 31.4 MB/s | 0 |
+
+- Scaling is near-linear from 16 to 32 (2.4×) and tails off at 64 (1.5× over
+  32), so the limit is above 64 but the per-article rate is no longer the
+  only factor: pool size (45–100 connections), provider limits, or the 64 MiB
+  readahead window are the candidates (A4, A5, B1).
+- 16 matches the earlier live measurement (7.4–8.1 MB/s), so the side
+  container is representative.
+- A 2160p stream needs ~2.5 MB/s; 32 gives ~8× headroom on cold reads.
+- One sample per row, one file, one source.
