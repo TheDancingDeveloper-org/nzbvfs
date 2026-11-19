@@ -12,7 +12,7 @@ use crate::error::{OpenError, invalid, mismatch, unsupported};
 use crate::layout::{Chunk, Container, Layout, MemberLayout, SegmentRef, VolumeLayout};
 use crate::member::Member;
 use crate::rar_layout::{self, RarFileHead, RarFormat};
-use crate::recovery::{self, ParityLayout, RepairContext};
+use crate::recovery::{self, RepairContext};
 use crate::source::ByteSource;
 use crate::volume::Volume;
 
@@ -47,24 +47,22 @@ pub(crate) async fn build<S: ByteSource>(
         return Err(unsupported("release mixes more than one archive format"));
     }
 
-    // Discovery is best-effort: a release with no PAR2 set, or one whose index
-    // cannot be read, opens exactly as it did before repair existed.
-    let parity = match repair {
-        Some(_) => recovery::discover(source.clone(), nzb).await,
-        None => None,
-    };
-
+    // Parity discovery is deliberately not done here. It reads the PAR2 index
+    // volume, which on a large release is many articles, and a release this
+    // mount refuses (an encrypted archive, say) would pay for all of it before
+    // being refused. The families below probe the release's own structure
+    // first, and `finish` discovers parity once the layout is known good.
     if !analysis.rar.is_empty() {
-        return open_rar(source, nzb, &analysis, parity, repair).await;
+        return open_rar(source, nzb, &analysis, repair).await;
     }
     if !analysis.sevenz.is_empty() {
-        return open_sevenz(source, nzb, &analysis, parity, repair).await;
+        return open_sevenz(source, nzb, &analysis, repair).await;
     }
     if !analysis.zip.is_empty() {
         return Err(unsupported("ZIP archives are not supported yet"));
     }
     if !analysis.plain.is_empty() {
-        return open_plain(source, nzb, &analysis, parity, repair).await;
+        return open_plain(source, nzb, &analysis, repair).await;
     }
     if !analysis.par2.is_empty() {
         return Err(unsupported(
@@ -117,7 +115,6 @@ async fn open_rar<S: ByteSource>(
     source: Arc<S>,
     nzb: &Nzb,
     analysis: &Analysis,
-    parity: Option<ParityLayout>,
     repair: Option<RepairContext<'_>>,
 ) -> Opened<S> {
     let entries: Vec<usize> = analysis.rar.iter().map(|(_, index)| *index).collect();
@@ -280,7 +277,7 @@ async fn open_rar<S: ByteSource>(
         size: member_size,
         chunks,
     });
-    finish(layout, volumes, &source, parity, repair)
+    finish(layout, volumes, &source, nzb, repair).await
 }
 
 fn probe_indices(count: usize) -> Vec<usize> {
@@ -390,7 +387,6 @@ async fn open_plain<S: ByteSource>(
     source: Arc<S>,
     nzb: &Nzb,
     analysis: &Analysis,
-    parity: Option<ParityLayout>,
     repair: Option<RepairContext<'_>>,
 ) -> Opened<S> {
     let index = analysis
@@ -435,14 +431,13 @@ async fn open_plain<S: ByteSource>(
             len: size,
         }],
     });
-    finish(layout, vec![volume], &source, parity, repair)
+    finish(layout, vec![volume], &source, nzb, repair).await
 }
 
 async fn open_sevenz<S: ByteSource>(
     source: Arc<S>,
     nzb: &Nzb,
     analysis: &Analysis,
-    parity: Option<ParityLayout>,
     repair: Option<RepairContext<'_>>,
 ) -> Opened<S> {
     if analysis.sevenz.len() != 1 {
@@ -528,17 +523,24 @@ async fn open_sevenz<S: ByteSource>(
             len: start.offset,
         }],
     });
-    finish(layout, vec![volume], &source, parity, repair)
+    finish(layout, vec![volume], &source, nzb, repair).await
 }
 
-fn finish<S: ByteSource>(
+async fn finish<S: ByteSource>(
     mut layout: Layout,
     volumes: Vec<Arc<Volume<S>>>,
     source: &Arc<S>,
-    parity: Option<ParityLayout>,
+    nzb: &Nzb,
     repair: Option<RepairContext<'_>>,
 ) -> Opened<S> {
-    layout.parity = parity;
+    // Discovery is best-effort: a release with no PAR2 set, or one whose index
+    // cannot be read, opens exactly as it did before repair existed. It runs
+    // here, after the layout is known openable, so a release that cannot be
+    // served is refused without paying for a PAR2 scan first.
+    layout.parity = match repair {
+        Some(_) => recovery::discover(source.clone(), nzb).await,
+        None => None,
+    };
     layout.validate()?;
     if let (Some(context), Some(parity)) = (repair, layout.parity.as_ref()) {
         let session = context.policy.session(
