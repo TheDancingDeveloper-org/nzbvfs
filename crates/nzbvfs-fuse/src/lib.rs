@@ -39,9 +39,9 @@
 //! [`mount`] installs SIGTERM/SIGINT handling, unmounts cleanly on either
 //! signal (falling back to `fusermount3 -u`) and returns.
 //!
-//! T11 (`tests/t11_fuse.rs`) mounts this in-process. It skips cleanly when
-//! `/dev/fuse` is absent or unusable; this pod has no `/dev/fuse`, so the test
-//! skips here rather than failing.
+//! T11 (`tests/t11_fuse.rs`) mounts this in-process. It skips only when
+//! `/dev/fuse` is absent; any mount failure on a host that has the device is a
+//! test failure.
 
 mod fs;
 mod mount;
