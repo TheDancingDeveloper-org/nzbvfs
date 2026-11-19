@@ -16,7 +16,7 @@ use crate::error::{OpenError, invalid};
 use crate::layout::Layout;
 use crate::member::Member;
 use crate::open;
-use crate::recovery::RepairPolicy;
+use crate::recovery::{RepairContext, RepairPolicy, RepairState, RepairStatus};
 use crate::source::ByteSource;
 use crate::volume::Volume;
 
@@ -32,6 +32,7 @@ pub struct Engine<S: ByteSource> {
 struct Cache<S: ByteSource> {
     members: Lru<(String, usize), Arc<Member<S>>>,
     layouts: Lru<String, Arc<Layout>>,
+    states: Lru<String, Arc<RepairStatus>>,
 }
 
 impl<S: ByteSource> Cache<S> {
@@ -39,6 +40,7 @@ impl<S: ByteSource> Cache<S> {
         Cache {
             members: Lru::new(max_open),
             layouts: Lru::new(max_open),
+            states: Lru::new(max_open),
         }
     }
 }
@@ -48,6 +50,7 @@ pub struct Release<S: ByteSource> {
     id: String,
     layout: Arc<Layout>,
     members: Vec<Arc<Member<S>>>,
+    repair_status: Arc<RepairStatus>,
 }
 
 impl<S: ByteSource> Release<S> {
@@ -69,6 +72,17 @@ impl<S: ByteSource> Release<S> {
 
     pub fn member_by_name(&self, name: &str) -> Option<&Arc<Member<S>>> {
         self.members.iter().find(|member| member.name() == name)
+    }
+
+    /// The title's repair state: `Healthy` until a repair is needed,
+    /// `Repairing` while one runs (including past the read deadline),
+    /// `Repaired` after one succeeds and `Failed` when it cannot proceed.
+    pub fn repair_state(&self) -> RepairState {
+        self.repair_status.get()
+    }
+
+    pub fn has_parity(&self) -> bool {
+        self.layout.parity.is_some()
     }
 }
 
@@ -114,16 +128,31 @@ impl<S: ByteSource> Engine<S> {
         self.repair.as_ref().map(RepairPolicy::counters)
     }
 
+    /// The repair state of a release this engine has open, by release id.
+    pub fn repair_state(&self, release_id: &str) -> Option<RepairState> {
+        let mut cache = self.cache.lock().ok()?;
+        cache
+            .states
+            .get(&release_id.to_string())
+            .map(|status| status.get())
+    }
+
     /// Open a release, or return the cached one. No NNTP happens on a hit.
     pub async fn open(&self, release_id: &str, nzb: &Nzb) -> Result<Arc<Release<S>>, OpenError> {
         if let Some(release) = self.cached(release_id)? {
             return Ok(release);
         }
-        let (layout, members) = open::build(self.source.clone(), nzb, self.repair.as_ref()).await?;
+        let status = Arc::new(RepairStatus::default());
+        let context = self.repair.as_ref().map(|policy| RepairContext {
+            policy,
+            status: &status,
+        });
+        let (layout, members) = open::build(self.source.clone(), nzb, context).await?;
         let release = Arc::new(Release {
             id: release_id.to_string(),
             layout: layout.clone(),
             members: members.clone(),
+            repair_status: status,
         });
         self.store(&release)?;
         Ok(release)
@@ -134,12 +163,14 @@ impl<S: ByteSource> Engine<S> {
     pub fn reopen(&self, release_id: &str, layout: Layout) -> Result<Arc<Release<S>>, OpenError> {
         layout.validate()?;
         let layout = Arc::new(layout);
+        let status = Arc::new(RepairStatus::default());
         let mut volumes = Vec::with_capacity(layout.volumes.len());
         for volume in &layout.volumes {
             volumes.push(Arc::new(Volume::from_layout(volume, self.source.clone())?));
         }
         if let (Some(policy), Some(parity)) = (self.repair.as_ref(), layout.parity.as_ref()) {
-            let session = policy.session(self.source.clone(), parity, &layout.volumes);
+            let session =
+                policy.session(self.source.clone(), parity, &layout.volumes, status.clone());
             for volume in &volumes {
                 volume.attach_repair(session.clone());
             }
@@ -153,6 +184,7 @@ impl<S: ByteSource> Engine<S> {
             id: release_id.to_string(),
             layout: layout.clone(),
             members: members.clone(),
+            repair_status: status,
         });
         self.store(&release)?;
         Ok(release)
@@ -177,6 +209,10 @@ impl<S: ByteSource> Engine<S> {
             id: release_id.to_string(),
             layout,
             members,
+            repair_status: cache
+                .states
+                .get(&release_id.to_string())
+                .unwrap_or_else(|| Arc::new(RepairStatus::default())),
         })))
     }
 
@@ -193,6 +229,9 @@ impl<S: ByteSource> Engine<S> {
         cache
             .layouts
             .put(release.id.clone(), release.layout.clone());
+        cache
+            .states
+            .put(release.id.clone(), release.repair_status.clone());
         Ok(())
     }
 }

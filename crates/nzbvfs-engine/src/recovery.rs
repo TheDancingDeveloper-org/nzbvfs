@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use atlas::parity::{self, Par2Inspection};
@@ -122,12 +122,60 @@ pub struct RepairOutcome {
     pub blocks: usize,
 }
 
+/// The repair state of one title. It is independent of the process-wide
+/// counters: one title can be `Failed` while another is `Repaired`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepairState {
+    Healthy,
+    Degraded,
+    Repairing,
+    Repaired,
+    Failed,
+}
+
+impl RepairState {
+    fn as_u8(self) -> u8 {
+        match self {
+            RepairState::Healthy => 0,
+            RepairState::Degraded => 1,
+            RepairState::Repairing => 2,
+            RepairState::Repaired => 3,
+            RepairState::Failed => 4,
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => RepairState::Degraded,
+            2 => RepairState::Repairing,
+            3 => RepairState::Repaired,
+            4 => RepairState::Failed,
+            _ => RepairState::Healthy,
+        }
+    }
+}
+
+/// The atomic cell a release and its repair sessions share.
+#[derive(Debug, Default)]
+pub struct RepairStatus(AtomicU8);
+
+impl RepairStatus {
+    pub fn get(&self) -> RepairState {
+        RepairState::from_u8(self.0.load(Ordering::Relaxed))
+    }
+
+    pub fn set(&self, state: RepairState) {
+        self.0.store(state.as_u8(), Ordering::Relaxed);
+    }
+}
+
 pub struct RepairSession<S: ByteSource> {
     source: Arc<S>,
     layout: ParityLayout,
     descriptors: Vec<VolumeDescriptor>,
     budget: Arc<RepairBudget>,
     counters: Arc<RepairCounters>,
+    status: Arc<RepairStatus>,
     sink: Arc<dyn RepairSink>,
     deadline: Duration,
     busy: AtomicBool,
@@ -145,37 +193,6 @@ impl<S: ByteSource> RepairSession<S> {
     pub fn usable_recovery(&self) -> usize {
         self.layout.usable_recovery
     }
-}
-
-/// Rebuild the session a stored layout describes. No article is fetched: the
-/// recovery volumes are read lazily, and only when a repair needs them.
-pub(crate) fn session_from_layout<S: ByteSource>(
-    source: Arc<S>,
-    layout: &ParityLayout,
-    volumes: &[VolumeLayout],
-    counters: Arc<RepairCounters>,
-    sink: Arc<dyn RepairSink>,
-    budget: Arc<RepairBudget>,
-    deadline: Duration,
-) -> Arc<RepairSession<S>> {
-    let descriptors = volumes
-        .iter()
-        .map(|volume| VolumeDescriptor {
-            name: volume.name.clone(),
-            length: volume.length,
-            segments: volume.segments.clone(),
-        })
-        .collect();
-    Arc::new(RepairSession {
-        source,
-        layout: layout.clone(),
-        descriptors,
-        budget,
-        counters,
-        sink,
-        deadline,
-        busy: AtomicBool::new(false),
-    })
 }
 
 fn base_name(name: &str) -> &str {
@@ -394,13 +411,19 @@ impl<S: ByteSource> RepairSession<S> {
             }
         }
         let _busy = Busy(&self.busy);
+        self.status.set(RepairState::Repairing);
         self.counters.attempt();
         let outcome = self.repair_locked(&volume, seg_index).await;
         match &outcome {
-            Ok(outcome) => self
-                .counters
-                .succeed(outcome.blocks, outcome.decoded.data.len()),
-            Err(_) => self.counters.fail(),
+            Ok(outcome) => {
+                self.counters
+                    .succeed(outcome.blocks, outcome.decoded.data.len());
+                self.status.set(RepairState::Repaired);
+            }
+            Err(_) => {
+                self.counters.fail();
+                self.status.set(RepairState::Failed);
+            }
         }
         outcome
     }
@@ -744,17 +767,37 @@ impl RepairPolicy {
         source: Arc<S>,
         parity: &ParityLayout,
         volumes: &[VolumeLayout],
+        status: Arc<RepairStatus>,
     ) -> Arc<RepairSession<S>> {
-        session_from_layout(
+        // No article is fetched here: recovery volumes stay lazy until a
+        // repair needs them.
+        let descriptors = volumes
+            .iter()
+            .map(|volume| VolumeDescriptor {
+                name: volume.name.clone(),
+                length: volume.length,
+                segments: volume.segments.clone(),
+            })
+            .collect();
+        Arc::new(RepairSession {
             source,
-            parity,
-            volumes,
-            self.counters.clone(),
-            self.sink.clone(),
-            self.budget.clone(),
-            self.deadline,
-        )
+            layout: parity.clone(),
+            descriptors,
+            budget: self.budget.clone(),
+            counters: self.counters.clone(),
+            status,
+            sink: self.sink.clone(),
+            deadline: self.deadline,
+            busy: AtomicBool::new(false),
+        })
     }
+}
+
+/// The repair policy and the state cell of the title being opened.
+#[derive(Clone, Copy)]
+pub struct RepairContext<'a> {
+    pub policy: &'a RepairPolicy,
+    pub status: &'a Arc<RepairStatus>,
 }
 
 /// The sink used when there is no segment cache: the repaired bytes serve the

@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use atlas::config::UsenetServer;
-use nzbvfs_article::{AtlasArticleSource, Decoded, MessageId, RepairSink, SourceConfig};
+use nzbvfs_article::{AtlasArticleSource, Decoded, MessageId, RepairSink, SizeHint, SourceConfig};
+use nzbvfs_cache::{CacheConfig, SegmentCache};
 use nzbvfs_engine::{
-    ByteSource, Engine, Member, NullRepairSink, ReadError, RepairPolicy, subject_name,
+    ByteSource, Engine, Member, NullRepairSink, ReadError, RepairPolicy, RepairState, subject_name,
 };
 use nzbvfs_fixture::article::ArticleStore;
 use nzbvfs_fixture::fixture::{ArticleRef, FixtureKind, FixtureOptions, generate};
@@ -55,6 +56,7 @@ struct Harness {
     nzb: Nzb,
     source: Arc<AtlasArticleSource>,
     store: ArticleStore,
+    article_ids: Vec<String>,
     /// Each posted file's name and the message-ids of its articles, in order.
     posted: Vec<(String, Vec<String>)>,
     _server: MockNntpServer,
@@ -103,6 +105,12 @@ async fn harness_opts(
     )
     .unwrap();
     let release = fixture.release(kind).unwrap();
+    let article_ids: Vec<String> = release
+        .posted
+        .iter()
+        .find(|file| file.name == MEDIA)
+        .map(|file| file.articles.iter().map(|a| a.message_id.clone()).collect())
+        .unwrap_or_default();
     let mut nzb = Nzb::open(&release.nzb).unwrap();
     if !keep_parity {
         nzb.files
@@ -127,6 +135,7 @@ async fn harness_opts(
         nzb,
         source,
         store,
+        article_ids,
         posted,
         _server: server,
     }
@@ -344,6 +353,159 @@ async fn the_parity_layout_round_trips_through_json() {
     let reopened = nzbvfs_engine::Layout::from_json(&json).unwrap();
     assert_eq!(&reopened, layout);
     assert!(reopened.parity.is_some());
+}
+#[tokio::test]
+async fn a_repaired_article_is_written_to_the_segment_cache() {
+    let data = media_bytes(200 * 1024);
+    let harness = harness_opts(
+        FixtureKind::Plain,
+        data.clone(),
+        ARTICLE,
+        SLICE,
+        true,
+        vec![ArticleRef::Index(DROPPED)],
+        Vec::new(),
+    )
+    .await;
+    let id = harness.article_ids[DROPPED].clone();
+    let cache = Arc::new(
+        SegmentCache::open(CacheConfig::new(
+            harness._tmp.path().join("cache"),
+            64 * 1024 * 1024,
+        ))
+        .unwrap(),
+    );
+    let sink: Arc<dyn RepairSink> = cache.clone();
+    let policy = RepairPolicy::new(64, Duration::from_secs(10), sink);
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("cached", &harness.nzb).await.unwrap();
+
+    let read = read_all(release.member(0).unwrap().as_ref()).await;
+    assert_eq!(read, harness.data, "the repaired member is byte-exact");
+    assert_eq!(release.repair_state(), RepairState::Repaired);
+    assert_eq!(
+        engine.repair_state("cached"),
+        Some(RepairState::Repaired),
+        "the title's state follows the repair"
+    );
+
+    let stored = cache
+        .get(&MessageId::parse(&id).unwrap())
+        .expect("the repaired article is in the cache");
+    let at = DROPPED * ARTICLE;
+    assert_eq!(stored.data.as_ref(), &harness.data[at..at + ARTICLE]);
+}
+
+#[tokio::test]
+async fn the_repair_budget_refuses_the_second_repair_it_cannot_afford() {
+    let data = media_bytes(200 * 1024);
+    let harness = harness_opts(
+        FixtureKind::Plain,
+        data,
+        ARTICLE,
+        SLICE,
+        true,
+        vec![ArticleRef::Index(DROPPED)],
+        Vec::new(),
+    )
+    .await;
+    // One dropped 32 KiB article is two 16 KiB slices: the first repair spends
+    // the whole allowance, so the second has nothing left.
+    let policy = RepairPolicy::new(2, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let counters = policy.counters();
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("budget", &harness.nzb).await.unwrap();
+    let member = release.member(0).unwrap();
+
+    let mut buf = vec![0u8; 4096];
+    member
+        .read_at((DROPPED * ARTICLE) as u64, &mut buf)
+        .await
+        .expect("the first repair fits the budget");
+    assert_eq!(release.repair_state(), RepairState::Repaired);
+    assert!(counters.snapshot().blocks >= 2);
+
+    // A second article goes missing after the allowance was spent.
+    let second = DROPPED + 2;
+    assert!(
+        harness.store.remove(&harness.article_ids[second]).is_some(),
+        "drop a later article"
+    );
+    let error = member
+        .read_at((second * ARTICLE) as u64, &mut buf)
+        .await
+        .expect_err("the second repair is refused by the budget");
+    assert!(
+        matches!(&error, ReadError::Repair { detail } if detail.contains("budget")),
+        "the budget is a hard refusal, got {error:?}"
+    );
+    assert_eq!(counters.snapshot().budget_denied, 1);
+    assert_eq!(release.repair_state(), RepairState::Failed);
+}
+
+#[tokio::test]
+async fn a_reopened_layout_keeps_usable_recovery_without_nntp() {
+    let data = media_bytes(64 * 1024);
+    let harness = harness_opts(
+        FixtureKind::Plain,
+        data,
+        ARTICLE,
+        SLICE,
+        true,
+        Vec::new(),
+        Vec::new(),
+    )
+    .await;
+    let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("reopen", &harness.nzb).await.unwrap();
+    let layout = release.layout().clone();
+    let usable = layout
+        .parity
+        .as_ref()
+        .expect("the set is recorded at open")
+        .usable_recovery;
+    assert!(usable > 0);
+
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let counting = Arc::new(CountingSource {
+        inner: harness.source.clone(),
+        fetches: fetches.clone(),
+    });
+    let reopened_engine = Engine::with_repair(
+        counting,
+        8,
+        RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink)),
+    );
+    let reopened = reopened_engine.reopen("reopen-again", layout).unwrap();
+    assert_eq!(fetches.load(Ordering::Relaxed), 0, "reopen fetches nothing");
+    assert_eq!(
+        reopened
+            .layout()
+            .parity
+            .as_ref()
+            .expect("parity survives the reopen")
+            .usable_recovery,
+        usable
+    );
+    assert_eq!(reopened.repair_state(), RepairState::Healthy);
+}
+
+/// A source that counts fetches, to prove a code path sends no NNTP.
+struct CountingSource {
+    inner: Arc<AtlasArticleSource>,
+    fetches: Arc<AtomicUsize>,
+}
+
+impl ByteSource for CountingSource {
+    async fn fetch(
+        &self,
+        id: &MessageId,
+        hint: SizeHint,
+    ) -> Result<Decoded, nzbvfs_engine::ArticleError> {
+        self.fetches.fetch_add(1, Ordering::Relaxed);
+        self.inner.fetch(id, hint).await
+    }
 }
 
 #[tokio::test]
