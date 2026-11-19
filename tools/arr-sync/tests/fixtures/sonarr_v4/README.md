@@ -1,18 +1,51 @@
 # Sonarr v4 API fixtures
 
-These are recordings of Sonarr v4's `GET /api/v3/series` and `GET /api/v3/tag`
-payloads, reduced to the fields arr-sync consumes. The envelope and field names
-match the v4 `SeriesResource` and `TagResource` models (the v4 server serves
-them under `/api/v3`).
+These four files are verbatim recordings of `GET /api/v3/series` and
+`GET /api/v3/tag` from two throwaway **Sonarr 4.0.20.3014** instances
+(`lscr.io/linuxserver/sonarr:latest`, 2026-11-19), not hand-built payloads. Every
+field v4 returns is kept, so a `PUT /api/v3/series/{id}` built from one of these
+objects carries a complete `SeriesResource`.
 
-Identifiers, titles, paths and statistics are synthetic so no library data is
-carried in the repository; the shape, types and tag semantics are the recorded
-shape. Tests feed these files to a fixture transport, so no live Sonarr is
-contacted.
+Nothing from a real library is here. The recording instances were empty
+containers: the shows are public TVDB entries added through
+`/api/v3/series/lookup?term=tvdb:<id>`, and the episode files behind
+`statistics` were two-second generated clips (`ffmpeg -f lavfi testsrc` +
+`sine`) written into `Season 01` and imported with a `RescanSeries` command.
+The library data is therefore real in shape and genuinely indexed, while the
+media itself is synthetic. Paths are the containers' own `/tv` root folder.
 
-| File | Instance | Purpose |
+## The recorded pair
+
+Both instances hold the same three tags, created in this order, so ids agree:
+`owner:disk` = 1, `owner:nzb` = 2, `tv` = 3.
+
+| File | Instance | Series (local id, TVDB id, tags, files) |
 |---|---|---|
-| `series_disk.json` | sonarr-disk | conflict, stale tag, untagged, already owned |
-| `series_nzb.json` | sonarr-nzb | same conflict, untagged, stale tag, already owned |
-| `tags_disk.json` | sonarr-disk | `owner:disk`, `owner:nzb`, unrelated `tv` |
-| `tags_nzb.json` | sonarr-nzb | the same tag table on the second instance |
+| `series_disk.json` | sonarr-disk | Breaking Bad (1, 81189, `[]`, 3 files) · The Expanse (2, 280619, `[owner:nzb]`, 2) · Fringe (3, 82066, `[tv]`, 1) · Dark (4, 334824, `[owner:disk]`, 2) |
+| `series_nzb.json` | sonarr-nzb | Severance (1, 371980, `[tv]`, 0) · Foundation (2, 366972, `[owner:disk]`, 0, unmonitored) · Silo (3, 403245, `[owner:nzb]`, 0) · Breaking Bad (4, 81189, `[owner:nzb]`, 0) |
+| `tags_disk.json` | sonarr-disk | the three tags above |
+| `tags_nzb.json` | sonarr-nzb | the three tags above |
+
+The two instances number their series independently, so Breaking Bad is disk
+id 1 and nzb id 4: it is the same series only because `tvdbId` matches. That is
+the cross-instance identity rule under test, and the delete path in
+`test_apply_resolves_conflict_with_disk_winning` addresses nzb id 4.
+
+The pair covers one case each: a conflict (disk wins, 3 files against 0), a
+disk series carrying the other side's stale tag, a disk series untagged apart
+from `tv`, an already-owned disk series, an nzb-only series, an nzb series
+carrying the disk tag while unmonitored, and an already-owned nzb series.
+
+## Re-recording
+
+Run two Sonarr v4 containers, add a root folder, create the three tags, add the
+series through the lookup endpoint with the tags above, import a couple of
+generated episodes per disk-side series, then dump the endpoints unmodified:
+
+```bash
+curl -s "$BASE/api/v3/series" -H "X-Api-Key: $KEY" | jq . > series_disk.json
+curl -s "$BASE/api/v3/tag"    -H "X-Api-Key: $KEY" | jq . > tags_disk.json
+```
+
+`jq .` only reformats; it must not filter. A fixture that drops fields is what
+this recording replaced.

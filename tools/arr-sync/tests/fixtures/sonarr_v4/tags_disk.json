@@ -1,5 +1,14 @@
 [
-  { "id": 1, "label": "owner:disk" },
-  { "id": 2, "label": "owner:nzb" },
-  { "id": 10, "label": "tv" }
+  {
+    "label": "owner:disk",
+    "id": 1
+  },
+  {
+    "label": "owner:nzb",
+    "id": 2
+  },
+  {
+    "label": "tv",
+    "id": 3
+  }
 ]

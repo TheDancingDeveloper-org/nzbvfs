@@ -20,8 +20,24 @@ LOGGER_NAME = "arr_sync.ownership"
 TAGS = [
     {"id": 1, "label": "owner:disk"},
     {"id": 2, "label": "owner:nzb"},
-    {"id": 10, "label": "tv"},
+    {"id": 3, "label": "tv"},
 ]
+
+# The TVDB ids and tag ids the fixtures were recorded with. The two instances
+# number their series independently, so the conflict below is one show at disk
+# id 1 and nzb id 4 - the same series only because the TVDB id matches.
+TVDB = {
+    "conflict": 81189,
+    "expanse": 280619,
+    "fringe": 82066,
+    "dark": 334824,
+    "severance": 371980,
+    "foundation": 366972,
+    "silo": 403245,
+}
+TAG_OWNER_DISK = 1
+TAG_OWNER_NZB = 2
+TAG_TV = 3
 
 
 def _series(
@@ -71,8 +87,8 @@ def test_dry_run_default_writes_nothing_and_logs_one_conflict(
         if record.getMessage().startswith("conflict ")
     ]
     assert len(conflict_lines) == 1
-    assert "key=tvdb:411001" in conflict_lines[0]
-    assert "disk_files=20" in conflict_lines[0]
+    assert f"key=tvdb:{TVDB['conflict']}" in conflict_lines[0]
+    assert "disk_files=3" in conflict_lines[0]
     assert "nzb_files=0" in conflict_lines[0]
     assert "deleteFiles=false" in conflict_lines[0]
     assert result == CycleResult(conflicts=1, actions=7, tagged=0, removed=0)
@@ -94,31 +110,54 @@ def test_apply_resolves_conflict_with_disk_winning(config, make_pair) -> None:
     nzb_series = {item["tvdbId"]: item for item in nzb.series}
 
     assert result == CycleResult(conflicts=1, actions=7, tagged=5, removed=1)
-    assert disk_series[411001]["tags"] == [1]
-    assert 411001 not in nzb_series
+    assert disk_series[TVDB["conflict"]]["tags"] == [TAG_OWNER_DISK]
+    assert TVDB["conflict"] not in nzb_series
 
     nzb_conflict_calls = [
         call
         for call in transport.calls
-        if call.host == "sonarr-nzb.test" and call.path.endswith("/api/v3/series/91")
+        if call.host == "sonarr-nzb.test" and call.path.endswith("/api/v3/series/4")
     ]
     assert [call.method for call in nzb_conflict_calls] == ["PUT", "DELETE"]
     assert nzb_conflict_calls[0].body["monitored"] is False
     assert nzb_conflict_calls[1].query == {"deleteFiles": ["false"]}
 
-    assert disk_series[411002]["tags"] == [1]
-    assert disk_series[411003]["tags"] == [1, 10]
-    assert disk_series[411004]["tags"] == [1]
-    assert nzb_series[411005]["tags"] == [2, 10]
-    assert nzb_series[411006]["tags"] == [2]
-    assert nzb_series[411006]["monitored"] is False
-    assert nzb_series[411007]["tags"] == [2]
+    assert disk_series[TVDB["expanse"]]["tags"] == [TAG_OWNER_DISK]
+    assert disk_series[TVDB["fringe"]]["tags"] == [TAG_OWNER_DISK, TAG_TV]
+    assert disk_series[TVDB["dark"]]["tags"] == [TAG_OWNER_DISK]
+    assert nzb_series[TVDB["severance"]]["tags"] == [TAG_OWNER_NZB, TAG_TV]
+    assert nzb_series[TVDB["foundation"]]["tags"] == [TAG_OWNER_NZB]
+    assert nzb_series[TVDB["foundation"]]["monitored"] is False
+    assert nzb_series[TVDB["silo"]]["tags"] == [TAG_OWNER_NZB]
 
     assert metrics.get("conflicts_total", pair="sonarr") == 1
     assert metrics.get("series_removed_total", pair="sonarr", side="nzb") == 1
     assert metrics.get("series_tagged_total", pair="sonarr", side="disk") == 3
     assert metrics.get("series_tagged_total", pair="sonarr", side="nzb") == 2
     assert metrics.get("series_unmonitored_total", pair="sonarr", side="nzb") == 1
+
+
+def test_applied_update_sends_the_recorded_resource_unreduced(config, make_pair) -> None:
+    """A PUT carries the whole v4 SeriesResource, not just the fields we touch."""
+    disk, _, transport = make_pair()
+    recorded = {item["tvdbId"]: item for item in load("series_disk.json")}
+
+    build_syncer(config, transport, apply=True).run_cycle()
+
+    tag_update = next(
+        call
+        for call in transport.writes
+        if call.method == "PUT"
+        and call.host == "sonarr-disk.test"
+        and call.path == "/sonarr/api/v3/series/1"
+    )
+    expected = dict(recorded[TVDB["conflict"]])
+    expected["tags"] = [TAG_OWNER_DISK]
+    assert tag_update.body == expected
+    assert set(recorded[TVDB["conflict"]]) <= set(tag_update.body)
+    assert tag_update.body["statistics"]["episodeFileCount"] == 3
+    assert tag_update.body["seasons"] == recorded[TVDB["conflict"]]["seasons"]
+    assert disk.series[0]["tags"] == [TAG_OWNER_DISK]
 
 
 def test_second_cycle_after_apply_is_a_no_op(config, make_pair) -> None:
@@ -133,11 +172,17 @@ def test_second_cycle_after_apply_is_a_no_op(config, make_pair) -> None:
 
 
 def test_missing_owner_tags_are_created_before_use(config, make_pair) -> None:
-    bare_tags = [{"id": 10, "label": "tv"}]
-    disk_series = [item | {"tags": []} for item in load("series_disk.json")]
-    disk_series[2]["tags"] = [10]
-    nzb_series = [item | {"tags": []} for item in load("series_nzb.json")]
-    nzb_series[1]["tags"] = [10]
+    bare_tags = [{"id": TAG_TV, "label": "tv"}]
+    disk_series = [
+        (item | {"tags": [TAG_TV]}) if item["tvdbId"] == TVDB["fringe"] else (item | {"tags": []})
+        for item in load("series_disk.json")
+    ]
+    nzb_series = [
+        (item | {"tags": [TAG_TV]})
+        if item["tvdbId"] == TVDB["severance"]
+        else (item | {"tags": []})
+        for item in load("series_nzb.json")
+    ]
     disk, nzb, transport = make_pair(
         series_disk=disk_series,
         series_nzb=nzb_series,
@@ -152,15 +197,16 @@ def test_missing_owner_tags_are_created_before_use(config, make_pair) -> None:
     assert {call.body["label"] for call in posts} == {"owner:disk", "owner:nzb"}
     disk_series = {item["tvdbId"]: item for item in disk.series}
     nzb_series = {item["tvdbId"]: item for item in nzb.series}
-    assert disk_series[411001]["tags"] == [11]
-    assert disk_series[411002]["tags"] == [11]
-    assert disk_series[411003]["tags"] == [10, 11]
-    assert nzb_series[411005]["tags"] == [10, 11]
-    assert nzb_series[411006]["tags"] == [11]
+    new_owner = max(TAG_OWNER_DISK, TAG_OWNER_NZB, TAG_TV) + 1
+    assert disk_series[TVDB["conflict"]]["tags"] == [new_owner]
+    assert disk_series[TVDB["expanse"]]["tags"] == [new_owner]
+    assert disk_series[TVDB["fringe"]]["tags"] == [TAG_TV, new_owner]
+    assert nzb_series[TVDB["severance"]]["tags"] == [TAG_TV, new_owner]
+    assert nzb_series[TVDB["foundation"]]["tags"] == [new_owner]
 
 
 def test_dry_run_does_not_create_missing_tags(config, make_pair) -> None:
-    bare_tags = [{"id": 10, "label": "tv"}]
+    bare_tags = [{"id": TAG_TV, "label": "tv"}]
     _, _, transport = make_pair(tags_disk=bare_tags, tags_nzb=bare_tags)
 
     build_syncer(config, transport, apply=False).run_cycle()
@@ -234,14 +280,14 @@ def test_already_owned_pair_produces_no_actions() -> None:
 
 def test_fixture_files_are_the_recorded_shapes() -> None:
     assert {item["tvdbId"] for item in load("series_disk.json")} == {
-        411001,
-        411002,
-        411003,
-        411004,
+        TVDB["conflict"],
+        TVDB["expanse"],
+        TVDB["fringe"],
+        TVDB["dark"],
     }
     assert {item["tvdbId"] for item in load("series_nzb.json")} == {
-        411001,
-        411005,
-        411006,
-        411007,
+        TVDB["conflict"],
+        TVDB["severance"],
+        TVDB["foundation"],
+        TVDB["silo"],
     }
