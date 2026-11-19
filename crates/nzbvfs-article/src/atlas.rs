@@ -1,0 +1,289 @@
+use std::time::Duration;
+
+use atlas::config::UsenetServer;
+use atlas::nntp::{BackgroundBody, BackgroundRead, NntpError, Pool, says_absent};
+
+use crate::error::ArticleError;
+use crate::metrics::{ArticleMetrics, Metrics};
+use crate::miss::MissCache;
+use crate::yenc::{Decoded, decode_article};
+
+/// An advisory description of the article the caller expects. The NZB's
+/// `bytes=` attribute is the encoded size; it bounds the body read, while the
+/// yEnc extents still decide what the bytes mean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SizeHint {
+    pub encoded_bytes: Option<u64>,
+    pub decoded_bytes: Option<u64>,
+}
+
+impl SizeHint {
+    pub const fn encoded(bytes: u64) -> Self {
+        SizeHint {
+            encoded_bytes: Some(bytes),
+            decoded_bytes: None,
+        }
+    }
+
+    pub const fn both(encoded: u64, decoded: u64) -> Self {
+        SizeHint {
+            encoded_bytes: Some(encoded),
+            decoded_bytes: Some(decoded),
+        }
+    }
+}
+
+/// Timeouts, the per-article sanity bound and the miss-cache lifetime.
+#[derive(Clone, Debug)]
+pub struct SourceConfig {
+    /// Per connect and per socket read, handed to Atlas.
+    pub connect_timeout: Duration,
+    /// The whole of one BODY, handed to Atlas.
+    pub body_deadline: Duration,
+    /// How long a `(message-id, server)` miss is remembered.
+    pub miss_ttl: Duration,
+    /// A single article's decoded length. An extent beyond this is refused,
+    /// never allocated. Default: 2 GiB.
+    pub max_article_bytes: u64,
+    /// The encoded body read cap. The hint lowers it; it is never raised
+    /// above this.
+    pub max_body_bytes: usize,
+}
+
+impl Default for SourceConfig {
+    fn default() -> Self {
+        SourceConfig {
+            connect_timeout: Duration::from_secs(30),
+            body_deadline: Duration::from_secs(60),
+            miss_ttl: Duration::from_secs(300),
+            max_article_bytes: 2 * 1024 * 1024 * 1024,
+            max_body_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+struct Server {
+    label: String,
+    pool: Pool,
+}
+
+enum Attempt {
+    Decoded(Decoded),
+    Missing,
+    Failed(ArticleError),
+}
+
+/// An [`crate::ArticleSource`] over one Atlas pool per configured provider.
+///
+/// Servers are tried by ascending `priority` (ties keep configuration order).
+/// A server that says it has not got the article is remembered in the miss
+/// cache and skipped until the TTL passes. A corrupt article is also recorded
+/// as a miss: a CRC mismatch is not data, and another provider may have a good
+/// copy.
+pub struct AtlasArticleSource {
+    servers: Vec<Server>,
+    config: SourceConfig,
+    misses: MissCache,
+    metrics: ArticleMetrics,
+}
+
+impl AtlasArticleSource {
+    pub fn new(servers: &[UsenetServer]) -> Self {
+        Self::with_config(servers, SourceConfig::default())
+    }
+
+    pub fn with_config(servers: &[UsenetServer], config: SourceConfig) -> Self {
+        let mut ordered = servers.to_vec();
+        ordered.sort_by_key(|server| server.priority);
+
+        let pools: Vec<Server> = ordered
+            .into_iter()
+            .map(|server| {
+                let label = server_label(&server);
+                let pool = Pool::new(std::slice::from_ref(&server))
+                    .with_timeout(config.connect_timeout)
+                    .with_deadlines(config.body_deadline, config.body_deadline)
+                    // Atlas's `BODY` path yEnc-decodes for us, which would
+                    // throw the `=ypart` extents away. Read the ARTICLE raw
+                    // and decode it here instead; a zero patience queues for
+                    // a connection like any live request rather than waiting
+                    // for the background path's idle-server condition.
+                    .with_body_patience(Duration::ZERO)
+                    .with_body_tries(config.body_deadline, 0);
+                Server { label, pool }
+            })
+            .collect();
+
+        AtlasArticleSource {
+            servers: pools,
+            misses: MissCache::new(config.miss_ttl),
+            config,
+            metrics: ArticleMetrics::default(),
+        }
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        self.metrics.snapshot()
+    }
+
+    fn body_cap(&self, hint: SizeHint) -> usize {
+        let max = self.config.max_body_bytes.max(1) as u64;
+        match hint.encoded_bytes.filter(|bytes| *bytes > 0) {
+            Some(encoded) => encoded.saturating_mul(3).saturating_add(64 * 1024).min(max) as usize,
+            None => max as usize,
+        }
+    }
+
+    async fn attempt(&self, server: &Server, id: &crate::MessageId, max_body: usize) -> Attempt {
+        let read = server
+            .pool
+            .background_read(id.as_str(), max_body, BackgroundRead::Raw)
+            .await;
+        match read {
+            Ok(BackgroundBody::Body(raw)) => {
+                match decode_article(article_body(&raw), self.config.max_article_bytes) {
+                    Ok(decoded) => Attempt::Decoded(decoded),
+                    Err(error) => Attempt::Failed(error),
+                }
+            }
+            Ok(BackgroundBody::Missing) => Attempt::Missing,
+            Ok(BackgroundBody::TooBig) => Attempt::Failed(ArticleError::Protocol {
+                detail: format!(
+                    "article body from {} exceeds the {max_body}-byte fetch cap",
+                    server.label
+                ),
+            }),
+            Err(error) if says_absent(&error) => Attempt::Missing,
+            Err(error) => Attempt::Failed(classify(&error, &server.label)),
+        }
+    }
+
+    fn record_miss(&self, id: &crate::MessageId, server: &str) {
+        self.metrics.inc_miss();
+        self.misses.insert(id, server);
+    }
+}
+
+/// `BackgroundRead::Raw` is a whole ARTICLE: headers, a blank line, then the
+/// dot-unstuffed body, every line ending in `\n`. `nntmux-yenc` wants the body
+/// alone. Without a separator the whole reply is handed over so the decoder
+/// reports the missing frame rather than us guessing.
+fn article_body(raw: &[u8]) -> &[u8] {
+    match raw.windows(2).position(|window| window == b"\n\n") {
+        Some(blank) => &raw[blank + 2..],
+        None => raw,
+    }
+}
+
+impl crate::ArticleSource for AtlasArticleSource {
+    async fn fetch(&self, id: &crate::MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+        self.metrics.inc_fetch();
+
+        if self.servers.is_empty() {
+            return Err(ArticleError::Protocol {
+                detail: "no NNTP servers configured".into(),
+            });
+        }
+
+        let max_body = self.body_cap(hint);
+        let mut considered = Vec::with_capacity(self.servers.len());
+        let mut terminal: Option<ArticleError> = None;
+        let mut contacts = 0usize;
+        let mut any_failure = false;
+
+        for server in &self.servers {
+            considered.push(server.label.clone());
+
+            if self.misses.is_missing(id, &server.label) {
+                self.metrics.inc_miss_cache_hit();
+                any_failure = true;
+                continue;
+            }
+
+            contacts += 1;
+            if contacts > 1 {
+                self.metrics.inc_retry();
+            }
+
+            match self.attempt(server, id, max_body).await {
+                Attempt::Decoded(decoded) => {
+                    if any_failure {
+                        self.metrics.inc_failover();
+                    }
+                    return Ok(decoded);
+                }
+                Attempt::Missing => {
+                    any_failure = true;
+                    self.record_miss(id, &server.label);
+                }
+                Attempt::Failed(error) => {
+                    any_failure = true;
+                    if matches!(&error, ArticleError::Corrupt { .. }) {
+                        self.record_miss(id, &server.label);
+                    }
+                    if terminal.is_none() {
+                        terminal = Some(error);
+                    }
+                }
+            }
+        }
+
+        Err(terminal.unwrap_or(ArticleError::Missing { tried: considered }))
+    }
+}
+
+fn server_label(server: &UsenetServer) -> String {
+    server
+        .key
+        .clone()
+        .unwrap_or_else(|| format!("{}:{}", server.host, server.port))
+}
+
+fn classify(error: &NntpError, server: &str) -> ArticleError {
+    if is_auth(error) {
+        ArticleError::Auth
+    } else if is_transient(error) {
+        ArticleError::Timeout
+    } else {
+        ArticleError::Protocol {
+            detail: format!("{server}: {error}"),
+        }
+    }
+}
+
+fn is_auth(error: &NntpError) -> bool {
+    match error {
+        NntpError::Reply { code, message } => match code {
+            381 | 480 | 481 | 482 => true,
+            502 => {
+                let message = message.to_ascii_lowercase();
+                [
+                    "auth",
+                    "login",
+                    "password",
+                    "credential",
+                    "denied",
+                    "unauthorized",
+                    "not authorized",
+                ]
+                .iter()
+                .any(|word| message.contains(word))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A failure that may pass if the same server is asked again later. Atlas
+/// reports a resting server as `ConnectionRefused`, and a dropped connection
+/// as `UnexpectedEof`; both belong in this bucket.
+fn is_transient(error: &NntpError) -> bool {
+    error.is_timeout()
+        || error.is_closed()
+        || error.is_temporary()
+        || matches!(
+            error,
+            NntpError::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused
+        )
+}
