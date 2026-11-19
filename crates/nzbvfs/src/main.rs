@@ -266,11 +266,15 @@ async fn run() -> io::Result<()> {
     let mount_handle = tokio::runtime::Handle::current();
     match sab {
         Some((service, listener)) => {
+            // Whichever half finishes first ends the process. The mount ends
+            // on SIGTERM/SIGINT (its watcher unmounts first), so returning here
+            // drops the SAB server and the process exits; if the server ends
+            // unexpectedly the mount's `auto_unmount` cleans up on exit.
             let serving = async move { service.serve(listener).await };
-            tokio::try_join!(
-                mount(catalogue, engine, mount_config, mount_handle),
-                serving
-            )?;
+            tokio::select! {
+                result = mount(catalogue, engine, mount_config, mount_handle) => result?,
+                result = serving => result?,
+            }
         }
         None => mount(catalogue, engine, mount_config, mount_handle).await?,
     }
