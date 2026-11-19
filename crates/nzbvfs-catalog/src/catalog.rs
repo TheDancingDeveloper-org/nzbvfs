@@ -16,6 +16,15 @@ use crate::path::{ancestors, like_subtree, name, normalize, parent, within};
 const MEMBER_COLUMNS: &str = "id, path, nzb_blob, member_index, size, mtime, layout_json, \
                               state, sab_nzo_id, category, error";
 
+/// Where a release came from: the SAB job, its NZB bytes and its category.
+/// Every member row copies these, so they travel together.
+#[derive(Clone, Copy)]
+pub struct ReleaseOrigin<'a> {
+    pub nzo_id: &'a str,
+    pub nzb_blob: &'a [u8],
+    pub category: &'a str,
+}
+
 /// A sqlite catalogue shared cheaply between threads.
 #[derive(Clone)]
 pub struct Catalog {
@@ -230,6 +239,102 @@ impl Catalog {
                 path,
                 state: state.as_str(),
             });
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Publish one whole release in a single transaction: rename the row that
+    /// carries the NZB, give every member its final path, and move all of them
+    /// to `ready` together.
+    ///
+    /// This is what keeps history visible to Sonarr from showing half a
+    /// release: until the commit there are no ready rows, and a failure at any
+    /// step (a path that collides with a concurrent insert, a layout that has
+    /// no member for an index) rolls the whole release back. The caller's
+    /// `paths` are the sanitised, deduplicated member paths in layout order,
+    /// and `paths[0]` belongs to `row_id`.
+    pub fn publish_release(
+        &self,
+        row_id: i64,
+        origin: ReleaseOrigin<'_>,
+        paths: &[String],
+        layout: &Layout,
+        mtime: i64,
+    ) -> Result<()> {
+        if paths.is_empty() {
+            return Err(CatalogError::InvalidPath("a release has no members".into()));
+        }
+        let json = layout.to_json().map_err(CatalogError::from)?;
+
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT path, state, member_index FROM members WHERE id = ?1",
+                [row_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((original, state, member_index)) = row else {
+            return Err(CatalogError::NotFound(format!("member id {row_id}")));
+        };
+        let state = State::parse(&state)?;
+        if state != State::Pending {
+            return Err(CatalogError::InvalidTransition {
+                path: original,
+                state: state.as_str(),
+            });
+        }
+
+        let first = normalize(&paths[0])?;
+        if first != original {
+            check_file_destination(&tx, &first, Some(row_id))?;
+            tx.execute(
+                "UPDATE members SET path = ?2 WHERE id = ?1",
+                params![row_id, first],
+            )?;
+        }
+        let member_index = u32::try_from(member_index)
+            .map_err(|_| CatalogError::Corrupt("negative member index".into()))?;
+        let size = member_size(layout, member_index)
+            .map_err(|error| CatalogError::Corrupt(format!("{error} for row {row_id}")))?;
+        tx.execute(
+            "UPDATE members
+             SET state = 'ready', layout_json = ?2, size = ?3, mtime = ?4, error = NULL
+             WHERE id = ?1 AND state = 'pending'",
+            params![row_id, json, size, mtime],
+        )?;
+
+        for (index, path) in paths.iter().enumerate().skip(1) {
+            let path = normalize(path)?;
+            check_file_destination(&tx, &path, None)?;
+            let size = member_size(layout, index as u32).map_err(|error| {
+                CatalogError::Corrupt(format!("{error} for release {}", origin.nzo_id))
+            })?;
+            tx.execute(
+                "INSERT INTO members
+                    (path, nzb_blob, member_index, size, mtime, layout_json,
+                     state, sab_nzo_id, category, error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ready', ?7, ?8, NULL)",
+                params![
+                    path,
+                    origin.nzb_blob,
+                    i64::from(index as u32),
+                    size,
+                    mtime,
+                    json,
+                    origin.nzo_id,
+                    origin.category,
+                ],
+            )
+            .map_err(|error| {
+                if is_unique_violation(&error) {
+                    CatalogError::AlreadyExists(path.clone())
+                } else {
+                    CatalogError::from(error)
+                }
+            })?;
         }
         tx.commit()?;
         Ok(())
@@ -780,4 +885,13 @@ fn is_dir(connection: &Connection, path: &str) -> Result<bool> {
         |row| row.get(0),
     )?;
     Ok(derived)
+}
+
+/// The decoded size of one member in a layout.
+fn member_size(layout: &Layout, index: u32) -> std::result::Result<i64, String> {
+    let member = layout
+        .members
+        .get(index as usize)
+        .ok_or_else(|| format!("layout has no member index {index}"))?;
+    i64::try_from(member.size).map_err(|_| "member size does not fit sqlite".to_string())
 }
