@@ -1,194 +1,626 @@
 [
   {
-    "id": 41,
-    "title": "Conflict Show",
-    "sortTitle": "conflict show",
-    "seasonCount": 3,
-    "episodeCount": 24,
-    "episodeFileCount": 20,
-    "sizeOnDisk": 73400320000,
-    "status": "continuing",
-    "network": "Example",
+    "title": "Breaking Bad",
+    "alternateTitles": [],
+    "sortTitle": "breaking bad",
+    "status": "ended",
+    "ended": true,
+    "overview": "When Walter White, a chemistry teacher, is diagnosed with Stage III cancer and given a prognosis of two years left to live, he chooses to enter a dangerous world of drugs and crime with the intent to secure his family's financial security.",
+    "previousAiring": "2013-09-30T01:00:00Z",
+    "network": "AMC",
     "airTime": "21:00",
-    "images": [],
-    "year": 2022,
-    "path": "/tv/Conflict Show",
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/1/banner.jpg?lastWrite=639306434041633888",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/graphical/81189-g21.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/1/poster.jpg?lastWrite=639306434041983904",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/posters/81189-10.jpg"
+      },
+      {
+        "coverType": "fanart",
+        "url": "/MediaCover/1/fanart.jpg?lastWrite=639306434042213914",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/fanart/original/81189-21.jpg"
+      },
+      {
+        "coverType": "clearlogo",
+        "url": "/MediaCover/1/clearlogo.png?lastWrite=639306434042393923",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/81189/clearlogo/611b4df33bac5.png"
+      }
+    ],
+    "originalLanguage": {
+      "id": 1,
+      "name": "English"
+    },
+    "seasons": [
+      {
+        "seasonNumber": 0,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 18,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 1,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2008-03-10T01:00:00Z",
+          "episodeFileCount": 3,
+          "episodeCount": 7,
+          "totalEpisodeCount": 7,
+          "sizeOnDisk": 108702,
+          "releaseGroups": [],
+          "percentOfEpisodes": 42.857142857142854
+        }
+      },
+      {
+        "seasonNumber": 2,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2009-06-01T01:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 13,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 3,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2010-06-14T01:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 13,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 4,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2011-10-10T01:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 13,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 5,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2013-09-30T01:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 16,
+          "totalEpisodeCount": 16,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      }
+    ],
+    "year": 2008,
+    "path": "/tv/Breaking Bad",
     "qualityProfileId": 4,
     "seasonFolder": true,
     "monitored": true,
+    "monitorNewItems": "all",
     "useSceneNumbering": false,
-    "runtime": 50,
-    "tvdbId": 411001,
-    "tvRageId": 0,
-    "tvMazeId": 0,
-    "firstAired": "2022-02-18T00:00:00Z",
-    "lastAired": "2026-11-14T00:00:00Z",
+    "runtime": 48,
+    "tvdbId": 81189,
+    "tvRageId": 18164,
+    "tvMazeId": 169,
+    "tmdbId": 1396,
+    "firstAired": "2008-01-20T00:00:00Z",
+    "lastAired": "2013-09-29T00:00:00Z",
     "seriesType": "standard",
-    "cleanTitle": "conflictshow",
-    "imdbId": "tt4100001",
-    "titleSlug": "conflict-show",
+    "cleanTitle": "breakingbad",
+    "imdbId": "tt0903747",
+    "titleSlug": "breaking-bad",
     "rootFolderPath": "/tv",
-    "folder": "Conflict Show",
     "certification": "TV-MA",
-    "genres": ["Drama"],
+    "genres": [
+      "Crime",
+      "Drama",
+      "Thriller",
+      "Western"
+    ],
     "tags": [],
-    "added": "2026-10-01T10:00:00Z",
-    "addOptions": {
-      "monitor": "all",
-      "searchForMissingEpisodes": false,
-      "searchForCutoffUnmetEpisodes": false
+    "added": "2026-11-19T00:03:23Z",
+    "ratings": {
+      "votes": 2706499,
+      "value": 9.5
     },
-    "ratings": { "votes": 1000, "value": 7.8 },
     "statistics": {
-      "seasonCount": 3,
-      "episodeCount": 24,
-      "episodeFileCount": 20,
-      "sizeOnDisk": 73400320000,
-      "percentOfEpisodes": 83.3
-    }
+      "seasonCount": 5,
+      "episodeFileCount": 3,
+      "episodeCount": 62,
+      "totalEpisodeCount": 80,
+      "sizeOnDisk": 108702,
+      "releaseGroups": [],
+      "percentOfEpisodes": 4.838709677419355
+    },
+    "languageProfileId": 1,
+    "id": 1
   },
   {
-    "id": 42,
-    "title": "Disk Only Show",
-    "sortTitle": "disk only show",
-    "seasonCount": 1,
-    "episodeCount": 10,
-    "episodeFileCount": 8,
-    "sizeOnDisk": 29000000000,
+    "title": "The Expanse",
+    "alternateTitles": [],
+    "sortTitle": "expanse",
     "status": "ended",
-    "network": "Example",
-    "airTime": "20:00",
-    "images": [],
-    "year": 2020,
-    "path": "/tv/Disk Only Show",
+    "ended": true,
+    "overview": "Two hundred years in the future, in a fully colonized solar system, police detective Josephus Miller is given the assignment to find a missing young woman, Julie Mao. Joining his task is James Holden, former first officer of an ice freighter who is involved in an incident caused by the tense relationship between Earth, Mars and the Belt. Far from their struggles in space, United Nations executive Chrisjen Avasarala works to prevent war between Earth and Mars. Soon the three find out that the missing woman is connected to a vast conspiracy that threatens all humanity.",
+    "previousAiring": "2022-01-14T05:00:00Z",
+    "network": "Prime Video",
+    "airTime": "00:00",
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/2/banner.jpg?lastWrite=639306434056164557",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/graphical/280619-g6.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/2/poster.jpg?lastWrite=639306434056374566",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/280619/posters/61acea8cc0aab.jpg"
+      },
+      {
+        "coverType": "fanart",
+        "url": "/MediaCover/2/fanart.jpg?lastWrite=639306434056574576",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/fanart/original/280619-12.jpg"
+      },
+      {
+        "coverType": "clearlogo",
+        "url": "/MediaCover/2/clearlogo.png?lastWrite=639306434056824587",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/280619/clearlogo/697e889c6dfc1.png"
+      }
+    ],
+    "originalLanguage": {
+      "id": 1,
+      "name": "English"
+    },
+    "seasons": [
+      {
+        "seasonNumber": 0,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 57,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 1,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2016-02-02T05:46:00Z",
+          "episodeFileCount": 2,
+          "episodeCount": 10,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 72468,
+          "releaseGroups": [],
+          "percentOfEpisodes": 20.0
+        }
+      },
+      {
+        "seasonNumber": 2,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2017-04-19T04:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 13,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 3,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2018-06-27T04:46:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 13,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 4,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2019-12-13T05:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 10,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 5,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2021-02-03T05:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 10,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 6,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2022-01-14T05:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 6,
+          "totalEpisodeCount": 6,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      }
+    ],
+    "year": 2015,
+    "path": "/tv/The Expanse",
     "qualityProfileId": 4,
     "seasonFolder": true,
     "monitored": true,
+    "monitorNewItems": "all",
+    "useSceneNumbering": false,
+    "runtime": 46,
+    "tvdbId": 280619,
+    "tvRageId": 41967,
+    "tvMazeId": 1825,
+    "tmdbId": 63639,
+    "firstAired": "2015-12-14T00:00:00Z",
+    "lastAired": "2022-01-14T00:00:00Z",
+    "seriesType": "standard",
+    "cleanTitle": "theexpanse",
+    "imdbId": "tt3230854",
+    "titleSlug": "the-expanse",
+    "rootFolderPath": "/tv",
+    "certification": "TV-14",
+    "genres": [
+      "Drama",
+      "Mystery",
+      "Science Fiction",
+      "Suspense",
+      "Thriller"
+    ],
+    "tags": [
+      2
+    ],
+    "added": "2026-11-19T00:03:25Z",
+    "ratings": {
+      "votes": 196464,
+      "value": 8.5
+    },
+    "statistics": {
+      "seasonCount": 6,
+      "episodeFileCount": 2,
+      "episodeCount": 62,
+      "totalEpisodeCount": 119,
+      "sizeOnDisk": 72468,
+      "releaseGroups": [],
+      "percentOfEpisodes": 3.225806451612903
+    },
+    "languageProfileId": 1,
+    "id": 2
+  },
+  {
+    "title": "Fringe",
+    "alternateTitles": [
+      {
+        "title": "Fringe Grenzfaelle des FBI",
+        "seasonNumber": -1
+      }
+    ],
+    "sortTitle": "fringe",
+    "status": "ended",
+    "ended": true,
+    "overview": "An F.B.I. agent is forced to work with an institutionalized scientist and his son in order to rationalize a brewing storm of unexplained phenomena.",
+    "previousAiring": "2013-01-19T02:45:00Z",
+    "network": "FOX",
+    "airTime": "21:00",
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/3/banner.jpg?lastWrite=639306434071215250",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/graphical/82066-g20.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/3/poster.jpg?lastWrite=639306434071425260",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/posters/82066-1.jpg"
+      },
+      {
+        "coverType": "fanart",
+        "url": "/MediaCover/3/fanart.jpg?lastWrite=639306434071655270",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/fanart/original/82066-13.jpg"
+      },
+      {
+        "coverType": "clearlogo",
+        "url": "/MediaCover/3/clearlogo.png?lastWrite=639306434071845279",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/82066/clearlogo/611b46c7ba0f1.png"
+      }
+    ],
+    "originalLanguage": {
+      "id": 1,
+      "name": "English"
+    },
+    "seasons": [
+      {
+        "seasonNumber": 0,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 15,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 1,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2009-05-13T01:00:00Z",
+          "episodeFileCount": 1,
+          "episodeCount": 20,
+          "totalEpisodeCount": 20,
+          "sizeOnDisk": 36234,
+          "releaseGroups": [],
+          "percentOfEpisodes": 5.0
+        }
+      },
+      {
+        "seasonNumber": 2,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2010-05-21T01:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 23,
+          "totalEpisodeCount": 23,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 3,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2011-05-07T01:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 22,
+          "totalEpisodeCount": 22,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 4,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2012-05-12T01:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 22,
+          "totalEpisodeCount": 22,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 5,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2013-01-19T02:45:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 13,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      }
+    ],
+    "year": 2008,
+    "path": "/tv/Fringe",
+    "qualityProfileId": 4,
+    "seasonFolder": true,
+    "monitored": true,
+    "monitorNewItems": "all",
     "useSceneNumbering": false,
     "runtime": 45,
-    "tvdbId": 411002,
-    "tvRageId": 0,
-    "tvMazeId": 0,
-    "firstAired": "2020-01-10T00:00:00Z",
-    "lastAired": "2020-03-20T00:00:00Z",
+    "tvdbId": 82066,
+    "tvRageId": 18388,
+    "tvMazeId": 158,
+    "tmdbId": 1705,
+    "firstAired": "2008-09-09T00:00:00Z",
+    "lastAired": "2013-01-18T00:00:00Z",
     "seriesType": "standard",
-    "cleanTitle": "diskonlyshow",
-    "imdbId": "tt4100002",
-    "titleSlug": "disk-only-show",
+    "cleanTitle": "fringe",
+    "imdbId": "tt1119644",
+    "titleSlug": "fringe",
     "rootFolderPath": "/tv",
-    "folder": "Disk Only Show",
     "certification": "TV-14",
-    "genres": ["Comedy"],
-    "tags": [2],
-    "added": "2026-09-12T08:30:00Z",
-    "addOptions": {
-      "monitor": "all",
-      "searchForMissingEpisodes": false,
-      "searchForCutoffUnmetEpisodes": false
+    "genres": [
+      "Crime",
+      "Drama",
+      "Mystery",
+      "Science Fiction",
+      "Suspense",
+      "Thriller"
+    ],
+    "tags": [
+      3
+    ],
+    "added": "2026-11-19T00:03:25Z",
+    "ratings": {
+      "votes": 273780,
+      "value": 8.4
     },
-    "ratings": { "votes": 500, "value": 7.1 },
     "statistics": {
-      "seasonCount": 1,
-      "episodeCount": 10,
-      "episodeFileCount": 8,
-      "sizeOnDisk": 29000000000,
-      "percentOfEpisodes": 80.0
-    }
+      "seasonCount": 5,
+      "episodeFileCount": 1,
+      "episodeCount": 100,
+      "totalEpisodeCount": 115,
+      "sizeOnDisk": 36234,
+      "releaseGroups": [],
+      "percentOfEpisodes": 1.0
+    },
+    "languageProfileId": 1,
+    "id": 3
   },
   {
-    "id": 43,
-    "title": "Disk Untagged Show",
-    "sortTitle": "disk untagged show",
-    "seasonCount": 2,
-    "episodeCount": 16,
-    "episodeFileCount": 3,
-    "sizeOnDisk": 9000000000,
-    "status": "continuing",
-    "network": "Example",
-    "airTime": "22:00",
-    "images": [],
-    "year": 2024,
-    "path": "/tv/Disk Untagged Show",
-    "qualityProfileId": 4,
-    "seasonFolder": true,
-    "monitored": true,
-    "useSceneNumbering": false,
-    "runtime": 42,
-    "tvdbId": 411003,
-    "tvRageId": 0,
-    "tvMazeId": 0,
-    "firstAired": "2024-05-02T00:00:00Z",
-    "lastAired": "2026-11-07T00:00:00Z",
-    "seriesType": "standard",
-    "cleanTitle": "diskuntaggedshow",
-    "imdbId": "tt4100003",
-    "titleSlug": "disk-untagged-show",
-    "rootFolderPath": "/tv",
-    "folder": "Disk Untagged Show",
-    "certification": "TV-MA",
-    "genres": ["Mystery"],
-    "tags": [10],
-    "added": "2026-11-02T19:00:00Z",
-    "addOptions": {
-      "monitor": "all",
-      "searchForMissingEpisodes": false,
-      "searchForCutoffUnmetEpisodes": false
-    },
-    "ratings": { "votes": 250, "value": 8.2 },
-    "statistics": {
-      "seasonCount": 2,
-      "episodeCount": 16,
-      "episodeFileCount": 3,
-      "sizeOnDisk": 9000000000,
-      "percentOfEpisodes": 18.8
-    }
-  },
-  {
-    "id": 44,
-    "title": "Disk Owned Show",
-    "sortTitle": "disk owned show",
-    "seasonCount": 1,
-    "episodeCount": 6,
-    "episodeFileCount": 6,
-    "sizeOnDisk": 18000000000,
+    "title": "Dark",
+    "alternateTitles": [],
+    "sortTitle": "dark",
     "status": "ended",
-    "network": "Example",
-    "airTime": "19:00",
-    "images": [],
-    "year": 2018,
-    "path": "/tv/Disk Owned Show",
+    "ended": true,
+    "overview": "A missing child sets four families on a frantic hunt for answers as they unearth a mind-bending mystery that spans three generations.",
+    "previousAiring": "2020-06-27T04:00:00Z",
+    "network": "Netflix",
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/4/banner.jpg?lastWrite=639306434084635868",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/graphical/5d0d7406d7e0e.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/4/poster.jpg?lastWrite=639306434085075888",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/posters/334824-1.jpg"
+      },
+      {
+        "coverType": "fanart",
+        "url": "/MediaCover/4/fanart.jpg?lastWrite=639306434085425904",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/fanart/original/334824-16.jpg"
+      },
+      {
+        "coverType": "clearlogo",
+        "url": "/MediaCover/4/clearlogo.png?lastWrite=639306434085865925",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/334824/clearlogo/611bb02bc5c7d.png"
+      }
+    ],
+    "originalLanguage": {
+      "id": 4,
+      "name": "German"
+    },
+    "seasons": [
+      {
+        "seasonNumber": 1,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2017-12-01T05:00:00Z",
+          "episodeFileCount": 2,
+          "episodeCount": 10,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 72468,
+          "releaseGroups": [],
+          "percentOfEpisodes": 20.0
+        }
+      },
+      {
+        "seasonNumber": 2,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2019-06-21T04:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 8,
+          "totalEpisodeCount": 8,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 3,
+        "monitored": true,
+        "statistics": {
+          "previousAiring": "2020-06-27T04:00:00Z",
+          "episodeFileCount": 0,
+          "episodeCount": 8,
+          "totalEpisodeCount": 8,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      }
+    ],
+    "year": 2017,
+    "path": "/tv/Dark",
     "qualityProfileId": 4,
     "seasonFolder": true,
     "monitored": true,
+    "monitorNewItems": "all",
     "useSceneNumbering": false,
-    "runtime": 30,
-    "tvdbId": 411004,
+    "runtime": 56,
+    "tvdbId": 334824,
     "tvRageId": 0,
-    "tvMazeId": 0,
-    "firstAired": "2018-06-01T00:00:00Z",
-    "lastAired": "2018-07-06T00:00:00Z",
+    "tvMazeId": 17861,
+    "tmdbId": 70523,
+    "firstAired": "2017-12-01T00:00:00Z",
+    "lastAired": "2020-06-27T00:00:00Z",
     "seriesType": "standard",
-    "cleanTitle": "diskownedshow",
-    "imdbId": "tt4100004",
-    "titleSlug": "disk-owned-show",
+    "cleanTitle": "dark",
+    "imdbId": "tt5753856",
+    "titleSlug": "dark",
     "rootFolderPath": "/tv",
-    "folder": "Disk Owned Show",
-    "certification": "TV-PG",
-    "genres": ["Documentary"],
-    "tags": [1],
-    "added": "2026-08-20T12:00:00Z",
-    "addOptions": {
-      "monitor": "all",
-      "searchForMissingEpisodes": false,
-      "searchForCutoffUnmetEpisodes": false
+    "certification": "TV-14",
+    "genres": [
+      "Crime",
+      "Mystery",
+      "Science Fiction",
+      "Thriller"
+    ],
+    "tags": [
+      1
+    ],
+    "added": "2026-11-19T00:03:27Z",
+    "ratings": {
+      "votes": 569004,
+      "value": 8.7
     },
-    "ratings": { "votes": 120, "value": 7.5 },
     "statistics": {
-      "seasonCount": 1,
-      "episodeCount": 6,
-      "episodeFileCount": 6,
-      "sizeOnDisk": 18000000000,
-      "percentOfEpisodes": 100.0
-    }
+      "seasonCount": 3,
+      "episodeFileCount": 2,
+      "episodeCount": 26,
+      "totalEpisodeCount": 26,
+      "sizeOnDisk": 72468,
+      "releaseGroups": [],
+      "percentOfEpisodes": 7.6923076923076925
+    },
+    "languageProfileId": 1,
+    "id": 4
   }
 ]
