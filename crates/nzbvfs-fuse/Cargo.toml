@@ -7,3 +7,17 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+fuser = { version = "0.16", default-features = false }
+libc = "0.2"
+log = "0.4"
+nzbvfs-catalog.workspace = true
+nzbvfs-engine.workspace = true
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "signal", "time"] }
+
+[dev-dependencies]
+atlas.workspace = true
+nzbvfs-article.workspace = true
+nzbvfs-fixture.workspace = true
+nzbvfs-nzb.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
