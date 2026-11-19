@@ -132,10 +132,25 @@ impl ByteSource for Source {
 
 #[tokio::main]
 async fn main() {
+    init_logging();
     if let Err(error) = run().await {
         eprintln!("nzbvfs: {error}");
         std::process::exit(1);
     }
+}
+
+/// Install the process logger. Without one every `log::` call in the library
+/// crates is silently dropped. The filter is `NZBVFS_LOG`, else `RUST_LOG`,
+/// else `info` (env_logger syntax, e.g. `nzbvfs_fuse=debug,info`).
+fn init_logging() {
+    let filter = env::var("NZBVFS_LOG")
+        .or_else(|_| env::var("RUST_LOG"))
+        .unwrap_or_else(|_| "info".to_string());
+    env_logger::Builder::new()
+        .parse_filters(&filter)
+        .format_timestamp_millis()
+        .init();
+    log::info!("nzbvfs: logging at {filter}");
 }
 
 async fn run() -> io::Result<()> {

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use fuser::{
     FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
@@ -13,6 +13,9 @@ use nzbvfs_catalog::{Catalog, CatalogError, EntryKind, Stat, State};
 use nzbvfs_engine::{ArticleError, ByteSource, Engine, Member as EngineMember, ReadError};
 
 use crate::mount::MountConfig;
+
+/// A FUSE read slower than this is logged at `warn`.
+const SLOW_READ: Duration = Duration::from_secs(5);
 
 /// Attribute and directory-entry cache lifetime. One second keeps `ls` cheap
 /// without hiding a rename for long; the stored mtime itself never changes.
@@ -563,6 +566,7 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
             return reply.error(libc::EINVAL);
         }
         let mut buf = vec![0u8; size as usize];
+        let started = Instant::now();
         let outcome = self.runtime.block_on(async {
             match tokio::time::timeout(self.config.read_timeout, member.read_at(offset, &mut buf))
                 .await
@@ -571,6 +575,19 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
                 Err(_) => Err(ReadError::Article(ArticleError::Timeout)),
             }
         });
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_READ {
+            // The FUSE session serves one request at a time, so a slow read
+            // stalls every other caller on the mount (#32).
+            log::warn!(
+                "nzbvfs: slow read release={release_id} offset={offset} len={size} took {elapsed:?} ok={}",
+                outcome.is_ok()
+            );
+        } else {
+            log::trace!(
+                "nzbvfs: read release={release_id} offset={offset} len={size} took {elapsed:?}"
+            );
+        }
 
         match outcome {
             Ok(read) => reply.data(&buf[..read]),

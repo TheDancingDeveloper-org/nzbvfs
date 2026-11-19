@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -6,6 +6,12 @@ use nzbvfs_article::{ArticleError, ArticleSource, Decoded, MessageId, SizeHint};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::store::SegmentCache;
+
+/// Decoded segments kept in memory after a read. The kernel asks for a
+/// segment in several requests (128 KiB to 1 MiB each, a segment is ~740 KB),
+/// so without this every request re-reads and re-checksums the whole file.
+/// `Decoded::data` is `Bytes`, so a hit is a reference-count bump.
+const HOT_SEGMENTS: usize = 16;
 
 /// One fetcher's counters: reads served from the cache, fetches issued to the
 /// article layer, and write-through failures that degraded to memory.
@@ -28,6 +34,7 @@ pub struct Fetcher<S> {
     source: S,
     cache: Arc<SegmentCache>,
     gates: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    hot: Mutex<VecDeque<(String, Decoded)>>,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     source_fetches: AtomicU64,
@@ -40,6 +47,7 @@ impl<S: ArticleSource> Fetcher<S> {
             source,
             cache,
             gates: Mutex::new(HashMap::new()),
+            hot: Mutex::new(VecDeque::with_capacity(HOT_SEGMENTS)),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             source_fetches: AtomicU64::new(0),
@@ -65,8 +73,13 @@ impl<S: ArticleSource> Fetcher<S> {
     }
 
     pub async fn get(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+        if let Some(decoded) = self.hot_get(id) {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(decoded);
+        }
         if let Some(decoded) = self.cache.get(id) {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.hot_put(id, &decoded);
             return Ok(decoded);
         }
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
@@ -75,8 +88,9 @@ impl<S: ArticleSource> Fetcher<S> {
         let _guard = gate.lock().await;
 
         // Another caller may have completed the fetch while this one waited.
-        if let Some(decoded) = self.cache.get(id) {
+        if let Some(decoded) = self.hot_get(id).or_else(|| self.cache.get(id)) {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.hot_put(id, &decoded);
             return Ok(decoded);
         }
 
@@ -85,7 +99,28 @@ impl<S: ArticleSource> Fetcher<S> {
         if self.cache.put(id, &decoded).is_err() {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
         }
+        self.hot_put(id, &decoded);
         Ok(decoded)
+    }
+
+    fn hot_get(&self, id: &MessageId) -> Option<Decoded> {
+        let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+        let index = hot.iter().position(|(key, _)| key == id.as_str())?;
+        let entry = hot.remove(index)?;
+        let decoded = entry.1.clone();
+        hot.push_back(entry);
+        Some(decoded)
+    }
+
+    fn hot_put(&self, id: &MessageId, decoded: &Decoded) {
+        let mut hot = self.hot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = hot.iter().position(|(key, _)| key == id.as_str()) {
+            hot.remove(index);
+        }
+        if hot.len() >= HOT_SEGMENTS {
+            hot.pop_front();
+        }
+        hot.push_back((id.as_str().to_string(), decoded.clone()));
     }
 
     /// The per-id gate. Gates nobody is holding are pruned here, so a

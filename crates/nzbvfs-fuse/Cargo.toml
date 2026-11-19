@@ -7,7 +7,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-fuser = { version = "0.16", default-features = false }
+# abi-7-28 sends max_pages at init, so the kernel may issue reads larger than
+# 128 KiB (up to its own limit, usually 1 MiB).
+fuser = { version = "0.16", default-features = false, features = ["abi-7-28"] }
 libc = "0.2"
 log = "0.4"
 nzbvfs-catalog.workspace = true

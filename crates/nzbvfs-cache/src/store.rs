@@ -103,7 +103,7 @@ impl SegmentCache {
         let db_path = root.join(INDEX_FILE);
         let conn = Connection::open(&db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = DELETE;
+            "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              CREATE TABLE IF NOT EXISTS segments (
                  key TEXT PRIMARY KEY NOT NULL,
@@ -403,7 +403,10 @@ impl SegmentCache {
                 .join(format!("{}.{}.{seq}.tmp", key.hex(), std::process::id()));
 
         let mut file = open_private_file(&tmp_path)?;
-        if let Err(error) = file.write_all(encoded).and_then(|()| file.sync_all()) {
+        // No fsync: the decoded cache is regenerable. A segment torn by a
+        // crash fails the header/CRC check on read, is forgotten, and is
+        // fetched again (#32: one fsync per ~740 KB article).
+        if let Err(error) = file.write_all(encoded) {
             drop(file);
             let _ = fs::remove_file(&tmp_path);
             return Err(CacheError::Io(error));
