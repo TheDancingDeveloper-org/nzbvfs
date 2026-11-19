@@ -1,0 +1,8 @@
+target/
+.git/
+.graft/
+design/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
