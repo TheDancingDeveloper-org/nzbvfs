@@ -219,8 +219,12 @@ impl SegmentCache {
     }
 
     /// Hold the evictor at its wait point. Tests use this to assert that a
-    /// read or a write never evicts on the caller's thread: with the evictor
-    /// held, the counters cannot move until [`release_eviction`] is called.
+    /// read or a write never evicts on the caller's thread.
+    ///
+    /// It holds the *next* pass: call it while the evictor is idle (no write
+    /// has left the store over budget yet). A pass already in progress runs
+    /// to completion. Once held, no new pass starts until
+    /// [`release_eviction`] is called.
     ///
     /// [`release_eviction`]: SegmentCache::release_eviction
     #[doc(hidden)]
