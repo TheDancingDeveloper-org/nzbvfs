@@ -221,3 +221,40 @@ fn paths_are_normalised_and_dotdot_is_refused() {
         Err(CatalogError::InvalidPath(_))
     ));
 }
+
+/// A catalogue written before rows became mount-relative must be repaired on
+/// the way in, or every file sits outside the namespace the mount serves.
+#[test]
+fn a_host_mount_prefix_is_stripped_from_members_and_directories() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    insert_ready(
+        &catalog,
+        "/mnt/nzbvfs/complete/tv/Show/S01E01.mkv",
+        4096,
+        1_700_000_000,
+    );
+    assert_eq!(catalog.list_dir("/complete").unwrap(), None);
+
+    let rewritten = catalog.rebind_mount_prefix("/mnt/nzbvfs").unwrap();
+    assert_eq!(rewritten, 1);
+
+    assert!(
+        catalog
+            .stat("/complete/tv/Show/S01E01.mkv")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        catalog
+            .stat("/mnt/nzbvfs/complete/tv/Show/S01E01.mkv")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        names(&catalog, "/complete/tv"),
+        [("Show".to_string(), EntryKind::Dir)]
+    );
+
+    // Idempotent: a second boot rewrites nothing.
+    assert_eq!(catalog.rebind_mount_prefix("/mnt/nzbvfs").unwrap(), 0);
+}

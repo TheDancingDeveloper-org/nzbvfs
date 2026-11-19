@@ -175,6 +175,20 @@ async fn run() -> io::Result<()> {
         ))
     })?;
 
+    // The filesystem serves the mount root as `/`, so a stored path must not
+    // carry the host prefix. Repair a catalogue written before rows became
+    // relative; this is a no-op on one that is already relative.
+    if let Some(prefix) = env::var("NZBVFS_MOUNT").ok().or_else(|| {
+        fuse.mountpoint
+            .as_ref()
+            .map(|path| path.display().to_string())
+    }) && let Err(error) = catalogue.rebind_mount_prefix(&prefix)
+    {
+        return Err(io::Error::other(format!(
+            "cannot rebind catalogue paths below {prefix}: {error}"
+        )));
+    }
+
     let servers = atlas_servers(&config.usenet.servers);
     let cache_root = env::var_os("NZBVFS_CACHE")
         .map(PathBuf::from)
