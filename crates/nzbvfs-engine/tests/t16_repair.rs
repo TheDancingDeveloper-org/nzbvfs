@@ -17,6 +17,7 @@ use nzbvfs_article::{AtlasArticleSource, Decoded, MessageId, RepairSink, SourceC
 use nzbvfs_engine::{
     ByteSource, Engine, Member, NullRepairSink, ReadError, RepairPolicy, subject_name,
 };
+use nzbvfs_fixture::article::ArticleStore;
 use nzbvfs_fixture::fixture::{ArticleRef, FixtureKind, FixtureOptions, generate};
 use nzbvfs_fixture::nntp::{MockNntpServer, MockServerConfig};
 use nzbvfs_fixture::yenc::PostOptions;
@@ -53,6 +54,9 @@ struct Harness {
     data: Vec<u8>,
     nzb: Nzb,
     source: Arc<AtlasArticleSource>,
+    store: ArticleStore,
+    /// Each posted file's name and the message-ids of its articles, in order.
+    posted: Vec<(String, Vec<String>)>,
     _server: MockNntpServer,
 }
 
@@ -60,6 +64,8 @@ async fn harness(data: Vec<u8>, keep_parity: bool) -> Harness {
     harness_opts(
         FixtureKind::Plain,
         data,
+        ARTICLE,
+        SLICE,
         keep_parity,
         vec![ArticleRef::Index(DROPPED)],
         Vec::new(),
@@ -70,6 +76,8 @@ async fn harness(data: Vec<u8>, keep_parity: bool) -> Harness {
 async fn harness_opts(
     kind: FixtureKind,
     data: Vec<u8>,
+    article_size: usize,
+    slice_size: u64,
     keep_parity: bool,
     drop: Vec<ArticleRef>,
     corrupt: Vec<ArticleRef>,
@@ -83,10 +91,10 @@ async fn harness_opts(
         &FixtureOptions {
             kinds: vec![kind],
             post: PostOptions {
-                article_size: ARTICLE,
+                article_size,
                 ..Default::default()
             },
-            slice_size: SLICE,
+            slice_size,
             recovery_blocks: 8,
             drop,
             corrupt,
@@ -100,6 +108,12 @@ async fn harness_opts(
         nzb.files
             .retain(|file| !subject_name(&file.subject).ends_with(".par2"));
     }
+    let posted: Vec<(String, Vec<String>)> = release
+        .posted
+        .iter()
+        .map(|file| (file.name.clone(), file.message_ids().cloned().collect()))
+        .collect();
+    let store = fixture.store.clone();
     let server = MockNntpServer::start(fixture.store.clone(), MockServerConfig::default())
         .await
         .unwrap();
@@ -112,6 +126,8 @@ async fn harness_opts(
         data,
         nzb,
         source,
+        store,
+        posted,
         _server: server,
     }
 }
@@ -239,11 +255,29 @@ async fn a_middle_volume_of_a_rar_set_is_repaired_with_set_wide_slices() {
     let harness = harness_opts(
         FixtureKind::Rar5,
         data.clone(),
+        ARTICLE,
+        SLICE,
         true,
-        vec![ArticleRef::Index(4)],
+        Vec::new(),
         Vec::new(),
     )
     .await;
+    // Drop the middle article of the second volume, chosen from the fixture
+    // rather than guessed, so the test still targets the second volume if the
+    // fixture's volume size changes.
+    let (name, articles) = harness
+        .posted
+        .iter()
+        .find(|(name, _)| name.contains(".part2.rar"))
+        .expect("the RAR5 fixture posts a second volume");
+    assert!(
+        articles.len() >= 3,
+        "{name} has {} articles",
+        articles.len()
+    );
+    let dropped = articles[articles.len() / 2].clone();
+    assert!(harness.store.remove(&dropped).is_some(), "drop {dropped}");
+
     let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
     let counters = policy.counters();
     let engine = Engine::with_repair(harness.source.clone(), 8, policy);
@@ -268,6 +302,8 @@ async fn a_corrupt_article_is_repaired_like_a_missing_one() {
     let harness = harness_opts(
         FixtureKind::Plain,
         data,
+        ARTICLE,
+        SLICE,
         true,
         Vec::new(),
         vec![ArticleRef::Index(DROPPED)],
@@ -285,7 +321,16 @@ async fn a_corrupt_article_is_repaired_like_a_missing_one() {
 #[tokio::test]
 async fn the_parity_layout_round_trips_through_json() {
     let data = media_bytes(64 * 1024);
-    let harness = harness_opts(FixtureKind::Plain, data, true, Vec::new(), Vec::new()).await;
+    let harness = harness_opts(
+        FixtureKind::Plain,
+        data,
+        ARTICLE,
+        SLICE,
+        true,
+        Vec::new(),
+        Vec::new(),
+    )
+    .await;
     let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
     let engine = Engine::with_repair(harness.source.clone(), 8, policy);
     let release = engine.open("plain", &harness.nzb).await.unwrap();
@@ -299,4 +344,44 @@ async fn the_parity_layout_round_trips_through_json() {
     let reopened = nzbvfs_engine::Layout::from_json(&json).unwrap();
     assert_eq!(&reopened, layout);
     assert!(reopened.parity.is_some());
+}
+
+#[tokio::test]
+async fn a_slice_that_straddles_an_article_boundary_counts_as_present() {
+    let data = media_bytes(200 * 1024);
+    // 30 000-byte slices and 32 KiB articles never line up, so most slices
+    // straddle an article boundary. Dropping the second article leaves a slice
+    // that is partly inside the gap and a later slice that is present only
+    // because two articles were joined.
+    let harness = harness_opts(
+        FixtureKind::Plain,
+        data,
+        32 * 1024,
+        30_000,
+        true,
+        vec![ArticleRef::Index(1)],
+        Vec::new(),
+    )
+    .await;
+    let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let counters = policy.counters();
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("plain", &harness.nzb).await.unwrap();
+    assert_eq!(
+        release
+            .layout()
+            .parity
+            .as_ref()
+            .map(|parity| parity.block_size),
+        Some(30_000),
+        "the fixture must produce unaligned slices for this test to mean anything"
+    );
+
+    let member = release.member(0).unwrap();
+    let read = read_all(member.as_ref()).await;
+    assert_eq!(
+        read, harness.data,
+        "a slice spanning two articles is still a present slice"
+    );
+    assert_eq!(counters.snapshot().succeeded, 1);
 }
