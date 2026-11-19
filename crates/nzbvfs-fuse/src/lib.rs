@@ -14,6 +14,11 @@
 //! - `mkdir` is allowed as an empty, metadata-only row.
 //! - `unlink` and `rmdir` remove catalogue rows.
 //! - `write`, `create`, `setattr` and write-opens return `EROFS`.
+//! - `statfs` reports the filesystem of [`MountConfig::statfs_path`] — the
+//!   decoded-segment cache — so a consumer that checks free space before
+//!   writing sees the real store. A zeroed reply makes Sonarr reject every
+//!   release as "exceeding available disk space"; the mount itself holds no
+//!   bytes and an import is a rename.
 //!
 //! Read errors follow the design's mapping: a missing article is `EIO`, a
 //! timeout is `EAGAIN` once for that release/offset and `EIO` afterwards, and
@@ -35,6 +40,8 @@
 //!   filesystem reports. The filesystem still returns `EROFS` for every write
 //!   attempt; this option only stops a caller earlier when it lacks read
 //!   permission.
+//! - `statfs_path` — the directory whose filesystem `statfs` reports. `None`
+//!   falls back to the mount point's parent.
 //!
 //! [`mount`] installs SIGTERM/SIGINT handling, unmounts cleanly on either
 //! signal (falling back to `fusermount3 -u`) and returns.

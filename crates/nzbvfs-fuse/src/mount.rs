@@ -22,6 +22,16 @@ use crate::fs::FuseFs;
 pub struct MountConfig {
     /// Host directory the filesystem is mounted on. It must already exist.
     pub mount_path: PathBuf,
+    /// Directory whose filesystem backs this mount: the decoded-segment cache,
+    /// the only storage a release's data occupies. `statfs` reports that
+    /// filesystem's free and total blocks, because the mount itself holds no
+    /// bytes — a release lives on the provider and an import is a rename.
+    ///
+    /// `None` falls back to the mount point's parent directory. That is right
+    /// for the deployment's layout (the mount is a subdirectory of the array
+    /// holding `cache/` and `state/`), and lets a caller that has not set it
+    /// still report a truthful, non-zero size.
+    pub statfs_path: Option<PathBuf>,
     /// Owner uid reported by `getattr`.
     pub uid: u32,
     /// Owner gid reported by `getattr`.
@@ -44,6 +54,7 @@ impl Default for MountConfig {
     fn default() -> Self {
         MountConfig {
             mount_path: PathBuf::from("/mnt/nzbvfs"),
+            statfs_path: None,
             uid: 1000,
             gid: 1000,
             allow_other: true,
@@ -62,6 +73,14 @@ impl MountConfig {
             mount_path: mount_path.into(),
             ..MountConfig::default()
         }
+    }
+
+    /// The directory `statfs` reports space from: the configured backing path,
+    /// or the mount point's parent when none is set.
+    pub fn space_path(&self) -> Option<&Path> {
+        self.statfs_path
+            .as_deref()
+            .or_else(|| self.mount_path.parent())
     }
 
     /// The `fuser` options this configuration describes.

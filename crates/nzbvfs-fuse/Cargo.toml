@@ -16,6 +16,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "signal", "time"] 
 
 [dev-dependencies]
 atlas.workspace = true
+libc = "0.2"
 nzbvfs-article.workspace = true
 nzbvfs-fixture.workspace = true
 nzbvfs-nzb.workspace = true

@@ -158,6 +158,76 @@ impl Inodes {
     }
 }
 
+/// Free and total space of the filesystem that backs this mount.
+///
+/// The mount holds no bytes of its own: a release's data stays on the provider
+/// and only decoded segments land on disk, in the cache directory. Reporting
+/// the cache's filesystem is therefore the honest limit on what this mount can
+/// consume, and an import (a rename) consumes nothing at all.
+///
+/// It must not be zero: the *arr apps read `statfs` before grabbing and refuse
+/// every release when the destination reports no free space ("Importing after
+/// download will exceed available disk space"), so a zeroed reply makes the
+/// mount unusable as an import root no matter how much room the host has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Space {
+    /// Total blocks, in `frsize` units.
+    blocks: u64,
+    /// Free blocks, in `frsize` units.
+    bfree: u64,
+    /// Blocks available to an unprivileged writer, in `frsize` units.
+    bavail: u64,
+    /// Inodes in the filesystem.
+    files: u64,
+    /// Free inodes.
+    ffree: u64,
+    /// Block size `statfs` counts in.
+    frsize: u32,
+}
+
+impl Space {
+    /// A reply that says nothing at all, for a backing path that cannot be
+    /// measured. Only reached when `statvfs` itself fails.
+    const UNKNOWN: Space = Space {
+        blocks: 0,
+        bfree: 0,
+        bavail: 0,
+        files: 0,
+        ffree: 0,
+        frsize: BLOCK_SIZE,
+    };
+
+    /// Measure `path`'s filesystem.
+    ///
+    /// `f_blocks` and friends are already counted in `f_frsize` units, so they
+    /// are passed through as they are and `f_frsize` becomes the block size;
+    /// mixing the two would report the size wrong by that factor.
+    fn of(path: &std::path::Path) -> Option<Space> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `statvfs` writes only into `buf`, which is a correctly sized,
+        // fully owned `libc::statvfs`, and `c_path` outlives the call.
+        let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut buf) } != 0 {
+            return None;
+        }
+        let frsize = if buf.f_frsize > 0 {
+            buf.f_frsize
+        } else {
+            buf.f_bsize
+        };
+        Some(Space {
+            blocks: buf.f_blocks as u64,
+            bfree: buf.f_bfree as u64,
+            bavail: buf.f_bavail as u64,
+            files: buf.f_files as u64,
+            ffree: buf.f_ffree as u64,
+            frsize: frsize.clamp(1, u32::MAX as u64) as u32,
+        })
+    }
+}
+
 /// Read-only catalogue filesystem.
 ///
 /// Construct it with [`FuseFs::new`] and hand it to `fuser::mount2` or, as
@@ -196,6 +266,18 @@ impl<S: ByteSource> FuseFs<S> {
             timeouts: TimeoutGate::default(),
             scratch: HashMap::new(),
         }
+    }
+
+    /// Space to report from `statfs`, measured from the backing directory.
+    ///
+    /// A path that cannot be measured (deleted cache, a directory the process
+    /// may not stat) yields [`Space::UNKNOWN`] rather than a guess: a wrong
+    /// non-zero number would let a grab through that the host cannot store.
+    fn backing_space(&self) -> Space {
+        self.config
+            .space_path()
+            .and_then(Space::of)
+            .unwrap_or(Space::UNKNOWN)
     }
 
     fn alloc_fh(&mut self) -> u64 {
@@ -781,7 +863,17 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
     }
 
     fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
-        reply.statfs(0, 0, 0, 0, 0, BLOCK_SIZE, 255, BLOCK_SIZE);
+        let space = self.backing_space();
+        reply.statfs(
+            space.blocks,
+            space.bfree,
+            space.bavail,
+            space.files,
+            space.ffree,
+            space.frsize,
+            255,
+            space.frsize,
+        );
     }
 
     fn link(
@@ -975,5 +1067,43 @@ mod tests {
         assert!(within("/tv/Show/ep.mkv", "/tv"));
         assert!(within("/tv", "/tv"));
         assert!(!within("/tvx/ep.mkv", "/tv"));
+    }
+
+    /// The reply the *arr apps read before grabbing must not be zero: a zero
+    /// budget rejects every release.
+    #[test]
+    fn space_of_a_real_directory_is_non_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let space = Space::of(dir.path()).expect("statvfs a temp directory");
+        assert!(space.blocks > 0, "total blocks: {}", space.blocks);
+        assert!(space.bavail > 0, "available blocks: {}", space.bavail);
+        assert!(space.frsize >= 512, "block size: {}", space.frsize);
+        assert!(
+            space.bavail <= space.blocks,
+            "available {} exceeds total {}",
+            space.bavail,
+            space.blocks
+        );
+    }
+
+    /// A path that does not exist is reported as unknown, never guessed.
+    #[test]
+    fn space_of_a_missing_path_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Space::of(&dir.path().join("absent")).is_none());
+    }
+
+    /// The mount point reports the configured backing filesystem, not zeros.
+    #[test]
+    fn backing_space_uses_the_configured_path() {
+        let mount = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let mut config = MountConfig::new(mount.path());
+        config.statfs_path = Some(cache.path().to_path_buf());
+        assert_eq!(config.space_path(), Some(cache.path()));
+
+        let mut fallback = MountConfig::new(mount.path());
+        fallback.statfs_path = None;
+        assert_eq!(fallback.space_path(), mount.path().parent());
     }
 }

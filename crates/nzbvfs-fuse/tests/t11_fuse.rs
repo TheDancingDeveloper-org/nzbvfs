@@ -97,6 +97,21 @@ fn wait_for_mount(path: &Path) -> io::Result<()> {
     ))
 }
 
+/// `statvfs` of `path`, as `(blocks, bavail, frsize)`.
+fn statvfs_of(path: &Path) -> (u64, u64, u64) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut buf) };
+    assert_eq!(rc, 0, "statvfs {}", path.display());
+    (
+        buf.f_blocks as u64,
+        buf.f_bavail as u64,
+        buf.f_frsize as u64,
+    )
+}
+
 fn dd_range(source: &Path, offset: u64, len: u64) -> Vec<u8> {
     let out = tempfile::NamedTempFile::new().unwrap();
     let status = Command::new("dd")
@@ -183,6 +198,14 @@ async fn t11_mount_list_stat_dd_rename_and_read_only() {
 
     let mounted = mount(catalog, engine.clone()).expect("mount the nzbvfs filesystem");
     wait_for_mount(&mounted.path).expect("mount point did not become listable");
+
+    // A zeroed `statfs` makes Sonarr reject every release as "Importing after
+    // download will exceed available disk space", so the mount must report the
+    // backing store it was configured with.
+    let (blocks, bavail, frsize) = statvfs_of(&mounted.path);
+    assert!(blocks > 0, "statfs reports no total blocks");
+    assert!(bavail > 0, "statfs reports no available blocks");
+    assert_eq!(frsize, 4096, "statfs block size");
 
     let path = mounted.path.join("complete/tv/Show/Episode.S01E01.mkv");
 
