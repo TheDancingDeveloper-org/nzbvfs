@@ -274,8 +274,14 @@ impl<S: ByteSource> FuseFs<S> {
             .ok_or(libc::EIO)?;
         let release_id = row.sab_nzo_id.clone().unwrap_or_else(|| row.path.clone());
         // A stored layout carries no key: an encrypted release is unlocked
-        // from the password in the NZB blob the same row already holds.
-        let password = nzbvfs_engine::nzb_password(&row.nzb_blob);
+        // from the password in the NZB blob the same row already holds. Parsing
+        // the NZB is only needed the first time; an open release is already
+        // keyed.
+        let password = if self.engine.is_open(&release_id) {
+            None
+        } else {
+            nzbvfs_engine::nzb_password(&row.nzb_blob)
+        };
         let release = self
             .engine
             .reopen(&release_id, layout, password.as_deref())

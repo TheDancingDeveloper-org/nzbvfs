@@ -93,6 +93,10 @@ nothing to configure.
   no password`) and the grab is failed, as for any unsupported release.
 - Wrong password: intake fails with `InvalidLayout` (`RAR5 password does not
   match the archive`). Retrying will not help.
+- A wrong password is refused by the archive's password-check value. That
+  value is optional in the format; when an archived set omits it (unrar always
+  writes one), a wrong password is not caught at intake and the reads return
+  the wrong bytes instead of an error. Such a set should be re-grabbed.
 - An encrypted set probes the head of every volume, not just the first, second
   and last. The member is one CBC stream across volumes; the layout keeps each
   volume's chaining value (the previous volume's last ciphertext block) so a
