@@ -94,51 +94,101 @@ pub fn rar5_volumes(member_name: &str, data: &[u8], volumes: usize) -> Vec<Vec<u
     out
 }
 
-/// A single-volume stored RAR4 archive.
-pub fn rar4(member_name: &str, data: &[u8]) -> Vec<u8> {
-    let mut out = MARK4.to_vec();
+// RAR4 header flags (`MHD_*` on the main header, `LHD_*` on a file header).
+const MHD_VOLUME: u16 = 0x0001;
+const MHD_NEWNUMBERING: u16 = 0x0010;
+const MHD_FIRSTVOLUME: u16 = 0x0100;
+const LHD_SPLIT_BEFORE: u16 = 0x0001;
+const LHD_SPLIT_AFTER: u16 = 0x0002;
+/// A data area follows the block header (`atlas` reads the skip size from
+/// PACK_SIZE).
+const LONG_BLOCK: u16 = 0x8000;
 
-    // Main header, 13 bytes: CRC, type 0x73, flags, size, reserved.
-    let mut main = vec![0u8; 13];
-    main[2] = 0x73;
-    main[3..5].copy_from_slice(&0u16.to_le_bytes());
-    main[5..7].copy_from_slice(&13u16.to_le_bytes());
-    let crc = (crc32fast::hash(&main[2..]) & 0xffff) as u16;
-    main[0..2].copy_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&main);
+/// Split `data` into `volumes` stored RAR4 volumes, named `partN.rar` by the
+/// caller.
+///
+/// Every volume repeats the member header: the first sets `MHD_FIRSTVOLUME`,
+/// all set `MHD_VOLUME`, and the entry carries `LHD_SPLIT_AFTER` except on the
+/// last volume and `LHD_SPLIT_BEFORE` except on the first. `PACK_SIZE` is the
+/// bytes stored in this volume and `UNP_SIZE` the whole member, matching the
+/// RAR5 writer above.
+pub fn rar4_volumes(member_name: &str, data: &[u8], volumes: usize) -> Vec<Vec<u8>> {
+    assert!(volumes > 0, "a RAR4 set needs at least one volume");
+    let per = data.len().div_ceil(volumes).max(1);
+    let mut out = Vec::with_capacity(volumes);
+    for volume in 0..volumes {
+        let begin = (volume * per).min(data.len());
+        let end = ((volume + 1) * per).min(data.len());
+        let chunk = data.get(begin..end).unwrap_or_default();
+        let split_before = volume > 0;
+        let split_after = volume + 1 < volumes;
 
-    // File header: CRC, type 0x74, flags, size, pack size, unpack size, host,
-    // file CRC, DOS time, version, method, name size, attributes, name.
-    let header_size = 32 + member_name.len();
-    let mut file = vec![0u8; header_size];
-    file[2] = 0x74;
-    // 0x8000: the packed data follows this header (`atlas` reads the skip size
-    // from PACK_SIZE); 0x0002 marks a file split after this entry.
-    let flags: u16 = 0x8000;
-    file[3..5].copy_from_slice(&flags.to_le_bytes());
-    file[5..7].copy_from_slice(&(header_size as u16).to_le_bytes());
-    file[7..11].copy_from_slice(&(data.len() as u32).to_le_bytes());
-    file[11..15].copy_from_slice(&(data.len() as u32).to_le_bytes());
-    file[15] = 3; // Unix
-    file[16..20].copy_from_slice(&crc32fast::hash(data).to_le_bytes());
-    file[20..24].copy_from_slice(&dos_time().to_le_bytes());
-    file[24] = 20; // unpack version 2.0
-    file[25] = 0x30; // method: stored
-    file[26..28].copy_from_slice(&(member_name.len() as u16).to_le_bytes());
-    file[28..32].copy_from_slice(&0x20u32.to_le_bytes()); // archive attribute
-    file[32..].copy_from_slice(member_name.as_bytes());
-    let crc = (crc32fast::hash(&file[2..]) & 0xffff) as u16;
-    file[0..2].copy_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&file);
-    out.extend_from_slice(data);
+        let mut bytes = MARK4.to_vec();
 
-    // End of archive, 7 bytes: CRC, type 0x7b, flags, size.
-    let mut end = vec![0u8; 7];
-    end[2] = 0x7b;
-    end[5..7].copy_from_slice(&7u16.to_le_bytes());
-    let crc = (crc32fast::hash(&end[2..]) & 0xffff) as u16;
-    end[0..2].copy_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&end);
+        // Main header, 13 bytes: CRC, type 0x73, flags, size, reserved1 (the
+        // volume number in a set), reserved2.
+        let mut main = vec![0u8; 13];
+        main[2] = 0x73;
+        let mut main_flags = 0;
+        if volumes > 1 {
+            main_flags |= MHD_VOLUME | MHD_NEWNUMBERING;
+            if volume == 0 {
+                main_flags |= MHD_FIRSTVOLUME;
+            }
+        }
+        main[3..5].copy_from_slice(&main_flags.to_le_bytes());
+        main[5..7].copy_from_slice(&13u16.to_le_bytes());
+        main[7..9].copy_from_slice(&(volume as u16).to_le_bytes());
+        let crc = (crc32fast::hash(&main[2..]) & 0xffff) as u16;
+        main[0..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&main);
+
+        // File header: CRC, type 0x74, flags, size, pack size, unpack size,
+        // host, file CRC, DOS time, version, method, name size, attributes,
+        // name.
+        let header_size = 32 + member_name.len();
+        let mut file = vec![0u8; header_size];
+        file[2] = 0x74;
+        let mut flags = LONG_BLOCK;
+        if split_before {
+            flags |= LHD_SPLIT_BEFORE;
+        }
+        if split_after {
+            flags |= LHD_SPLIT_AFTER;
+        }
+        file[3..5].copy_from_slice(&flags.to_le_bytes());
+        file[5..7].copy_from_slice(&(header_size as u16).to_le_bytes());
+        file[7..11].copy_from_slice(&(chunk.len() as u32).to_le_bytes());
+        file[11..15].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        file[15] = 3; // Unix
+        // A continued part carries its own CRC; the last part carries the
+        // whole member's.
+        let file_crc = if split_after {
+            crc32fast::hash(chunk)
+        } else {
+            crc32fast::hash(data)
+        };
+        file[16..20].copy_from_slice(&file_crc.to_le_bytes());
+        file[20..24].copy_from_slice(&dos_time().to_le_bytes());
+        file[24] = 20; // unpack version 2.0
+        file[25] = 0x30; // method: stored
+        file[26..28].copy_from_slice(&(member_name.len() as u16).to_le_bytes());
+        file[28..32].copy_from_slice(&0x20u32.to_le_bytes()); // archive attribute
+        file[32..].copy_from_slice(member_name.as_bytes());
+        let crc = (crc32fast::hash(&file[2..]) & 0xffff) as u16;
+        file[0..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&file);
+        bytes.extend_from_slice(chunk);
+
+        // End of archive, 7 bytes: CRC, type 0x7b, flags, size.
+        let mut end = vec![0u8; 7];
+        end[2] = 0x7b;
+        end[5..7].copy_from_slice(&7u16.to_le_bytes());
+        let crc = (crc32fast::hash(&end[2..]) & 0xffff) as u16;
+        end[0..2].copy_from_slice(&crc.to_le_bytes());
+        bytes.extend_from_slice(&end);
+        out.push(bytes);
+    }
     out
 }
 
@@ -153,6 +203,46 @@ mod tests {
         assert_eq!(volumes.len(), 3);
         let total: usize = volumes.iter().map(|v| v.len()).sum();
         assert!(total > data.len());
+    }
+
+    #[test]
+    fn rar4_volumes_flag_the_split_on_every_part() {
+        let data: Vec<u8> = (0..10_000u32).map(|n| n as u8).collect();
+        let volumes = rar4_volumes("episode.mkv", &data, 3);
+        assert_eq!(volumes.len(), 3);
+        let main_at = MARK4.len();
+        let file_at = main_at + 13;
+        for (index, volume) in volumes.iter().enumerate() {
+            let main_flags = u16::from_le_bytes([volume[main_at + 3], volume[main_at + 4]]);
+            assert_eq!(main_flags & MHD_VOLUME, MHD_VOLUME);
+            assert_eq!(main_flags & MHD_NEWNUMBERING, MHD_NEWNUMBERING);
+            assert_eq!(
+                main_flags & MHD_FIRSTVOLUME != 0,
+                index == 0,
+                "first volume flag"
+            );
+            let reserved1 = u16::from_le_bytes([volume[main_at + 7], volume[main_at + 8]]);
+            assert_eq!(reserved1, index as u16, "volume number in the main header");
+
+            let file_flags = u16::from_le_bytes([volume[file_at + 3], volume[file_at + 4]]);
+            assert_eq!(file_flags & LONG_BLOCK, LONG_BLOCK);
+            assert_eq!(file_flags & LHD_SPLIT_BEFORE != 0, index > 0);
+            assert_eq!(
+                file_flags & LHD_SPLIT_AFTER != 0,
+                index + 1 < volumes.len(),
+                "split-after on every part but the last"
+            );
+        }
+        // Every part names the whole member as the unpacked size.
+        for volume in &volumes {
+            let unp = u32::from_le_bytes([
+                volume[file_at + 11],
+                volume[file_at + 12],
+                volume[file_at + 13],
+                volume[file_at + 14],
+            ]);
+            assert_eq!(unp as usize, data.len());
+        }
     }
 
     #[test]
