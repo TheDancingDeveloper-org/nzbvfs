@@ -11,6 +11,7 @@ mod atlas;
 mod error;
 mod metrics;
 mod miss;
+mod repair;
 mod yenc;
 
 pub use atlas::{AtlasArticleSource, SizeHint, SourceConfig};
@@ -18,6 +19,9 @@ pub use error::ArticleError;
 pub use metrics::{ArticleMetrics, Metrics};
 pub use miss::MissCache;
 pub use nzbvfs_nzb::MessageId;
+pub use repair::{
+    RepairBudget, RepairCounters, RepairError, RepairMetrics, RepairSink, repair_blocks,
+};
 pub use yenc::{Decoded, YencMeta, decode_article};
 
 /// Where decoded article bytes come from.
@@ -26,5 +30,9 @@ pub use yenc::{Decoded, YencMeta, decode_article};
 /// concrete source and generic code can be monomorphised over it.
 #[allow(async_fn_in_trait)]
 pub trait ArticleSource: Send + Sync {
-    async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError>;
+    fn fetch(
+        &self,
+        id: &MessageId,
+        hint: SizeHint,
+    ) -> impl std::future::Future<Output = Result<Decoded, ArticleError>> + Send;
 }

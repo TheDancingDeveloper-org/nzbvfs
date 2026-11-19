@@ -52,7 +52,10 @@ impl TimeoutGate {
                 }
             }
             ReadError::OutOfRange { .. } => libc::EINVAL,
-            ReadError::Article(_) | ReadError::InvalidLayout { .. } => libc::EIO,
+            ReadError::RepairPending { .. } => libc::EIO,
+            ReadError::Article(_) | ReadError::InvalidLayout { .. } | ReadError::Repair { .. } => {
+                libc::EIO
+            }
         }
     }
 }

@@ -852,6 +852,12 @@ impl<S: ByteSource + 'static> SabService<S> {
 
     fn metrics(&self) -> Response {
         let counters = &self.inner.counters;
+        let repair = self
+            .inner
+            .engine
+            .repair_counters()
+            .map(|counters| counters.snapshot())
+            .unwrap_or_default();
         let body = format!(
             "# HELP nzbvfs_sab_requests_total HTTP requests handled by the SAB API.\n\
              # TYPE nzbvfs_sab_requests_total counter\n\
@@ -864,11 +870,43 @@ impl<S: ByteSource + 'static> SabService<S> {
              nzbvfs_sab_failures_total {}\n\
              # HELP nzbvfs_sab_bytes_served_total Response bytes written to clients.\n\
              # TYPE nzbvfs_sab_bytes_served_total counter\n\
-             nzbvfs_sab_bytes_served_total {}\n",
+             nzbvfs_sab_bytes_served_total {}\n\
+             # HELP nzbvfs_repair_attempts_total PAR2 repairs started.\n\
+             # TYPE nzbvfs_repair_attempts_total counter\n\
+             nzbvfs_repair_attempts_total {}\n\
+             # HELP nzbvfs_repair_succeeded_total PAR2 repairs that produced the article.\n\
+             # TYPE nzbvfs_repair_succeeded_total counter\n\
+             nzbvfs_repair_succeeded_total {}\n\
+             # HELP nzbvfs_repair_failed_total PAR2 repairs that did not.\n\
+             # TYPE nzbvfs_repair_failed_total counter\n\
+             nzbvfs_repair_failed_total {}\n\
+             # HELP nzbvfs_repair_blocks_total Blocks reconstructed.\n\
+             # TYPE nzbvfs_repair_blocks_total counter\n\
+             nzbvfs_repair_blocks_total {}\n\
+             # HELP nzbvfs_repair_bytes_total Bytes reconstructed.\n\
+             # TYPE nzbvfs_repair_bytes_total counter\n\
+             nzbvfs_repair_bytes_total {}\n\
+             # HELP nzbvfs_repair_budget_denied_total Repairs refused by the hourly budget.\n\
+             # TYPE nzbvfs_repair_budget_denied_total counter\n\
+             nzbvfs_repair_budget_denied_total {}\n\
+             # HELP nzbvfs_repair_deadline_exceeded_total Reads that gave up waiting for a repair.\n\
+             # TYPE nzbvfs_repair_deadline_exceeded_total counter\n\
+             nzbvfs_repair_deadline_exceeded_total {}\n\
+             # HELP nzbvfs_repair_too_large_total Repairs refused for exceeding the memory cap.\n\
+             # TYPE nzbvfs_repair_too_large_total counter\n\
+             nzbvfs_repair_too_large_total {}\n",
             counters.requests.load(Ordering::Relaxed),
             counters.opens.load(Ordering::Relaxed),
             counters.failures.load(Ordering::Relaxed),
             counters.bytes_served.load(Ordering::Relaxed),
+            repair.attempts,
+            repair.succeeded,
+            repair.failed,
+            repair.blocks,
+            repair.bytes,
+            repair.budget_denied,
+            repair.deadline_exceeded,
+            repair.too_large,
         );
         Response::new(200, "text/plain; version=0.0.4", body)
     }

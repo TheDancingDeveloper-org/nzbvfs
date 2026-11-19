@@ -334,6 +334,7 @@ fn completed_layout(size: u64) -> Layout {
                 encoded_bytes: size,
             }],
         }],
+        parity: None,
     }
 }
 

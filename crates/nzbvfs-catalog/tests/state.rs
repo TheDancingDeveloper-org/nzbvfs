@@ -144,6 +144,7 @@ fn a_layout_with_too_few_members_is_refused() {
                 len: 1,
             }],
         }],
+        parity: None,
         volumes: vec![VolumeLayout {
             name: "ep.mkv".into(),
             length: 1,
@@ -194,6 +195,7 @@ fn release_layout(sizes: &[u64]) -> Layout {
                 }],
             })
             .collect(),
+        parity: None,
     }
 }
 

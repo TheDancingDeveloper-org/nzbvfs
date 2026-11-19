@@ -12,6 +12,7 @@ use crate::error::{OpenError, invalid, mismatch, unsupported};
 use crate::layout::{Chunk, Container, Layout, MemberLayout, SegmentRef, VolumeLayout};
 use crate::member::Member;
 use crate::rar_layout::{self, RarFileHead, RarFormat};
+use crate::recovery::{self, ParityLayout, RepairPolicy};
 use crate::source::ByteSource;
 use crate::volume::Volume;
 
@@ -22,7 +23,11 @@ const TAIL_CAP: usize = 16 * 1024 * 1024;
 /// A built release: its stored layout and the live members over it.
 type Opened<S> = Result<(Arc<Layout>, Vec<Arc<Member<S>>>), OpenError>;
 
-pub(crate) async fn build<S: ByteSource>(source: Arc<S>, nzb: &Nzb) -> Opened<S> {
+pub(crate) async fn build<S: ByteSource>(
+    source: Arc<S>,
+    nzb: &Nzb,
+    repair: Option<&RepairPolicy>,
+) -> Opened<S> {
     let analysis = classify::analyse(nzb);
     if analysis.is_empty() {
         return Err(OpenError::Nzb {
@@ -42,17 +47,24 @@ pub(crate) async fn build<S: ByteSource>(source: Arc<S>, nzb: &Nzb) -> Opened<S>
         return Err(unsupported("release mixes more than one archive format"));
     }
 
+    // Discovery is best-effort: a release with no PAR2 set, or one whose index
+    // cannot be read, opens exactly as it did before repair existed.
+    let parity = match repair {
+        Some(_) => recovery::discover(source.clone(), nzb).await,
+        None => None,
+    };
+
     if !analysis.rar.is_empty() {
-        return open_rar(source, nzb, &analysis).await;
+        return open_rar(source, nzb, &analysis, parity, repair).await;
     }
     if !analysis.sevenz.is_empty() {
-        return open_sevenz(source, nzb, &analysis).await;
+        return open_sevenz(source, nzb, &analysis, parity, repair).await;
     }
     if !analysis.zip.is_empty() {
         return Err(unsupported("ZIP archives are not supported yet"));
     }
     if !analysis.plain.is_empty() {
-        return open_plain(source, nzb, &analysis).await;
+        return open_plain(source, nzb, &analysis, parity, repair).await;
     }
     if !analysis.par2.is_empty() {
         return Err(unsupported(
@@ -101,7 +113,13 @@ impl<S: ByteSource> Clone for Probe<S> {
     }
 }
 
-async fn open_rar<S: ByteSource>(source: Arc<S>, nzb: &Nzb, analysis: &Analysis) -> Opened<S> {
+async fn open_rar<S: ByteSource>(
+    source: Arc<S>,
+    nzb: &Nzb,
+    analysis: &Analysis,
+    parity: Option<ParityLayout>,
+    repair: Option<&RepairPolicy>,
+) -> Opened<S> {
     let entries: Vec<usize> = analysis.rar.iter().map(|(_, index)| *index).collect();
     let mut volumes = Vec::with_capacity(entries.len());
     for index in entries {
@@ -262,7 +280,7 @@ async fn open_rar<S: ByteSource>(source: Arc<S>, nzb: &Nzb, analysis: &Analysis)
         size: member_size,
         chunks,
     });
-    finish(layout, volumes)
+    finish(layout, volumes, &source, parity, repair)
 }
 
 fn probe_indices(count: usize) -> Vec<usize> {
@@ -368,7 +386,13 @@ fn sum_u64(values: &[u64]) -> Result<u64, OpenError> {
     })
 }
 
-async fn open_plain<S: ByteSource>(source: Arc<S>, nzb: &Nzb, analysis: &Analysis) -> Opened<S> {
+async fn open_plain<S: ByteSource>(
+    source: Arc<S>,
+    nzb: &Nzb,
+    analysis: &Analysis,
+    parity: Option<ParityLayout>,
+    repair: Option<&RepairPolicy>,
+) -> Opened<S> {
     let index = analysis
         .plain
         .iter()
@@ -411,10 +435,16 @@ async fn open_plain<S: ByteSource>(source: Arc<S>, nzb: &Nzb, analysis: &Analysi
             len: size,
         }],
     });
-    finish(layout, vec![volume])
+    finish(layout, vec![volume], &source, parity, repair)
 }
 
-async fn open_sevenz<S: ByteSource>(source: Arc<S>, nzb: &Nzb, analysis: &Analysis) -> Opened<S> {
+async fn open_sevenz<S: ByteSource>(
+    source: Arc<S>,
+    nzb: &Nzb,
+    analysis: &Analysis,
+    parity: Option<ParityLayout>,
+    repair: Option<&RepairPolicy>,
+) -> Opened<S> {
     if analysis.sevenz.len() != 1 {
         return Err(unsupported(
             "multi-volume 7z sets are not supported; only a single stored .7z",
@@ -498,11 +528,24 @@ async fn open_sevenz<S: ByteSource>(source: Arc<S>, nzb: &Nzb, analysis: &Analys
             len: start.offset,
         }],
     });
-    finish(layout, vec![volume])
+    finish(layout, vec![volume], &source, parity, repair)
 }
 
-fn finish<S: ByteSource>(layout: Layout, volumes: Vec<Arc<Volume<S>>>) -> Opened<S> {
+fn finish<S: ByteSource>(
+    mut layout: Layout,
+    volumes: Vec<Arc<Volume<S>>>,
+    source: &Arc<S>,
+    parity: Option<ParityLayout>,
+    repair: Option<&RepairPolicy>,
+) -> Opened<S> {
+    layout.parity = parity;
     layout.validate()?;
+    if let (Some(policy), Some(parity)) = (repair, layout.parity.as_ref()) {
+        let session = policy.session(source.clone(), parity, &layout.volumes);
+        for volume in &volumes {
+            volume.attach_repair(session.clone());
+        }
+    }
     let members: Vec<Arc<Member<S>>> = layout
         .members
         .iter()

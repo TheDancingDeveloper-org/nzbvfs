@@ -26,12 +26,15 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use atlas::config::UsenetServer;
-use nzbvfs_article::{ArticleSource, AtlasArticleSource};
+use nzbvfs_article::{ArticleSource, AtlasArticleSource, RepairSink};
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_catalog::Catalog;
-use nzbvfs_engine::{ArticleError, ByteSource, Decoded, Engine, MessageId, SizeHint};
+use nzbvfs_engine::{
+    ArticleError, ByteSource, Decoded, Engine, MessageId, NullRepairSink, RepairPolicy, SizeHint,
+};
 use nzbvfs_fuse::{MountConfig, mount};
 use nzbvfs_sab::{CacheHealth, Category, PoolHealth, SabConfig, SabService};
 use serde::Deserialize;
@@ -202,7 +205,20 @@ async fn run() -> io::Result<()> {
         Some(cache) => Source::Cached(Fetcher::new(AtlasArticleSource::new(&servers), cache)),
         None => Source::Direct(AtlasArticleSource::new(&servers)),
     };
-    let engine = Arc::new(Engine::with_default_capacity(Arc::new(source)));
+    let sink: Arc<dyn RepairSink> = match cache.clone() {
+        Some(cache) => cache,
+        None => Arc::new(NullRepairSink),
+    };
+    let repair = RepairPolicy::new(
+        env_u32("NZBVFS_REPAIR_MAX_BLOCKS_PER_HOUR", 64)?,
+        Duration::from_millis(env_u64("NZBVFS_REPAIR_DEADLINE_MS", 2_000)?),
+        sink,
+    );
+    let engine = Arc::new(Engine::with_repair(
+        Arc::new(source),
+        nzbvfs_engine::DEFAULT_MAX_OPEN,
+        repair,
+    ));
 
     let mountpoint = env::var_os("NZBVFS_MOUNT")
         .map(PathBuf::from)
@@ -336,4 +352,24 @@ fn atlas_servers(endpoints: &[ServerEndpoint]) -> Vec<UsenetServer> {
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn env_u32(name: &str, default: u32) -> io::Result<u32> {
+    match env::var(name) {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .map_err(|error| invalid(format!("{name}: {error}"))),
+        Err(_) => Ok(default),
+    }
+}
+
+fn env_u64(name: &str, default: u64) -> io::Result<u64> {
+    match env::var(name) {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .map_err(|error| invalid(format!("{name}: {error}"))),
+        Err(_) => Ok(default),
+    }
 }

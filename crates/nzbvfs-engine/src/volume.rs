@@ -8,10 +8,12 @@
 //! reads and seeks inside a volume converge in a fetch or two.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{OpenError, ReadError, invalid};
 use crate::layout::{SegmentRef, VolumeLayout};
+use crate::recovery::RepairSession;
 use crate::source::{ByteSource, Decoded, MessageId, SizeHint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +40,11 @@ pub(crate) struct Volume<S: ByteSource> {
     source: Arc<S>,
     total_encoded: u64,
     state: Mutex<State>,
+    repair: OnceLock<Arc<RepairSession<S>>>,
+    /// Articles this volume repaired itself. The durable cache is the sink in
+    /// production, but a read of the volume that follows a repair must not
+    /// repair the same article again when no cache is configured.
+    repaired: Mutex<HashMap<usize, Decoded>>,
 }
 
 impl<S: ByteSource> Volume<S> {
@@ -58,7 +65,16 @@ impl<S: ByteSource> Volume<S> {
                 spans: BTreeMap::new(),
                 ratio: None,
             }),
+            repair: OnceLock::new(),
+            repaired: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Attach the release's repair session. Called once, after the layout and
+    /// the parity set are both known; a volume with no session behaves exactly
+    /// as it did before repair existed.
+    pub fn attach_repair(&self, session: Arc<RepairSession<S>>) {
+        let _ = self.repair.set(session);
     }
 
     pub fn from_layout(layout: &VolumeLayout, source: Arc<S>) -> Result<Self, OpenError> {
@@ -297,6 +313,77 @@ impl<S: ByteSource> Volume<S> {
         Ok((span, decoded))
     }
 
+    /// Fetch one article, repairing it when it is missing or corrupt and the
+    /// release has a PAR2 set with parity to spend.
+    ///
+    /// The repair runs as its own task and the read waits at most
+    /// `session.deadline()`. A timed-out repair keeps running and writes
+    /// through the sink, so the retry finds the article in the cache.
+    async fn fetch_with_repair(&self, index: usize) -> Result<(Span, Decoded), ReadError> {
+        if let Some(decoded) = self
+            .repaired
+            .lock()
+            .map_err(|_| ReadError::InvalidLayout {
+                detail: format!("volume {:?} repaired map is poisoned", self.name),
+            })?
+            .get(&index)
+            .cloned()
+        {
+            return Ok((
+                Span {
+                    begin: decoded.begin,
+                    end: decoded.end,
+                },
+                decoded,
+            ));
+        }
+        let error = match self.fetch_index(index).await {
+            Ok(article) => return Ok(article),
+            Err(OpenError::Article(
+                error @ (crate::source::ArticleError::Missing { .. }
+                | crate::source::ArticleError::Corrupt { .. }),
+            )) => error,
+            Err(other) => return Err(other.into()),
+        };
+        let Some(session) = self.repair.get().cloned() else {
+            return Err(ReadError::Article(error));
+        };
+        let id = self
+            .segments
+            .get(index)
+            .map(|segment| segment.message_id.clone())
+            .unwrap_or_default();
+        let name = self.name.clone();
+        let deadline = session.deadline();
+        let counters = session.counters().clone();
+        let mut task = tokio::spawn(async move { session.repair(name, index).await });
+        match tokio::time::timeout(deadline, &mut task).await {
+            Ok(Ok(Ok(outcome))) => {
+                let decoded = outcome.decoded;
+                if let Ok(mut repaired) = self.repaired.lock() {
+                    repaired.insert(index, decoded.clone());
+                }
+                Ok((
+                    Span {
+                        begin: decoded.begin,
+                        end: decoded.end,
+                    },
+                    decoded,
+                ))
+            }
+            Ok(Ok(Err(failure))) => Err(ReadError::Repair {
+                detail: failure.to_string(),
+            }),
+            Ok(Err(join)) => Err(ReadError::Repair {
+                detail: format!("repair task failed: {join}"),
+            }),
+            Err(_) => {
+                counters.deadline_exceeded();
+                Err(ReadError::RepairPending { id })
+            }
+        }
+    }
+
     /// Find the article covering `offset`, learning spans until it does.
     ///
     /// The NZB's encoded sizes only estimate which article holds a byte. When
@@ -315,7 +402,7 @@ impl<S: ByteSource> Volume<S> {
         let mut index = known.unwrap_or(self.estimate_index(offset)?);
         let mut last_error = None;
         for _ in 0..self.segments.len().saturating_add(2) {
-            let (span, decoded) = self.fetch_index(index).await.map_err(ReadError::from)?;
+            let (span, decoded) = self.fetch_with_repair(index).await?;
             if span.begin <= offset && offset < span.end {
                 return Ok((index, span, decoded));
             }

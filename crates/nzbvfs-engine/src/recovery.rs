@@ -1,0 +1,734 @@
+//! PAR2 recovery-set discovery, and the session that repairs a volume in
+//! place when an article is missing or corrupt.
+//!
+//! The unit of repair is the posted volume, not the member: PAR2 covers the
+//! bytes a poster uploaded, so a RAR member's bytes are repaired by repairing
+//! the RAR volume that holds them.
+//!
+//! Discovery runs at open and is best-effort. It fetches the index file (a few
+//! kilobytes, capped) and enough of each recovery volume to say how many whole
+//! recovery slices exist. A release with no PAR2 set, or one whose index cannot
+//! be read, opens exactly as it did before this module existed.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use atlas::parity::{self, Par2Inspection};
+use bytes::Bytes;
+use nzbvfs_article::{
+    ArticleError, Decoded, MessageId, RepairBudget, RepairCounters, RepairSink, SizeHint, YencMeta,
+    repair_blocks,
+};
+use nzbvfs_nzb::{Nzb, NzbFile};
+use serde::{Deserialize, Serialize};
+
+use crate::classify;
+use crate::error::{OpenError, ReadError};
+use crate::layout::{SegmentRef, VolumeLayout};
+use crate::source::ByteSource;
+
+/// How much of the PAR2 index is read at open. An index is file descriptions
+/// and slice hashes; a few hundred kilobytes covers a large set.
+pub const INDEX_SCAN_CAP: u64 = 8 * 1024 * 1024;
+/// How much recovery data is inspected at open, across volumes. Recovery
+/// volumes are read on demand at repair time; this only answers "how much
+/// parity does this set have".
+pub const RECOVERY_SCAN_CAP: u64 = 32 * 1024 * 1024;
+/// The most source data one repair may hold in memory. Past it the read fails
+/// as it did before repair existed, and the title is counted `too_large`.
+pub const REPAIR_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// What the layout remembers about a release's PAR2 set, so a reopen needs no
+/// NNTP and no re-inspection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParityLayout {
+    pub set_id: [u8; 16],
+    pub block_size: u64,
+    pub usable_recovery: usize,
+    pub index: VolumeLayout,
+    pub volumes: Vec<VolumeLayout>,
+    /// File name and size, in the Main packet's recovery-set order: that order
+    /// is what turns a file offset into a global slice index.
+    pub files: Vec<ParityFileLayout>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParityFileLayout {
+    pub name: String,
+    pub size: u64,
+    pub first_slice: u64,
+    pub slices: u64,
+}
+
+impl ParityLayout {
+    /// The report the item asks for: how much parity a title actually has.
+    pub fn usable_recovery(&self) -> usize {
+        self.usable_recovery
+    }
+
+    pub fn total_slices(&self) -> u64 {
+        self.files.iter().map(|file| file.slices).sum()
+    }
+}
+
+/// One opened volume, as the repair session sees it.
+#[derive(Clone, Debug)]
+struct VolumeDescriptor {
+    name: String,
+    length: u64,
+    segments: Vec<SegmentRef>,
+}
+
+/// Why a repair did not produce the article.
+#[derive(Debug)]
+pub enum RepairFailure {
+    /// No PAR2 file in the set describes this volume.
+    NotCovered,
+    /// The missing article's byte window could not be established.
+    Geometry(String),
+    /// The hourly block budget refused this repair.
+    Budget,
+    /// The set needs more source bytes than `REPAIR_MAX_BYTES`.
+    TooLarge,
+    /// Another repair is already running for this session.
+    Busy,
+    /// The parity arithmetic or the input fetch failed.
+    Repair(String),
+}
+
+impl std::fmt::Display for RepairFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RepairFailure::NotCovered => write!(f, "the PAR2 set does not cover this volume"),
+            RepairFailure::Geometry(detail) => write!(f, "repair geometry: {detail}"),
+            RepairFailure::Budget => write!(f, "repair budget for this title is spent"),
+            RepairFailure::TooLarge => write!(f, "the recovery set needs more memory than allowed"),
+            RepairFailure::Busy => write!(f, "another repair is running for this title"),
+            RepairFailure::Repair(detail) => write!(f, "repair failed: {detail}"),
+        }
+    }
+}
+
+/// One repaired article, plus what the session wants recorded about the work.
+pub struct RepairOutcome {
+    pub decoded: Decoded,
+    pub blocks: usize,
+}
+
+pub struct RepairSession<S: ByteSource> {
+    source: Arc<S>,
+    layout: ParityLayout,
+    descriptors: Vec<VolumeDescriptor>,
+    budget: RepairBudget,
+    counters: Arc<RepairCounters>,
+    sink: Arc<dyn RepairSink>,
+    deadline: Duration,
+    recovery: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    busy: AtomicBool,
+}
+
+impl<S: ByteSource> RepairSession<S> {
+    pub fn deadline(&self) -> Duration {
+        self.deadline
+    }
+
+    pub fn counters(&self) -> &Arc<RepairCounters> {
+        &self.counters
+    }
+
+    pub fn usable_recovery(&self) -> usize {
+        self.layout.usable_recovery
+    }
+}
+
+/// Rebuild the session a stored layout describes. No article is fetched: the
+/// recovery volumes are read lazily, and only when a repair needs them.
+pub(crate) fn session_from_layout<S: ByteSource>(
+    source: Arc<S>,
+    layout: &ParityLayout,
+    volumes: &[VolumeLayout],
+    counters: Arc<RepairCounters>,
+    sink: Arc<dyn RepairSink>,
+    budget: RepairBudget,
+    deadline: Duration,
+) -> Arc<RepairSession<S>> {
+    let descriptors = volumes
+        .iter()
+        .map(|volume| VolumeDescriptor {
+            name: volume.name.clone(),
+            length: volume.length,
+            segments: volume.segments.clone(),
+        })
+        .collect();
+    Arc::new(RepairSession {
+        source,
+        layout: layout.clone(),
+        descriptors,
+        budget,
+        counters,
+        sink,
+        deadline,
+        recovery: Mutex::new(HashMap::new()),
+        busy: AtomicBool::new(false),
+    })
+}
+
+fn base_name(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+/// Discover a release's PAR2 set from the NZB.
+///
+/// `None` when there is no usable set: no PAR2 files, an index that cannot be
+/// fetched, a truncated index, or no declared block size.
+pub(crate) async fn discover<S: ByteSource>(source: Arc<S>, nzb: &Nzb) -> Option<ParityLayout> {
+    let analysis = classify::analyse(nzb);
+    let mut index: Option<(VolumeLayout, &NzbFile)> = None;
+    let mut volumes: Vec<VolumeLayout> = Vec::new();
+    for &file_index in &analysis.par2 {
+        let Some(file) = nzb.files.get(file_index) else {
+            continue;
+        };
+        let name = classify::subject_name(&file.subject);
+        let Some(parsed) = parity::par2_name(&name) else {
+            continue;
+        };
+        let segments: Vec<SegmentRef> = file
+            .segments
+            .iter()
+            .map(|segment| SegmentRef {
+                message_id: segment.message_id.as_str().to_string(),
+                number: segment.number,
+                encoded_bytes: segment.bytes,
+            })
+            .collect();
+        if segments.is_empty() {
+            continue;
+        }
+        let layout = VolumeLayout {
+            name: name.clone(),
+            length: 0,
+            segments,
+        };
+        if parsed.is_index && index.is_none() {
+            index = Some((layout, file));
+        } else if parsed.block_count.is_some() {
+            volumes.push(layout);
+        }
+    }
+    let (mut index_layout, _) = index?;
+    let bytes = fetch_volume(source.as_ref(), &index_layout, INDEX_SCAN_CAP)
+        .await
+        .ok()?;
+    let inspection = parity::inspect(&bytes);
+    let main = inspection
+        .main
+        .iter()
+        .find(|main| main.slice_size > 0 && !main.truncated)?;
+    let set_id = main.set_id;
+    let block_size = main.slice_size;
+    // The Main packet's recovery_set order is what numbers the slices; the
+    // inventory's own order is a hash map and must not be used for this.
+    let by_id: HashMap<[u8; 16], (String, u64)> = inspection
+        .files
+        .iter()
+        .filter(|file| file.set_id == set_id)
+        .map(|file| (file.file_id, (file.name.clone(), file.length)))
+        .collect();
+    let mut files = Vec::with_capacity(main.recovery_set.len());
+    let mut next_slice = 0u64;
+    for file_id in &main.recovery_set {
+        let Some((name, size)) = by_id.get(file_id) else {
+            // A Main that names a file without its FileDesc is not repairable.
+            return None;
+        };
+        let slices = size.div_ceil(block_size);
+        files.push(ParityFileLayout {
+            name: name.clone(),
+            size: *size,
+            first_slice: next_slice,
+            slices,
+        });
+        next_slice = next_slice.saturating_add(slices);
+    }
+    if files.is_empty() || next_slice == 0 {
+        return None;
+    }
+    // How much parity is whole in the bytes actually inspected. Volumes past
+    // the cap are not counted; they are also not claimed usable.
+    let mut inspections: Vec<Par2Inspection> = Vec::new();
+    let mut scanned = 0u64;
+    for volume in &mut volumes {
+        let room = RECOVERY_SCAN_CAP.saturating_sub(scanned);
+        if room == 0 {
+            break;
+        }
+        let Ok(bytes) = fetch_volume(source.as_ref(), volume, room).await else {
+            continue;
+        };
+        scanned = scanned.saturating_add(bytes.len() as u64);
+        let inspection = parity::inspect(&bytes);
+        if inspection.format.is_none() {
+            continue;
+        }
+        volume.length = bytes.len() as u64;
+        inspections.push(inspection);
+    }
+    let usable_recovery = parity::usable_recovery(&inspections, &set_id);
+    index_layout.length = bytes.len() as u64;
+    Some(ParityLayout {
+        set_id,
+        block_size,
+        usable_recovery,
+        index: index_layout,
+        volumes,
+        files,
+    })
+}
+
+/// Fetch a published volume whole, refusing one longer than `cap`.
+async fn fetch_volume<S: ByteSource>(
+    source: &S,
+    layout: &VolumeLayout,
+    cap: u64,
+) -> Result<Vec<u8>, String> {
+    let mut spans = Vec::with_capacity(layout.segments.len());
+    let mut length = layout.length;
+    for (index, segment) in layout.segments.iter().enumerate() {
+        let id = MessageId::parse(&segment.message_id)
+            .map_err(|error| format!("stored message-id {:?}: {error}", segment.message_id))?;
+        let decoded = source
+            .fetch(&id, SizeHint::encoded(segment.encoded_bytes))
+            .await
+            .map_err(|error| format!("fetch {index} of {:?}: {error}", layout.name))?;
+        if decoded.end <= decoded.begin
+            || decoded.data.len() as u64 != decoded.end.saturating_sub(decoded.begin)
+        {
+            return Err(format!(
+                "{:?} article {index} carries {} bytes for extent {}..{}",
+                layout.name,
+                decoded.data.len(),
+                decoded.begin,
+                decoded.end
+            ));
+        }
+        length = length.max(decoded.end);
+        spans.push(decoded);
+    }
+    if length > cap {
+        return Err(format!(
+            "{:?} is {length} bytes, over the {cap}-byte scan cap",
+            layout.name
+        ));
+    }
+    let mut out =
+        vec![0u8; usize::try_from(length).map_err(|_| "volume does not fit usize".to_string())?];
+    for decoded in spans {
+        let begin =
+            usize::try_from(decoded.begin).map_err(|_| "extent does not fit usize".to_string())?;
+        let end =
+            usize::try_from(decoded.end).map_err(|_| "extent does not fit usize".to_string())?;
+        out.get_mut(begin..end)
+            .ok_or_else(|| "article extent runs past the volume".to_string())?
+            .copy_from_slice(&decoded.data);
+    }
+    Ok(out)
+}
+
+impl<S: ByteSource> RepairSession<S> {
+    /// Repair the article at `seg_index` of the volume called `volume`.
+    ///
+    /// Runs to completion; the caller bounds it with `deadline()`. On success
+    /// the article is written through the sink as well, so a read that timed
+    /// out is served from the cache when the task lands.
+    pub async fn repair(
+        self: Arc<Self>,
+        volume: String,
+        seg_index: usize,
+    ) -> Result<RepairOutcome, RepairFailure> {
+        if self
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(RepairFailure::Busy);
+        }
+        self.counters.attempt();
+        let outcome = self.repair_locked(&volume, seg_index).await;
+        match &outcome {
+            Ok(outcome) => self
+                .counters
+                .succeed(outcome.blocks, outcome.decoded.data.len()),
+            Err(_) => self.counters.fail(),
+        }
+        self.busy.store(false, Ordering::Release);
+        outcome
+    }
+
+    async fn repair_locked(
+        &self,
+        volume: &str,
+        seg_index: usize,
+    ) -> Result<RepairOutcome, RepairFailure> {
+        let target = self
+            .descriptors
+            .iter()
+            .find(|descriptor| descriptor.name == volume)
+            .ok_or(RepairFailure::NotCovered)?;
+        let plan = self
+            .layout
+            .files
+            .iter()
+            .find(|file| base_name(&file.name) == base_name(&target.name))
+            .ok_or(RepairFailure::NotCovered)?;
+        let total_bytes: u64 = self.descriptors.iter().map(|d| d.length).sum();
+        if total_bytes > REPAIR_MAX_BYTES {
+            self.counters.too_large();
+            return Err(RepairFailure::TooLarge);
+        }
+        // The missing article's window: the previous article's end and the
+        // next article's start. A yEnc poster writes contiguous extents, so
+        // the gap is exactly the article that could not be read.
+        let begin = if seg_index == 0 {
+            0
+        } else {
+            self.fetch_span(&target.segments[seg_index - 1]).await?.end
+        };
+        let end = match target.segments.get(seg_index + 1) {
+            Some(segment) => self.fetch_span(segment).await?.begin,
+            None => target.length,
+        };
+        if end <= begin || end > target.length {
+            return Err(RepairFailure::Geometry(format!(
+                "segment {seg_index} of {volume:?} covers {begin}..{end} of {}",
+                target.length
+            )));
+        }
+        // Assemble every other article of the set. A slice is present when
+        // every byte of it was read; one failed article leaves its slices
+        // absent, which is what recovery covers.
+        let mut source_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut spans: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+        for descriptor in &self.descriptors {
+            let Some(file) = self
+                .layout
+                .files
+                .iter()
+                .find(|file| base_name(&file.name) == base_name(&descriptor.name))
+            else {
+                continue;
+            };
+            let length = usize::try_from(descriptor.length).map_err(|_| RepairFailure::TooLarge)?;
+            let mut bytes = vec![0u8; length];
+            let mut file_spans: Vec<(u64, u64)> = Vec::new();
+            for (index, segment) in descriptor.segments.iter().enumerate() {
+                if descriptor.name == target.name && index == seg_index {
+                    continue;
+                }
+                let Ok(decoded) = self.fetch_decoded(segment).await else {
+                    continue;
+                };
+                let from = usize::try_from(decoded.begin).map_err(|_| {
+                    RepairFailure::Geometry("article extent does not fit usize".into())
+                })?;
+                let to = usize::try_from(decoded.end).map_err(|_| {
+                    RepairFailure::Geometry("article extent does not fit usize".into())
+                })?;
+                if let Some(room) = bytes.get_mut(from..to) {
+                    room.copy_from_slice(&decoded.data);
+                    file_spans.push((decoded.begin, decoded.end));
+                }
+            }
+            file_spans.sort_unstable();
+            source_bytes.insert(file.name.clone(), bytes);
+            spans.insert(file.name.clone(), file_spans);
+        }
+        let covers = |file: &str, block_start: u64, block_end: u64, length: u64| -> bool {
+            let block_end = block_end.min(length);
+            spans.get(file).is_some_and(|spans| {
+                spans
+                    .iter()
+                    .any(|(from, to)| *from <= block_start && *to >= block_end)
+            })
+        };
+        // The slices this repair must reconstruct: those of the gap.
+        let mut wanted = Vec::new();
+        let first_block = begin / self.layout.block_size;
+        let last_block = (end.saturating_sub(1)) / self.layout.block_size;
+        for block in first_block..=last_block {
+            let local = usize::try_from(block.saturating_sub(plan.first_slice))
+                .map_err(|_| RepairFailure::Geometry("slice index overflow".into()))?;
+            let global = usize::try_from(block)
+                .map_err(|_| RepairFailure::Geometry("slice index overflow".into()))?;
+            let block_start = block * self.layout.block_size;
+            let block_end = block_start.saturating_add(self.layout.block_size);
+            if !covers(&plan.name, block_start, block_end, plan.size) {
+                let _ = local;
+                wanted.push(global);
+            }
+        }
+        if wanted.is_empty() {
+            return Err(RepairFailure::Geometry(
+                "the gap is already covered by fetched bytes".into(),
+            ));
+        }
+        if !self.budget.try_take(wanted.len()) {
+            self.counters.budget_denied();
+            return Err(RepairFailure::Budget);
+        }
+        let total =
+            usize::try_from(self.layout.total_slices()).map_err(|_| RepairFailure::TooLarge)?;
+        let block_size =
+            usize::try_from(self.layout.block_size).map_err(|_| RepairFailure::TooLarge)?;
+        // Whole slices borrow the assembled file; the final slice of a file is
+        // zero-padded to the block size, as PAR2 defines it, so it is owned.
+        struct Borrowed {
+            global: usize,
+            file: usize,
+            start: usize,
+            stop: usize,
+        }
+        let mut borrowed: Vec<Borrowed> = Vec::new();
+        let mut padded: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (file_index, file) in self.layout.files.iter().enumerate() {
+            let Some(bytes) = source_bytes.get(&file.name) else {
+                continue;
+            };
+            for local in 0..usize::try_from(file.slices).unwrap_or(0) {
+                let start = local * block_size;
+                let block_start = (local as u64) * self.layout.block_size;
+                let block_end = block_start.saturating_add(self.layout.block_size);
+                if !covers(&file.name, block_start, block_end, file.size) {
+                    continue;
+                }
+                let stop = (start + block_size).min(bytes.len());
+                let Some(slice) = bytes.get(start..stop) else {
+                    continue;
+                };
+                let global = usize::try_from(file.first_slice)
+                    .map_err(|_| RepairFailure::TooLarge)?
+                    .saturating_add(local);
+                if slice.len() == block_size {
+                    borrowed.push(Borrowed {
+                        global,
+                        file: file_index,
+                        start,
+                        stop,
+                    });
+                } else {
+                    let mut slice = slice.to_vec();
+                    slice.resize(block_size, 0);
+                    padded.push((global, slice));
+                }
+            }
+        }
+        let mut present: Vec<(usize, &[u8])> = Vec::with_capacity(borrowed.len() + padded.len());
+        for slice in &borrowed {
+            let Some(bytes) = source_bytes.get(&self.layout.files[slice.file].name) else {
+                continue;
+            };
+            if let Some(data) = bytes.get(slice.start..slice.stop) {
+                present.push((slice.global, data));
+            }
+        }
+        for (global, data) in &padded {
+            present.push((*global, data.as_slice()));
+        }
+        // Fetch only the recovery volumes needed to cover `wanted`.
+        let recovery = self.recovery_slices(wanted.len()).await?;
+        let recovery_view: Vec<(u32, &[u8])> = recovery
+            .iter()
+            .map(|(exponent, data)| (*exponent, data.as_slice()))
+            .collect();
+        let repaired = repair_blocks(
+            usize::try_from(self.layout.block_size).map_err(|_| RepairFailure::TooLarge)?,
+            total,
+            &present,
+            &recovery_view,
+            &wanted,
+        )
+        .map_err(|error| RepairFailure::Repair(error.to_string()))?;
+        // Fill the gap from the reconstructed slices.
+        let mut gap = vec![0u8; usize::try_from(end - begin).map_err(|_| RepairFailure::TooLarge)?];
+        let block_size = self.layout.block_size;
+        for (global, data) in &repaired {
+            let slice_start = (*global as u64) * block_size;
+            let slice_end = slice_start.saturating_add(block_size);
+            let from = slice_start.max(begin);
+            let to = slice_end.min(end);
+            if to <= from {
+                continue;
+            }
+            let data_from = usize::try_from(from - slice_start).unwrap_or(0);
+            let gap_from = usize::try_from(from - begin).unwrap_or(0);
+            let count = usize::try_from(to - from).unwrap_or(0);
+            if let (Some(src), Some(dst)) = (
+                data.get(data_from..data_from.saturating_add(count)),
+                gap.get_mut(gap_from..gap_from.saturating_add(count)),
+            ) {
+                dst.copy_from_slice(src);
+            }
+        }
+        let id = MessageId::parse(&target.segments[seg_index].message_id)
+            .map_err(|error| RepairFailure::Geometry(error.to_string()))?;
+        let decoded = Decoded {
+            begin,
+            end,
+            data: Bytes::from(gap),
+            crc_ok: None,
+            meta: YencMeta::default(),
+        };
+        self.sink.store(&id, &decoded);
+        Ok(RepairOutcome {
+            decoded,
+            blocks: wanted.len(),
+        })
+    }
+
+    async fn recovery_slices(&self, need: usize) -> Result<Vec<(u32, Vec<u8>)>, RepairFailure> {
+        let mut out = Vec::new();
+        for volume in &self.layout.volumes {
+            if out.len() >= need {
+                break;
+            }
+            let cached = self
+                .recovery
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&volume.name)
+                .cloned();
+            let bytes = match cached {
+                Some(bytes) => bytes,
+                None => {
+                    let bytes = fetch_volume(self.source.as_ref(), volume, RECOVERY_SCAN_CAP)
+                        .await
+                        .map_err(RepairFailure::Repair)?;
+                    let bytes = Arc::new(bytes);
+                    self.recovery
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(volume.name.clone(), bytes.clone());
+                    bytes
+                }
+            };
+            let inspection = parity::inspect(&bytes);
+            for slice in &inspection.recovery {
+                if slice.set_id != self.layout.set_id
+                    || u64::try_from(slice.available).ok() != Some(slice.data_len)
+                {
+                    continue;
+                }
+                let begin = slice.data_offset;
+                let end = begin.saturating_add(slice.data_len as usize);
+                let Some(data) = bytes.get(begin..end) else {
+                    continue;
+                };
+                out.push((slice.exponent, data.to_vec()));
+            }
+        }
+        out.sort_by_key(|(exponent, _)| *exponent);
+        out.dedup_by_key(|(exponent, _)| *exponent);
+        if out.len() < need {
+            return Err(RepairFailure::Repair(format!(
+                "{} whole recovery slices where {need} are needed",
+                out.len()
+            )));
+        }
+        Ok(out)
+    }
+
+    async fn fetch_span(&self, segment: &SegmentRef) -> Result<crate::volume::Span, RepairFailure> {
+        let decoded = self.fetch_decoded(segment).await?;
+        Ok(crate::volume::Span {
+            begin: decoded.begin,
+            end: decoded.end,
+        })
+    }
+
+    async fn fetch_decoded(&self, segment: &SegmentRef) -> Result<Decoded, RepairFailure> {
+        let id = MessageId::parse(&segment.message_id)
+            .map_err(|error| RepairFailure::Geometry(error.to_string()))?;
+        self.source
+            .fetch(&id, SizeHint::encoded(segment.encoded_bytes))
+            .await
+            .map_err(|error: ArticleError| RepairFailure::Repair(error.to_string()))
+    }
+}
+
+/// How much repair a release may do, and where a repaired article goes.
+///
+/// One policy is shared by every release the engine opens, so the counters
+/// are the process-wide totals the SAB `/metrics` page reports.
+#[derive(Clone)]
+pub struct RepairPolicy {
+    max_blocks_per_hour: u32,
+    deadline: Duration,
+    sink: Arc<dyn RepairSink>,
+    counters: Arc<RepairCounters>,
+}
+
+impl RepairPolicy {
+    pub fn new(max_blocks_per_hour: u32, deadline: Duration, sink: Arc<dyn RepairSink>) -> Self {
+        RepairPolicy {
+            max_blocks_per_hour,
+            deadline,
+            sink,
+            counters: Arc::new(RepairCounters::default()),
+        }
+    }
+
+    pub fn deadline(&self) -> Duration {
+        self.deadline
+    }
+
+    pub fn max_blocks_per_hour(&self) -> u32 {
+        self.max_blocks_per_hour
+    }
+
+    pub fn counters(&self) -> Arc<RepairCounters> {
+        self.counters.clone()
+    }
+
+    pub(crate) fn session<S: ByteSource>(
+        &self,
+        source: Arc<S>,
+        parity: &ParityLayout,
+        volumes: &[VolumeLayout],
+    ) -> Arc<RepairSession<S>> {
+        session_from_layout(
+            source,
+            parity,
+            volumes,
+            self.counters.clone(),
+            self.sink.clone(),
+            RepairBudget::new(self.max_blocks_per_hour),
+            self.deadline,
+        )
+    }
+}
+
+/// The sink used when there is no segment cache: the repaired bytes serve the
+/// read that asked for them, but nothing is kept for the next read.
+pub struct NullRepairSink;
+
+impl RepairSink for NullRepairSink {
+    fn store(&self, _id: &MessageId, _decoded: &Decoded) {}
+}
+
+impl From<RepairFailure> for ReadError {
+    fn from(failure: RepairFailure) -> Self {
+        ReadError::Repair {
+            detail: failure.to_string(),
+        }
+    }
+}
+
+impl From<RepairFailure> for OpenError {
+    fn from(failure: RepairFailure) -> Self {
+        OpenError::InvalidLayout {
+            detail: failure.to_string(),
+        }
+    }
+}

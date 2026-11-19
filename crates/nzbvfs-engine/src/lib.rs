@@ -17,6 +17,7 @@ mod layout;
 mod member;
 mod open;
 mod rar_layout;
+mod recovery;
 mod source;
 mod volume;
 
@@ -31,4 +32,7 @@ pub use layout::{
     Chunk, Container, LAYOUT_VERSION, Layout, MemberLayout, SegmentRef, VolumeLayout,
 };
 pub use member::Member;
+pub use recovery::{
+    NullRepairSink, ParityFileLayout, ParityLayout, RepairFailure, RepairPolicy, RepairSession,
+};
 pub use source::{ArticleError, ArticleSource, ByteSource, Decoded, MessageId, SizeHint};

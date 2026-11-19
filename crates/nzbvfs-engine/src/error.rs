@@ -63,6 +63,12 @@ pub enum ReadError {
     OutOfRange { offset: u64, len: u64, size: u64 },
     /// An article could not be fetched.
     Article(ArticleError),
+    /// The article is missing or corrupt and a PAR2 repair is still running.
+    /// The repair continues in the background and writes through the sink, so
+    /// the next read is served from the cache rather than repaired again.
+    RepairPending { id: String },
+    /// Repair ran and could not produce the article.
+    Repair { detail: String },
 }
 
 impl fmt::Display for ReadError {
@@ -74,6 +80,10 @@ impl fmt::Display for ReadError {
                 "read of {len} bytes at {offset} runs past the {size}-byte member"
             ),
             ReadError::Article(error) => write!(f, "{error}"),
+            ReadError::RepairPending { id } => {
+                write!(f, "article {id} is being repaired; retry the read")
+            }
+            ReadError::Repair { detail } => write!(f, "repair failed: {detail}"),
         }
     }
 }
