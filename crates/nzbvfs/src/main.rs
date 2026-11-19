@@ -1,4 +1,4 @@
-//! nzbvfs entry point: mount the catalogue over FUSE.
+//! nzbvfs entry point: mount the catalogue over FUSE and serve the SAB API.
 //!
 //! The process is configured by one JSON file named by `NZBVFS_CONFIG`:
 //!
@@ -14,6 +14,12 @@
 //! `cache` is optional. `NZBVFS_MOUNT`, `NZBVFS_CACHE` and `NZBVFS_CATALOGUE`
 //! override the mount point, the cache directory and the catalogue path. The
 //! catalogue defaults to `catalogue.sqlite` beside the config file.
+//!
+//! The SABnzbd-compatible API starts only when `NZBVFS_API_KEY` is set: it
+//! listens on `NZBVFS_LISTEN` (default `0.0.0.0:8080`) and reports
+//! `misc.complete_dir` as `complete_dir` from the `fuse` section, absolutised
+//! on the mount. `NZBVFS_CATEGORIES` is `tv,movies` or `tv:tv,movies:films`.
+//! Without an API key the process mounts FUSE only.
 
 use std::env;
 use std::fs;
@@ -27,7 +33,9 @@ use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_catalog::Catalog;
 use nzbvfs_engine::{ArticleError, ByteSource, Decoded, Engine, MessageId, SizeHint};
 use nzbvfs_fuse::{MountConfig, mount};
+use nzbvfs_sab::{CacheHealth, Category, PoolHealth, SabConfig, SabService};
 use serde::Deserialize;
+use tokio::net::TcpListener;
 
 /// Default decoded-segment cache budget, matching the fixture's config.
 const DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
@@ -173,7 +181,7 @@ async fn run() -> io::Result<()> {
             "the `cache` section has no `dir` and NZBVFS_CACHE is not set",
         ));
     }
-    let source = match cache_root {
+    let cache: Option<Arc<SegmentCache>> = match cache_root {
         Some(root) => {
             let budget = config
                 .cache
@@ -186,11 +194,12 @@ async fn run() -> io::Result<()> {
                         root.display()
                     ))
                 })?;
-            Source::Cached(Fetcher::new(
-                AtlasArticleSource::new(&servers),
-                Arc::new(cache),
-            ))
+            Some(Arc::new(cache))
         }
+        None => None,
+    };
+    let source = match cache.clone() {
+        Some(cache) => Source::Cached(Fetcher::new(AtlasArticleSource::new(&servers), cache)),
         None => Source::Direct(AtlasArticleSource::new(&servers)),
     };
     let engine = Arc::new(Engine::with_default_capacity(Arc::new(source)));
@@ -205,19 +214,98 @@ async fn run() -> io::Result<()> {
     mount_config.uid = fuse.uid;
     mount_config.gid = fuse.gid;
 
+    let sab = match env::var("NZBVFS_API_KEY")
+        .ok()
+        .filter(|key| !key.is_empty())
+    {
+        Some(api_key) => {
+            let complete_dir = absolute_complete_dir(&fuse.complete_dir);
+            let mut service = SabService::new(
+                SabConfig {
+                    api_key,
+                    complete_dir,
+                    mount_path: mount_config.mount_path.clone(),
+                    categories: categories(env::var("NZBVFS_CATEGORIES").unwrap_or_default()),
+                    pool: PoolHealth {
+                        servers: servers.len(),
+                        state: if servers.is_empty() {
+                            "unconfigured".into()
+                        } else {
+                            "configured".into()
+                        },
+                    },
+                },
+                catalogue.clone(),
+                Arc::clone(&engine),
+            );
+            if let Some(cache) = cache {
+                service = service.with_cache_probe(Arc::new(move || {
+                    let stats = cache.stats();
+                    CacheHealth {
+                        used_bytes: stats.used_bytes,
+                        budget_bytes: cache.budget_bytes(),
+                    }
+                }));
+            }
+            let listen = env::var("NZBVFS_LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into());
+            let listener = TcpListener::bind(&listen).await.map_err(|error| {
+                io::Error::other(format!("cannot bind the SAB API to {listen}: {error}"))
+            })?;
+            eprintln!("nzbvfs: SAB API listening on {listen}");
+            Some((Arc::new(service), listener))
+        }
+        None => None,
+    };
+
     eprintln!(
         "nzbvfs: mounting {} with complete_dir {} from {}",
         mount_config.mount_path.display(),
         fuse.complete_dir.display(),
         catalogue_path.display(),
     );
-    mount(
-        catalogue,
-        engine,
-        mount_config,
-        tokio::runtime::Handle::current(),
-    )
-    .await
+    let mount_handle = tokio::runtime::Handle::current();
+    match sab {
+        Some((service, listener)) => {
+            let serving = async move { service.serve(listener).await };
+            tokio::try_join!(
+                mount(catalogue, engine, mount_config, mount_handle),
+                serving
+            )?;
+        }
+        None => mount(catalogue, engine, mount_config, mount_handle).await?,
+    }
+    Ok(())
+}
+
+/// `complete_dir` is a path on the mount; SAB reports it rooted.
+fn absolute_complete_dir(dir: &std::path::Path) -> String {
+    let path = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::path::Path::new("/").join(dir)
+    };
+    path.to_string_lossy().into_owned()
+}
+
+/// `tv,movies` or `tv:tv,movies:films`. `*` is always present with no
+/// subdirectory, which is SAB's own default category.
+fn categories(spec: String) -> Vec<Category> {
+    let mut out = vec![Category::new("*", "")];
+    for entry in spec
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let (name, dir) = match entry.split_once(':') {
+            Some((name, dir)) => (name.trim(), dir.trim()),
+            None => (entry, entry),
+        };
+        if name.is_empty() || name == "*" || out.iter().any(|c| c.name == name) {
+            continue;
+        }
+        out.push(Category::new(name, dir));
+    }
+    out
 }
 
 fn atlas_servers(endpoints: &[ServerEndpoint]) -> Vec<UsenetServer> {
