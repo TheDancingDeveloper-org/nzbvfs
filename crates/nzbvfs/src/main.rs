@@ -24,7 +24,7 @@
 use std::env;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -184,6 +184,9 @@ async fn run() -> io::Result<()> {
             "the `cache` section has no `dir` and NZBVFS_CACHE is not set",
         ));
     }
+    // Keep the configured cache directory for `statfs`; the match below moves
+    // `cache_root` into the cache itself.
+    let cache_dir_for_statfs = cache_root.clone();
     let cache: Option<Arc<SegmentCache>> = match cache_root {
         Some(root) => {
             let budget = config
@@ -229,6 +232,16 @@ async fn run() -> io::Result<()> {
     let mut mount_config = MountConfig::new(mountpoint);
     mount_config.uid = fuse.uid;
     mount_config.gid = fuse.gid;
+    // `statfs` reports the store the mount actually consumes: the decoded
+    // segments live in the cache, and the catalogue beside it when no cache is
+    // configured. Left unset the mount would fall back to its parent directory,
+    // which is not this filesystem's storage.
+    mount_config.statfs_path = cache_dir_for_statfs.or_else(|| {
+        catalogue_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    });
 
     let sab = match env::var("NZBVFS_API_KEY")
         .ok()
