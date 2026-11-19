@@ -38,8 +38,15 @@ pub(crate) struct Keys {
 /// One HMAC chain gives both: the key after `1 << kdf_count` iterations and
 /// the check value after `(1 << kdf_count) + 32`, exactly as
 /// `PBKDF2-HMAC-SHA256(password, salt, n, 32)` computes each.
-pub(crate) fn derive(password: &str, salt: &[u8; 16], kdf_count: u8) -> Keys {
-    let iterations = 1u32 << kdf_count.min(MAX_KDF_COUNT);
+///
+/// `None` above [`MAX_KDF_COUNT`]: the ceiling exists so no archive can ask
+/// for an unbounded derivation, and a caller that got here has skipped its own
+/// check rather than quietly deriving a different key.
+pub(crate) fn derive(password: &str, salt: &[u8; 16], kdf_count: u8) -> Option<Keys> {
+    if kdf_count > MAX_KDF_COUNT {
+        return None;
+    }
+    let iterations = 1u32 << kdf_count;
     let mac = HmacSha256::new_from_slice(password.as_bytes())
         .unwrap_or_else(|_| unreachable!("HMAC accepts a key of any length"));
     let mut u = {
@@ -65,7 +72,17 @@ pub(crate) fn derive(password: &str, salt: &[u8; 16], kdf_count: u8) -> Keys {
     for (index, byte) in acc.iter().enumerate() {
         check[index % 8] ^= byte;
     }
-    Keys { key, check }
+    Some(Keys { key, check })
+}
+
+/// Compare two password-check values without an early exit. They are public
+/// header bytes, so this guards consistency rather than a timing side channel,
+/// but the comparison costs nothing to keep branch-free.
+pub(crate) fn check_matches(a: &[u8; 8], b: &[u8; 8]) -> bool {
+    a.iter()
+        .zip(b)
+        .fold(0u8, |differing, (left, right)| differing | (left ^ right))
+        == 0
 }
 
 /// Split a header's 12-byte check field into the 8-byte value, refusing a
@@ -126,7 +143,7 @@ impl Password {
         {
             return Some(*keys);
         }
-        let keys = derive(password, salt, kdf_count);
+        let keys = derive(password, salt, kdf_count)?;
         derived.push((kdf_count, *salt, keys));
         Some(keys)
     }
@@ -149,7 +166,7 @@ mod tests {
     #[test]
     fn the_chain_matches_pbkdf2_from_python() {
         let salt: [u8; 16] = core::array::from_fn(|i| i as u8);
-        let keys = derive("nzbvfs", &salt, 4);
+        let keys = derive("nzbvfs", &salt, 4).expect("4 is a supported count");
         assert_eq!(
             keys.key.to_vec(),
             hex("e6d08690d012046363418d91d5ff16b5742d98f305bb1c8bfdd04eddbe0a65e9")
@@ -165,14 +182,38 @@ mod tests {
     #[test]
     fn a_wrong_password_derives_a_different_check() {
         let salt = [7u8; 16];
-        let right = derive("right", &salt, 4);
-        let wrong = derive("wrong", &salt, 4);
+        let right = derive("right", &salt, 4).unwrap();
+        let wrong = derive("wrong", &salt, 4).unwrap();
         assert_ne!(right.check, wrong.check);
         let mut field = right.check.to_vec();
         field.extend_from_slice(&Sha256::digest(right.check)[..4]);
         assert_eq!(check_field(&field), Some(right.check));
         field[9] ^= 1;
         assert_eq!(check_field(&field), None, "a damaged checksum is refused");
+    }
+
+    #[test]
+    fn a_count_past_the_ceiling_is_refused_not_capped() {
+        let salt = [9u8; 16];
+        assert!(derive("pw", &salt, MAX_KDF_COUNT).is_some());
+        assert!(derive("pw", &salt, MAX_KDF_COUNT + 1).is_none());
+        assert!(
+            Password::new(Some("pw"))
+                .keys(&salt, MAX_KDF_COUNT + 1)
+                .is_none(),
+            "a count past the ceiling yields no key"
+        );
+    }
+
+    #[test]
+    fn the_check_compare_is_exact() {
+        let known = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        assert!(check_matches(&known, &known));
+        for index in 0..8 {
+            let mut other = known;
+            other[index] ^= 1;
+            assert!(!check_matches(&known, &other), "byte {index}");
+        }
     }
 
     #[test]

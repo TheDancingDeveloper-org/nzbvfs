@@ -33,6 +33,7 @@ pub use engine::{DEFAULT_MAX_OPEN, Engine, Release};
 pub use error::{OpenError, ReadError};
 pub use layout::{
     Chunk, Container, Crypt, LAYOUT_VERSION, Layout, MemberLayout, SegmentRef, VolumeLayout,
+    nzb_password,
 };
 pub use member::Member;
 pub use recovery::{

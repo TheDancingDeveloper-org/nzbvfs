@@ -280,9 +280,10 @@ async fn open_rar<S: ByteSource>(
         {
             Some(file) => {
                 let key = Crypt {
-                    key: file.key,
+                    key: Some(file.key),
                     kdf_count: file.kdf_count,
                     salt: file.salt,
+                    check: file.check,
                 };
                 match &crypt {
                     None => crypt = Some(key),
@@ -646,7 +647,7 @@ async fn finish<S: ByteSource>(
             volume.attach_repair(session.clone());
         }
     }
-    let key = layout.crypt.as_ref().map(|crypt| crypt.key);
+    let key = layout.key();
     let members: Vec<Arc<Member<S>>> = layout
         .members
         .iter()

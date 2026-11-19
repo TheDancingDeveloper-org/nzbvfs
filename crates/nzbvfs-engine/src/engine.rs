@@ -160,8 +160,22 @@ impl<S: ByteSource> Engine<S> {
 
     /// Reopen from a stored layout. This touches no article: it is the path a
     /// restart takes for a catalogue row that is already `ready`.
-    pub fn reopen(&self, release_id: &str, layout: Layout) -> Result<Arc<Release<S>>, OpenError> {
+    ///
+    /// A stored layout carries no key, so an encrypted release is unlocked
+    /// here from the archive password the caller read back out of the NZB.
+    /// A cached release returns before that work, so reopening the same
+    /// release repeatedly derives the key once.
+    pub fn reopen(
+        &self,
+        release_id: &str,
+        mut layout: Layout,
+        password: Option<&str>,
+    ) -> Result<Arc<Release<S>>, OpenError> {
+        if let Some(release) = self.cached(release_id)? {
+            return Ok(release);
+        }
         layout.validate()?;
+        layout.unlock(password)?;
         let layout = Arc::new(layout);
         let status = Arc::new(RepairStatus::default());
         let mut volumes = Vec::with_capacity(layout.volumes.len());
@@ -175,7 +189,7 @@ impl<S: ByteSource> Engine<S> {
                 volume.attach_repair(session.clone());
             }
         }
-        let key = layout.crypt.as_ref().map(|crypt| crypt.key);
+        let key = layout.key();
         let members: Vec<Arc<Member<S>>> = layout
             .members
             .iter()

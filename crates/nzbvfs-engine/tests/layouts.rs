@@ -20,6 +20,9 @@ use nzbvfs_fixture::nzb::{self, NzbFile};
 use nzbvfs_fixture::yenc::{self, PostOptions};
 use nzbvfs_nzb::Nzb;
 
+/// The password every encrypted-RAR5 fixture set uses.
+const ENCRYPTED_PASSWORD: &str = "hunter2";
+
 const MEDIA: &str = "Episode.S01E01.mkv";
 const POSTER: &str = "fixture <fixture@nzbvfs.invalid>";
 const DATE: &str = "Wed, 18 Nov 2026 00:00:00 +0000";
@@ -414,7 +417,7 @@ async fn a_stored_layout_reopens_without_any_nntp() {
 
     let before = harness.source.metrics().fetch;
     let stored = Layout::from_json(&json).unwrap();
-    let reopened = engine.reopen("restart", stored).unwrap();
+    let reopened = engine.reopen("restart", stored, None).unwrap();
     assert_eq!(
         harness.source.metrics().fetch,
         before,
@@ -584,7 +587,7 @@ fn encrypted_rar5_files(data: &[u8], encrypt_headers: bool) -> Vec<(String, Vec<
         data,
         3,
         &nzbvfs_fixture::rar::Rar5Password {
-            password: "hunter2",
+            password: ENCRYPTED_PASSWORD,
             kdf_count: 4,
             encrypt_headers,
         },
@@ -603,7 +606,7 @@ async fn encrypted_rar5_reads_byte_exact_at_any_offset() {
         let tmp = tempfile::tempdir().unwrap();
         let (source, server, mut nzb) =
             post_set(tmp.path(), encrypted_rar5_files(&data, encrypt_headers)).await;
-        nzb.password = Some("hunter2".into());
+        nzb.password = Some(ENCRYPTED_PASSWORD.into());
 
         let engine = Engine::with_default_capacity(source.clone());
         let release = engine.open("sealed", &nzb).await.unwrap();
@@ -639,10 +642,22 @@ async fn encrypted_rar5_reads_byte_exact_at_any_offset() {
             assert_eq!(got, &data[offset..offset + len], "bytes {len} at {offset}");
         }
 
-        // A reopen needs neither NNTP for the layout nor the password.
-        let stored = Layout::from_json(&layout.to_json().unwrap()).unwrap();
-        let reopened = Engine::with_default_capacity(source)
-            .reopen("sealed-again", stored)
+        // The stored layout keeps the KDF inputs and the public check value,
+        // never the key itself.
+        let json = layout.to_json().unwrap();
+        assert!(
+            !json.contains("\"key\""),
+            "the stored layout must not carry the data key"
+        );
+        assert!(json.contains("\"salt\""), "the KDF inputs stay");
+        assert!(json.contains("\"check\""), "the check value stays");
+
+        // A reopen needs no NNTP and no typed password: unlock derives the key
+        // again from the NZB's password.
+        let stored = Layout::from_json(&json).unwrap();
+        assert!(stored.key().is_none(), "a parsed layout starts locked");
+        let reopened = Engine::with_default_capacity(source.clone())
+            .reopen("sealed-again", stored, Some(ENCRYPTED_PASSWORD))
             .unwrap();
         let mut got = vec![0u8; 64];
         reopened
@@ -679,6 +694,37 @@ async fn encrypted_rar5_needs_the_right_password() {
         "{error}"
     );
     drop(server);
+}
+
+#[test]
+fn a_stored_layout_unlocks_only_with_the_right_password() {
+    let json = r#"{"version":2,"container":"rar5","members":[{"name":"a.mkv","size":4,"chunks":[{"volume":0,"data_start":0,"len":4,"iv":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]}],"volumes":[{"name":"a.rar","length":16,"segments":[{"message_id":"<a@b>","number":1,"encoded_bytes":10}]}],"crypt":{"kdf_count":4,"salt":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],"check":[0,0,0,0,0,0,0,0]}}"#;
+    let mut layout = Layout::from_json(json).unwrap();
+    assert!(layout.key().is_none(), "a parsed layout starts locked");
+    let error = layout.unlock(None).unwrap_err();
+    assert!(error.to_string().contains("no password"), "{error}");
+    let error = layout.unlock(Some("wrong")).unwrap_err();
+    assert!(
+        error.to_string().contains("password does not match"),
+        "{error}"
+    );
+    assert!(layout.key().is_none(), "a refused unlock stores no key");
+
+    // A version 2 layout written by an older build carries a `key` field.
+    // It still loads, and the stored key is dropped rather than trusted.
+    let legacy = json.replace(
+        r#""crypt":{"#,
+        r#""crypt":{"key":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"#,
+    );
+    let parsed = Layout::from_json(&legacy).unwrap();
+    assert!(
+        parsed.key().is_none(),
+        "a stored key is ignored, not trusted"
+    );
+    assert!(
+        !parsed.to_json().unwrap().contains("\"key\""),
+        "rewriting a legacy layout drops the key"
+    );
 }
 
 #[test]
