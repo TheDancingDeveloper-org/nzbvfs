@@ -6,7 +6,7 @@ use std::fs;
 
 use nzbvfs_fixture::fixture::{FixtureKind, FixtureOptions, generate};
 use nzbvfs_fixture::yenc::PostOptions;
-use nzbvfs_nzb::{Nzb, NzbError};
+use nzbvfs_nzb::Nzb;
 
 #[test]
 fn the_fixture_nzb_parses_in_order_and_sums_to_the_posted_bytes() {
@@ -125,17 +125,16 @@ fn a_repeated_segment_number_is_refused() {
 }
 
 #[test]
-fn a_message_id_without_angle_brackets_is_refused() {
+fn a_bare_message_id_is_accepted_and_bracketed() {
     let xml = r#"<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
   <file poster="p" date="0" subject="s">
     <segments><segment bytes="1" number="1">bare@example</segment></segments>
   </file>
 </nzb>"#;
-    let error = Nzb::parse_str(xml).unwrap_err();
-    assert!(matches!(error, NzbError::MessageId(_)), "{error}");
-    assert!(
-        error.to_string().contains("missing angle brackets"),
-        "{error}"
+    let nzb = Nzb::parse_str(xml).unwrap();
+    assert_eq!(
+        nzb.files[0].segments[0].message_id.as_str(),
+        "<bare@example>"
     );
 }
 
