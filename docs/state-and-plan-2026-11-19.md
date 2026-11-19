@@ -92,9 +92,9 @@ Each item is small enough for one land unless noted.
 | # | Item | Done when | Issue |
 | --- | --- | --- | --- |
 | A1 | Operator playback test of S06 in Plex on the current build | Plays and seeks, or the failure is captured in the logs | #12, #32 |
-| A2 | Ops: pass `NZBVFS_LOG` and `NZBVFS_PREFETCH_CONCURRENCY` through compose | Both settable in the Komodo stack env | new |
+| A2 | Ops: pass `NZBVFS_LOG` and `NZBVFS_PREFETCH_CONCURRENCY` through compose | Both settable in the Komodo stack env | #39 |
 | A3 | Concurrency sweep 16 / 32 / 64 on cold sequential reads | Throughput curve recorded in `perf.md`; scaling limit identified | #32 |
-| A4 | Raw atlas benchmark on Node B outside nzbvfs | The line's ceiling with N connections is known | new |
+| A4 | Raw atlas benchmark on Node B outside nzbvfs | The line's ceiling with N connections is known | #40 |
 | A5 | Per-article timing: where the ~1.2 s per article goes (connect, BODY, decode, cache write) | Breakdown recorded | #32, #35 |
 
 ### B. Throughput (the engine)
@@ -104,24 +104,24 @@ Each item is small enough for one land unless noted.
 | B1 | Scale readahead to the pool: concurrency from the pool's connection count, window sized by measured throughput | Cold sequential reaches the A4 ceiling or a documented limit | #32 |
 | B2 | Take yEnc decode and the cache write off the fetch path (blocking pool / channel) | No tokio worker blocks on file I/O or SQLite | #32 |
 | B3 | Fetch/cache counters and per-article latency on `/metrics` | Exposed and graphed | #35 |
-| B4 | Seek behaviour: cancel or deprioritise readahead for an abandoned window | A seek gets its first bytes in under ~2 s cold | new |
+| B4 | Seek behaviour: cancel or deprioritise readahead for an abandoned window | A seek gets its first bytes in under ~2 s cold | #41 |
 
 ### C. Robustness (FUSE and operations)
 
 | # | Item | Done when | Issue |
 | --- | --- | --- | --- |
-| C1 | Multi-threaded FUSE session (or async dispatch off the session thread) | A slow read does not block other requests; test with a stalled source | new |
-| C2 | `/health` checks the mount without a blocking call into it (timeout or session liveness) | A hung session reports unhealthy, not a hang | new |
+| C1 | Multi-threaded FUSE session (or async dispatch off the session thread) | A slow read does not block other requests; test with a stalled source | #42 |
+| C2 | `/health` checks the mount without a blocking call into it (timeout or session liveness) | A hung session reports unhealthy, not a hang | #43 |
 | C3 | Clear the stale mount before a deploy (pre-deploy hook) | A Komodo deploy needs no manual step | #36 |
 | C4 | Image CI publishes to GHCR | `image` job green on `main` | #33 |
-| C5 | Delete the orphan `cache/data/` (16 GB) | Operator OK, then removed | new |
+| C5 | Delete the orphan `cache/data/` (16 GB) | Operator OK, then removed | #44 |
 | C6 | Catalogue rebind uniqueness conflict | Startup survives the conflict | #34 |
 
 ### D. Format coverage (correctness, not speed)
 
 | # | Item | Done when | Issue |
 | --- | --- | --- | --- |
-| D1 | Evaluate zipfast (`map`, `MemberReader`, `probe`) as a replacement for `rar_layout`, `rar5_crypt` and `classify` | Recommendation with a coverage and risk comparison | new |
+| D1 | Evaluate zipfast (`map`, `MemberReader`, `probe`) as a replacement for `rar_layout`, `rar5_crypt` and `classify` | Recommendation with a coverage and risk comparison | #45 |
 | D2 | Harden the RAR walker (if D1 does not replace it) | #24 done-when | #24 |
 | D3 | Radarr pair: movie categories, sync, compose | #14 done-when | #14 |
 
@@ -130,7 +130,7 @@ Each item is small enough for one land unless noted.
 | # | Item | Done when |
 | --- | --- | --- |
 | E1 | Review and batch `ce003884b8781` + `ce7df1abc0f23` (and later lands) to `main` | Batch PR reviewed (Opus, low) and landed with `land-pr` |
-| E2 | Session access: Komodo key as an `ondemand` manifest line; fix the `graft-dev` tailnet address | Sessions deploy and reach graft without a tunnel |
+| E2 | Session access: Komodo key as an `ondemand` manifest line; fix the `graft-dev` tailnet address (#46) | Sessions deploy and reach graft without a tunnel |
 
 ### Not planned (decided 2026-11-19)
 
