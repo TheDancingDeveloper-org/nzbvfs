@@ -2225,8 +2225,14 @@ name = "nzbvfs-engine"
 version = "0.1.0"
 dependencies = [
  "atlas",
+ "nzbvfs-article",
+ "nzbvfs-fixture",
  "nzbvfs-nzb",
  "par-rs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

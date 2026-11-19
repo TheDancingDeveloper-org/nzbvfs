@@ -1,0 +1,505 @@
+//! T7, T8, T9 and the intake/reopen rules, over the in-process fixture.
+//!
+//! Every article is served by `nzbvfs-fixture`'s mock NNTP server and decoded
+//! by the real `nzbvfs-article` source; nothing leaves the process. The member
+//! bytes are compared with the source media, so "byte-exact" is the claim the
+//! test actually makes.
+
+use std::fs;
+use std::sync::Arc;
+
+use atlas::config::UsenetServer;
+use nzbvfs_article::{AtlasArticleSource, SourceConfig};
+use nzbvfs_engine::{
+    Container, DEFAULT_MAX_OPEN, Engine, Layout, OpenError, ReleaseKind, classify,
+};
+use nzbvfs_fixture::article::ArticleStore;
+use nzbvfs_fixture::fixture::{FixtureKind, FixtureOptions, generate};
+use nzbvfs_fixture::nntp::{MockNntpServer, MockServerConfig};
+use nzbvfs_fixture::nzb::{self, NzbFile};
+use nzbvfs_fixture::yenc::{self, PostOptions};
+use nzbvfs_nzb::Nzb;
+
+const MEDIA: &str = "Episode.S01E01.mkv";
+const POSTER: &str = "fixture <fixture@nzbvfs.invalid>";
+const DATE: &str = "Wed, 18 Nov 2026 00:00:00 +0000";
+
+fn media_bytes(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|n| {
+            let mixed = n
+                .wrapping_mul(2_654_435_761)
+                .rotate_left(13)
+                .wrapping_add(n >> 3);
+            (mixed >> 11) as u8
+        })
+        .collect()
+}
+
+fn server_config(port: u16) -> UsenetServer {
+    let mut server = UsenetServer::new("127.0.0.1", "fixture", "fixture", port);
+    server.ssl = Some(false);
+    server.compress = Some(false);
+    server.connections = Some(2);
+    server.priority = 1;
+    server
+}
+
+struct Harness {
+    _tmp: tempfile::TempDir,
+    data: Vec<u8>,
+    nzb: Nzb,
+    source: Arc<AtlasArticleSource>,
+    _server: MockNntpServer,
+}
+
+async fn harness(kind: FixtureKind, data: Vec<u8>) -> Harness {
+    let tmp = tempfile::tempdir().unwrap();
+    let media = tmp.path().join(MEDIA);
+    fs::write(&media, &data).unwrap();
+    let fixture = generate(
+        &media,
+        &tmp.path().join("fixture"),
+        &FixtureOptions {
+            kinds: vec![kind],
+            post: PostOptions {
+                article_size: 48 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let release = fixture.release(kind).unwrap();
+    let nzb = Nzb::open(&release.nzb).unwrap();
+    let server = MockNntpServer::start(fixture.store.clone(), MockServerConfig::default())
+        .await
+        .unwrap();
+    let source = Arc::new(AtlasArticleSource::with_config(
+        &[server_config(server.port())],
+        SourceConfig::default(),
+    ));
+    Harness {
+        _tmp: tmp,
+        data,
+        nzb,
+        source,
+        _server: server,
+    }
+}
+
+async fn assert_byte_exact(kind: FixtureKind) {
+    let data = media_bytes(200 * 1024);
+    let harness = harness(kind, data.clone()).await;
+    let engine = Engine::with_default_capacity(harness.source.clone());
+    let release = engine.open(kind.as_str(), &harness.nzb).await.unwrap();
+
+    let expected_container = match kind {
+        FixtureKind::Rar5 => Container::Rar5,
+        FixtureKind::Rar4 => Container::Rar4,
+        FixtureKind::Sevenz => Container::SevenZip,
+        FixtureKind::Plain => Container::Plain,
+    };
+    assert_eq!(release.layout().container, expected_container);
+
+    let member = release.member(0).unwrap();
+    assert_eq!(member.name(), MEDIA);
+    assert_eq!(member.size(), data.len() as u64);
+    member
+        .layout()
+        .chunks
+        .iter()
+        .try_for_each(|chunk| {
+            assert!(chunk.data_start + chunk.len <= release.layout().volumes[chunk.volume].length);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+
+    let sum: u64 = member.layout().chunks.iter().map(|chunk| chunk.len).sum();
+    assert_eq!(sum, member.size(), "chunks sum to the member size");
+    release.layout().validate().unwrap();
+
+    let mut whole = vec![0u8; data.len()];
+    let read = member.read_at(0, &mut whole).await.unwrap();
+    assert_eq!(read, data.len());
+    assert_eq!(whole, data, "{kind:?} member is byte-exact");
+
+    // A seek that straddles the first volume boundary, the last byte, and a
+    // read that ends past the member all go through the same flat space.
+    let chunks = &member.layout().chunks;
+    let boundary = usize::try_from(chunks[0].len).unwrap();
+    let at = if chunks.len() > 1 && boundary + 100 <= data.len() {
+        boundary - 100
+    } else {
+        data.len() / 2
+    };
+    let mut across = vec![0u8; 200];
+    member.read_at(at as u64, &mut across).await.unwrap();
+    assert_eq!(across, data[at..at + 200], "{kind:?} crosses a volume");
+
+    let mut last = [0u8; 1];
+    member
+        .read_at(data.len() as u64 - 1, &mut last)
+        .await
+        .unwrap();
+    assert_eq!(last[0], data[data.len() - 1]);
+
+    let mut tail = vec![0u8; 100];
+    let read = member
+        .read_at(data.len() as u64 - 50, &mut tail)
+        .await
+        .unwrap();
+    assert_eq!(read, 50, "a read is clamped at the member end");
+    assert_eq!(&tail[..read], &data[data.len() - 50..]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t7_rar5_three_volume_layout_is_byte_exact() {
+    let data = media_bytes(200 * 1024);
+    let harness = harness(FixtureKind::Rar5, data.clone()).await;
+    let engine = Engine::with_default_capacity(harness.source.clone());
+    let release = engine.open("t7", &harness.nzb).await.unwrap();
+
+    assert_eq!(release.layout().volumes.len(), 3);
+    let chunks = &release.member(0).unwrap().layout().chunks;
+    assert_eq!(chunks.len(), 3, "one chunk per RAR5 volume");
+    // The fixture writes the same file header on the first two volumes; the
+    // last one also carries the whole-member CRC, so its data starts four
+    // bytes later. The walker must see each volume's own header.
+    assert_eq!(chunks[0].data_start, chunks[1].data_start);
+    assert_eq!(chunks[2].data_start, chunks[0].data_start + 4);
+    assert!(chunks.iter().all(|chunk| chunk.len > 0));
+    let sum: u64 = chunks.iter().map(|chunk| chunk.len).sum();
+    assert_eq!(sum, data.len() as u64);
+
+    assert_byte_exact(FixtureKind::Rar5).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t8_rar4_sevenz_and_plain_layouts_are_byte_exact() {
+    assert_byte_exact(FixtureKind::Rar4).await;
+    assert_byte_exact(FixtureKind::Sevenz).await;
+    assert_byte_exact(FixtureKind::Plain).await;
+
+    // The 7z chunk starts after the 32-byte start header; the plain chunk is
+    // the whole posted file.
+    let sevenz = harness(FixtureKind::Sevenz, media_bytes(64 * 1024)).await;
+    let release = Engine::with_default_capacity(sevenz.source.clone())
+        .open("7z", &sevenz.nzb)
+        .await
+        .unwrap();
+    let chunk = release.member(0).unwrap().layout().chunks[0];
+    assert_eq!(chunk.data_start, 32);
+
+    let plain = harness(FixtureKind::Plain, media_bytes(64 * 1024)).await;
+    let release = Engine::with_default_capacity(plain.source.clone())
+        .open("plain", &plain.nzb)
+        .await
+        .unwrap();
+    let chunk = release.member(0).unwrap().layout().chunks[0];
+    assert_eq!(chunk.data_start, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t9_a_short_last_volume_is_a_size_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = media_bytes(120 * 1024);
+    let mut volumes = nzbvfs_fixture::rar::rar5_volumes(MEDIA, &data, 3);
+    let last = volumes.last_mut().unwrap();
+    let end_block = last.split_off(last.len() - 7);
+    last.truncate(last.len() - 32); // keep the file header's data_len; lose bytes
+    last.extend_from_slice(&end_block);
+
+    let store = ArticleStore::new();
+    let mut files = Vec::new();
+    for (index, bytes) in volumes.iter().enumerate() {
+        let name = format!("Episode.S01E01.part{}.rar", index + 1);
+        let posted = yenc::post_file(&name, bytes, &PostOptions::default(), &mut |article| {
+            store.insert(article)
+        });
+        files.push(NzbFile::from_posted(POSTER, DATE, &posted));
+    }
+    let nzb_path = tmp.path().join("short.nzb");
+    nzb::write(&nzb_path, &files).unwrap();
+    let nzb = Nzb::open(&nzb_path).unwrap();
+    let server = MockNntpServer::start(store, MockServerConfig::default())
+        .await
+        .unwrap();
+    let source = Arc::new(AtlasArticleSource::with_config(
+        &[server_config(server.port())],
+        SourceConfig::default(),
+    ));
+
+    let error = Engine::with_default_capacity(source)
+        .open("short", &nzb)
+        .await
+        .err()
+        .expect("a short last volume must not open");
+    assert!(
+        matches!(error, OpenError::SizeMismatch { .. }),
+        "expected SizeMismatch, got {error}"
+    );
+    drop(server);
+
+    // A layout whose chunks do not sum to the member size is refused too,
+    // even when it comes from the catalogue rather than from NNTP.
+    let mut layout = Layout::new(Container::Plain);
+    layout.volumes.push(nzbvfs_engine::VolumeLayout {
+        name: "x".into(),
+        length: 10,
+        segments: vec![nzbvfs_engine::SegmentRef {
+            message_id: "<a@b>".into(),
+            number: 1,
+            encoded_bytes: 12,
+        }],
+    });
+    layout.members.push(nzbvfs_engine::MemberLayout {
+        name: "x".into(),
+        size: 9,
+        chunks: vec![nzbvfs_engine::Chunk {
+            volume: 0,
+            data_start: 0,
+            len: 8,
+        }],
+    });
+    assert!(matches!(
+        layout.validate(),
+        Err(OpenError::SizeMismatch { .. })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releases_are_classified_by_name_and_first_article() {
+    let cases = [
+        (FixtureKind::Rar5, ReleaseKind::Rar5),
+        (FixtureKind::Rar4, ReleaseKind::Rar4),
+        (FixtureKind::Sevenz, ReleaseKind::SevenZip),
+        (FixtureKind::Plain, ReleaseKind::Plain),
+    ];
+    for (kind, expected) in cases {
+        let harness = harness(kind, media_bytes(32 * 1024)).await;
+        let actual = classify(&harness.nzb, harness.source.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(actual, expected, "{kind:?}");
+    }
+
+    // A PAR2-only post is parity, decided from its name and Atlas's parser.
+    let tmp = tempfile::tempdir().unwrap();
+    let media = tmp.path().join(MEDIA);
+    let data = media_bytes(8 * 1024);
+    fs::write(&media, &data).unwrap();
+    let fixture = generate(
+        &media,
+        &tmp.path().join("fixture"),
+        &FixtureOptions {
+            kinds: vec![FixtureKind::Plain],
+            post: PostOptions::default(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let release = fixture.release(FixtureKind::Plain).unwrap();
+    let par2: Vec<NzbFile> = release
+        .posted
+        .iter()
+        .filter(|posted| posted.name.ends_with(".par2"))
+        .map(|posted| NzbFile::from_posted(POSTER, DATE, posted))
+        .collect();
+    assert!(!par2.is_empty(), "the fixture posts PAR2 volumes");
+    let par2_nzb = Nzb::parse_str(&nzb::render(&par2)).unwrap();
+    let server = MockNntpServer::start(fixture.store.clone(), MockServerConfig::default())
+        .await
+        .unwrap();
+    let source = Arc::new(AtlasArticleSource::with_config(
+        &[server_config(server.port())],
+        SourceConfig::default(),
+    ));
+    assert_eq!(
+        classify(&par2_nzb, source.as_ref()).await.unwrap(),
+        ReleaseKind::Par2
+    );
+
+    // An NZB with only a sidecar is "other"; it is not fetched at all.
+    let store = ArticleStore::new();
+    let posted = yenc::post_file(
+        "Show.S01E01.nfo",
+        b"notes",
+        &PostOptions::default(),
+        &mut |article| store.insert(article),
+    );
+    let files = [NzbFile::from_posted(POSTER, DATE, &posted)];
+    let other_nzb = Nzb::parse_str(&nzb::render(&files)).unwrap();
+    assert_eq!(
+        classify(&other_nzb, source.as_ref()).await.unwrap(),
+        ReleaseKind::Other
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_or_compressed_rar4_is_refused_at_intake() {
+    for (method, password, needle) in [(0x30u8, true, "encrypted"), (0x31, false, "compressed")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = media_bytes(16 * 1024);
+        let mut volume = nzbvfs_fixture::rar::rar4_volumes(MEDIA, &data, 1)
+            .pop()
+            .unwrap();
+        patch_rar4(&mut volume, method, password);
+
+        let store = ArticleStore::new();
+        let posted = yenc::post_file(
+            "Episode.S01E01.rar",
+            &volume,
+            &PostOptions::default(),
+            &mut |article| store.insert(article),
+        );
+        let files = [NzbFile::from_posted(POSTER, DATE, &posted)];
+        let nzb_path = tmp.path().join("bad.nzb");
+        nzb::write(&nzb_path, &files).unwrap();
+        let nzb = Nzb::open(&nzb_path).unwrap();
+        let server = MockNntpServer::start(store, MockServerConfig::default())
+            .await
+            .unwrap();
+        let source = Arc::new(AtlasArticleSource::with_config(
+            &[server_config(server.port())],
+            SourceConfig::default(),
+        ));
+        let error = Engine::with_default_capacity(source)
+            .open("bad", &nzb)
+            .await
+            .err()
+            .expect("a compressed or encrypted member must not open");
+        assert!(
+            matches!(error, OpenError::Unsupported { .. }),
+            "expected Unsupported, got {error}"
+        );
+        assert!(error.to_string().contains(needle), "{error}");
+        drop(server);
+    }
+}
+
+fn patch_rar4(volume: &mut [u8], method: u8, password: bool) {
+    let header = 7 + 13; // marker + main header
+    let flags_at = header + 3;
+    let mut flags = u16::from_le_bytes(volume[flags_at..flags_at + 2].try_into().unwrap());
+    if password {
+        flags |= 0x0004;
+    }
+    volume[flags_at..flags_at + 2].copy_from_slice(&flags.to_le_bytes());
+    volume[header + 25] = method;
+    let size = usize::from(u16::from_le_bytes(
+        volume[header + 5..header + 7].try_into().unwrap(),
+    ));
+    let crc =
+        (nzbvfs_engine::atlas::parity::crc32(&volume[header + 2..header + size]) & 0xffff) as u16;
+    volume[header..header + 2].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_layout_reopens_without_any_nntp() {
+    let harness = harness(FixtureKind::Rar5, media_bytes(160 * 1024)).await;
+    let engine = Engine::with_default_capacity(harness.source.clone());
+    let release = engine.open("live", &harness.nzb).await.unwrap();
+    let json = release.layout().to_json().unwrap();
+
+    let before = harness.source.metrics().fetch;
+    let stored = Layout::from_json(&json).unwrap();
+    let reopened = engine.reopen("restart", stored).unwrap();
+    assert_eq!(
+        harness.source.metrics().fetch,
+        before,
+        "reopen must cost no NNTP"
+    );
+    assert_eq!(reopened.layout(), release.layout());
+
+    let mut got = vec![0u8; 64 * 1024];
+    let read = reopened
+        .member(0)
+        .unwrap()
+        .read_at(1000, &mut got)
+        .await
+        .unwrap();
+    assert_eq!(&got[..read], &harness.data[1000..1000 + read]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_member_cache_is_bounded_and_a_hit_costs_no_nntp() {
+    assert_eq!(DEFAULT_MAX_OPEN, 64);
+    let harness = harness(FixtureKind::Rar5, media_bytes(96 * 1024)).await;
+    let engine = Engine::new(harness.source.clone(), 1);
+    assert_eq!(engine.max_open(), 1);
+
+    let first = engine.open("a", &harness.nzb).await.unwrap();
+    assert_eq!(engine.cached_members(), 1);
+    let after_open = harness.source.metrics().fetch;
+
+    let again = engine.open("a", &harness.nzb).await.unwrap();
+    assert_eq!(
+        harness.source.metrics().fetch,
+        after_open,
+        "a cache hit must not touch NNTP"
+    );
+    assert_eq!(again.layout(), first.layout());
+
+    engine.open("b", &harness.nzb).await.unwrap();
+    assert_eq!(engine.cached_members(), 1, "capacity 1 evicts the first");
+}
+
+/// Post a set of files as their own NZB and serve them from the mock NNTP.
+async fn post_set(
+    tmp: &std::path::Path,
+    files: Vec<(String, Vec<u8>)>,
+) -> (Arc<AtlasArticleSource>, MockNntpServer, Nzb) {
+    let store = ArticleStore::new();
+    let mut nzb_files = Vec::new();
+    for (name, bytes) in files {
+        let posted = yenc::post_file(&name, &bytes, &PostOptions::default(), &mut |article| {
+            store.insert(article)
+        });
+        nzb_files.push(NzbFile::from_posted(POSTER, DATE, &posted));
+    }
+    let path = tmp.join("posted.nzb");
+    nzb::write(&path, &nzb_files).unwrap();
+    let nzb = Nzb::open(&path).unwrap();
+    let server = MockNntpServer::start(store, MockServerConfig::default())
+        .await
+        .unwrap();
+    let source = Arc::new(AtlasArticleSource::with_config(
+        &[server_config(server.port())],
+        SourceConfig::default(),
+    ));
+    (source, server, nzb)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn five_uniform_rar4_volumes_assume_the_unprobed_middles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = media_bytes(300 * 1024);
+    let volumes = nzbvfs_fixture::rar::rar4_volumes(MEDIA, &data, 5);
+    let files = volumes
+        .into_iter()
+        .enumerate()
+        .map(|(index, bytes)| (format!("Episode.S01E01.part{}.rar", index + 1), bytes))
+        .collect();
+    let (source, server, nzb) = post_set(tmp.path(), files).await;
+
+    let release = Engine::with_default_capacity(source)
+        .open("five", &nzb)
+        .await
+        .unwrap();
+    assert_eq!(release.layout().volumes.len(), 5);
+    assert_eq!(release.member(0).unwrap().layout().chunks.len(), 5);
+
+    // Volumes 2 and 3 were never probed on this path, so their length is the
+    // uniform-middle assumption. The read proves the assumption right.
+    let mut got = vec![0u8; data.len()];
+    let read = release
+        .member(0)
+        .unwrap()
+        .read_at(0, &mut got)
+        .await
+        .unwrap();
+    assert_eq!(read, data.len());
+    assert_eq!(got, data);
+    drop(server);
+}

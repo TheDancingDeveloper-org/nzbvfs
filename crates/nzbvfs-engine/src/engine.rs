@@ -1,0 +1,236 @@
+//! Lazy open and the bounded cache of open members.
+//!
+//! Opening is what learns a member's size and layout, so it happens at intake.
+//! The FUSE layer only reads stored layouts. The engine memoises open members
+//! in an LRU (64 by default) and can rebuild a member from a serialised layout
+//! without a single NNTP request; the first actual read is what touches the
+//! source again.
+
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex};
+
+use nzbvfs_nzb::Nzb;
+
+use crate::error::{OpenError, invalid};
+use crate::layout::Layout;
+use crate::member::Member;
+use crate::open;
+use crate::source::ByteSource;
+use crate::volume::Volume;
+
+pub const DEFAULT_MAX_OPEN: usize = 64;
+
+pub struct Engine<S: ByteSource> {
+    source: Arc<S>,
+    max_open: usize,
+    cache: Mutex<Cache<S>>,
+}
+
+struct Cache<S: ByteSource> {
+    members: Lru<(String, usize), Arc<Member<S>>>,
+    layouts: Lru<String, Arc<Layout>>,
+}
+
+impl<S: ByteSource> Cache<S> {
+    fn new(max_open: usize) -> Self {
+        Cache {
+            members: Lru::new(max_open),
+            layouts: Lru::new(max_open),
+        }
+    }
+}
+
+/// A release whose member(s) are open and can be read.
+pub struct Release<S: ByteSource> {
+    id: String,
+    layout: Arc<Layout>,
+    members: Vec<Arc<Member<S>>>,
+}
+
+impl<S: ByteSource> Release<S> {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn members(&self) -> &[Arc<Member<S>>] {
+        &self.members
+    }
+
+    pub fn member(&self, index: usize) -> Option<&Arc<Member<S>>> {
+        self.members.get(index)
+    }
+
+    pub fn member_by_name(&self, name: &str) -> Option<&Arc<Member<S>>> {
+        self.members.iter().find(|member| member.name() == name)
+    }
+}
+
+impl<S: ByteSource> Engine<S> {
+    pub fn new(source: Arc<S>, max_open: usize) -> Self {
+        Engine {
+            source,
+            max_open,
+            cache: Mutex::new(Cache::new(max_open)),
+        }
+    }
+
+    pub fn with_default_capacity(source: Arc<S>) -> Self {
+        Self::new(source, DEFAULT_MAX_OPEN)
+    }
+
+    pub fn max_open(&self) -> usize {
+        self.max_open
+    }
+
+    pub fn cached_members(&self) -> usize {
+        self.cache
+            .lock()
+            .map(|cache| cache.members.len())
+            .unwrap_or(0)
+    }
+
+    /// Open a release, or return the cached one. No NNTP happens on a hit.
+    pub async fn open(&self, release_id: &str, nzb: &Nzb) -> Result<Arc<Release<S>>, OpenError> {
+        if let Some(release) = self.cached(release_id)? {
+            return Ok(release);
+        }
+        let (layout, members) = open::build(self.source.clone(), nzb).await?;
+        let release = Arc::new(Release {
+            id: release_id.to_string(),
+            layout: layout.clone(),
+            members: members.clone(),
+        });
+        self.store(&release)?;
+        Ok(release)
+    }
+
+    /// Reopen from a stored layout. This touches no article: it is the path a
+    /// restart takes for a catalogue row that is already `ready`.
+    pub fn reopen(&self, release_id: &str, layout: Layout) -> Result<Arc<Release<S>>, OpenError> {
+        layout.validate()?;
+        let layout = Arc::new(layout);
+        let mut volumes = Vec::with_capacity(layout.volumes.len());
+        for volume in &layout.volumes {
+            volumes.push(Arc::new(Volume::from_layout(volume, self.source.clone())?));
+        }
+        let members: Vec<Arc<Member<S>>> = layout
+            .members
+            .iter()
+            .map(|member| Arc::new(Member::new(member.clone(), volumes.clone())))
+            .collect();
+        let release = Arc::new(Release {
+            id: release_id.to_string(),
+            layout: layout.clone(),
+            members: members.clone(),
+        });
+        self.store(&release)?;
+        Ok(release)
+    }
+
+    fn cached(&self, release_id: &str) -> Result<Option<Arc<Release<S>>>, OpenError> {
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| invalid("engine cache is poisoned"))?;
+        let Some(layout) = cache.layouts.get(&release_id.to_string()) else {
+            return Ok(None);
+        };
+        let mut members = Vec::with_capacity(layout.members.len());
+        for index in 0..layout.members.len() {
+            let Some(member) = cache.members.get(&(release_id.to_string(), index)) else {
+                return Ok(None);
+            };
+            members.push(member);
+        }
+        Ok(Some(Arc::new(Release {
+            id: release_id.to_string(),
+            layout,
+            members,
+        })))
+    }
+
+    fn store(&self, release: &Release<S>) -> Result<(), OpenError> {
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| invalid("engine cache is poisoned"))?;
+        for (index, member) in release.members.iter().enumerate() {
+            cache
+                .members
+                .put((release.id.clone(), index), member.clone());
+        }
+        cache
+            .layouts
+            .put(release.id.clone(), release.layout.clone());
+        Ok(())
+    }
+}
+
+/// A small insertion-order LRU. `front` is least recently used.
+struct Lru<K: Eq + Hash + Clone, V: Clone> {
+    cap: usize,
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> Lru<K, V> {
+    fn new(cap: usize) -> Self {
+        Lru {
+            cap,
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let value = self.map.get(key).cloned()?;
+        self.touch(key);
+        Some(value)
+    }
+
+    fn put(&mut self, key: K, value: V) {
+        if self.cap == 0 {
+            return;
+        }
+        self.map.insert(key.clone(), value);
+        self.touch(&key);
+        while self.map.len() > self.cap {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&old);
+        }
+    }
+
+    fn touch(&mut self, key: &K) {
+        self.order.retain(|current| current != key);
+        self.order.push_back(key.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lru_evicts_the_least_recently_used_key() {
+        let mut lru = Lru::new(2);
+        lru.put(1u8, "a");
+        lru.put(2u8, "b");
+        assert_eq!(lru.get(&1), Some("a"));
+        lru.put(3u8, "c");
+        assert_eq!(lru.get(&2), None, "2 was least recently used");
+        assert_eq!(lru.get(&1), Some("a"));
+        assert_eq!(lru.get(&3), Some("c"));
+        assert_eq!(lru.len(), 2);
+    }
+}
