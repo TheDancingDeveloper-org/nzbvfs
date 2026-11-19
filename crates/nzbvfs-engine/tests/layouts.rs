@@ -503,3 +503,38 @@ async fn five_uniform_rar4_volumes_assume_the_unprobed_middles() {
     assert_eq!(got, data);
     drop(server);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn five_rar5_volumes_fall_back_to_walking_every_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = media_bytes(300 * 1024);
+    let volumes = nzbvfs_fixture::rar::rar5_volumes(MEDIA, &data, 5);
+    // The last volume carries the whole-member CRC, so its data starts four
+    // bytes later than the first two. The probe set therefore disagrees and
+    // the engine must walk every volume's head rather than assume a middle.
+    let files = volumes
+        .into_iter()
+        .enumerate()
+        .map(|(index, bytes)| (format!("Episode.S01E01.part{}.rar", index + 1), bytes))
+        .collect();
+    let (source, server, nzb) = post_set(tmp.path(), files).await;
+
+    let release = Engine::with_default_capacity(source)
+        .open("five-rar5", &nzb)
+        .await
+        .unwrap();
+    let chunks = &release.member(0).unwrap().layout().chunks;
+    assert_eq!(chunks.len(), 5);
+    assert_eq!(chunks[4].data_start, chunks[0].data_start + 4);
+
+    let mut got = vec![0u8; data.len()];
+    let read = release
+        .member(0)
+        .unwrap()
+        .read_at(0, &mut got)
+        .await
+        .unwrap();
+    assert_eq!(read, data.len());
+    assert_eq!(got, data);
+    drop(server);
+}
