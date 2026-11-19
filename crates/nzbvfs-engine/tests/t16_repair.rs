@@ -57,6 +57,23 @@ struct Harness {
 }
 
 async fn harness(data: Vec<u8>, keep_parity: bool) -> Harness {
+    harness_opts(
+        FixtureKind::Plain,
+        data,
+        keep_parity,
+        vec![ArticleRef::Index(DROPPED)],
+        Vec::new(),
+    )
+    .await
+}
+
+async fn harness_opts(
+    kind: FixtureKind,
+    data: Vec<u8>,
+    keep_parity: bool,
+    drop: Vec<ArticleRef>,
+    corrupt: Vec<ArticleRef>,
+) -> Harness {
     let tmp = tempfile::tempdir().unwrap();
     let media = tmp.path().join(MEDIA);
     fs::write(&media, &data).unwrap();
@@ -64,19 +81,20 @@ async fn harness(data: Vec<u8>, keep_parity: bool) -> Harness {
         &media,
         &tmp.path().join("fixture"),
         &FixtureOptions {
-            kinds: vec![FixtureKind::Plain],
+            kinds: vec![kind],
             post: PostOptions {
                 article_size: ARTICLE,
                 ..Default::default()
             },
             slice_size: SLICE,
             recovery_blocks: 8,
-            drop: vec![ArticleRef::Index(DROPPED)],
+            drop,
+            corrupt,
             ..Default::default()
         },
     )
     .unwrap();
-    let release = fixture.release(FixtureKind::Plain).unwrap();
+    let release = fixture.release(kind).unwrap();
     let mut nzb = Nzb::open(&release.nzb).unwrap();
     if !keep_parity {
         nzb.files
@@ -210,4 +228,75 @@ async fn a_read_that_outruns_its_deadline_reports_pending_then_repairs() {
         "the repair finished in the background"
     );
     assert_eq!(counters.snapshot().succeeded, 1);
+}
+
+#[tokio::test]
+async fn a_middle_volume_of_a_rar_set_is_repaired_with_set_wide_slices() {
+    let data = media_bytes(200 * 1024);
+    // Three RAR volumes of ~66 KiB each are three 32 KiB articles apiece: the
+    // second article of the second volume is article 4 in posting order, and
+    // it is not the article the open probes read.
+    let harness = harness_opts(
+        FixtureKind::Rar5,
+        data.clone(),
+        true,
+        vec![ArticleRef::Index(4)],
+        Vec::new(),
+    )
+    .await;
+    let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let counters = policy.counters();
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("rar5", &harness.nzb).await.unwrap();
+    assert!(
+        release.layout().parity.is_some(),
+        "the set is discovered at open"
+    );
+
+    let member = release.member(0).unwrap();
+    let read = read_all(member.as_ref()).await;
+    assert_eq!(
+        read, harness.data,
+        "the repaired RAR set must be byte-exact"
+    );
+    assert_eq!(counters.snapshot().succeeded, 1);
+}
+
+#[tokio::test]
+async fn a_corrupt_article_is_repaired_like_a_missing_one() {
+    let data = media_bytes(200 * 1024);
+    let harness = harness_opts(
+        FixtureKind::Plain,
+        data,
+        true,
+        Vec::new(),
+        vec![ArticleRef::Index(DROPPED)],
+    )
+    .await;
+    let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("plain", &harness.nzb).await.unwrap();
+
+    let member = release.member(0).unwrap();
+    let read = read_all(member.as_ref()).await;
+    assert_eq!(read, harness.data, "a CRC mismatch is repaired, not served");
+}
+
+#[tokio::test]
+async fn the_parity_layout_round_trips_through_json() {
+    let data = media_bytes(64 * 1024);
+    let harness = harness_opts(FixtureKind::Plain, data, true, Vec::new(), Vec::new()).await;
+    let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("plain", &harness.nzb).await.unwrap();
+    let layout = release.layout();
+    assert!(
+        layout.parity.is_some(),
+        "the recovery set is stored in the layout"
+    );
+
+    let json = layout.to_json().unwrap();
+    let reopened = nzbvfs_engine::Layout::from_json(&json).unwrap();
+    assert_eq!(&reopened, layout);
+    assert!(reopened.parity.is_some());
 }
