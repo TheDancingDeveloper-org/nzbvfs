@@ -14,7 +14,7 @@ libc = "0.2"
 log = "0.4"
 nzbvfs-catalog.workspace = true
 nzbvfs-engine.workspace = true
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
 atlas.workspace = true

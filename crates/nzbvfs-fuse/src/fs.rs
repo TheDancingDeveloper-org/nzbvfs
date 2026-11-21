@@ -2,16 +2,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use fuser::{
-    FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
 };
 use nzbvfs_catalog::{Catalog, CatalogError, EntryKind, Stat, State};
 use nzbvfs_engine::{ArticleError, ByteSource, Engine, Member as EngineMember, ReadError};
 
+use crate::dispatch::ReadPool;
 use crate::mount::MountConfig;
 
 /// A FUSE read slower than this is logged at `warn`.
@@ -239,34 +240,38 @@ pub struct FuseFs<S: ByteSource> {
     catalog: Catalog,
     engine: Arc<Engine<S>>,
     config: MountConfig,
-    runtime: tokio::runtime::Handle,
+    /// Member reads run here, off the session thread (WI-4442).
+    reads: ReadPool,
     handles: HashMap<u64, Handle<S>>,
     next_fh: u64,
     inodes: Inodes,
-    timeouts: TimeoutGate,
+    /// Shared with the read tasks, which map their own errors.
+    timeouts: Arc<Mutex<TimeoutGate>>,
     scratch: HashMap<String, Scratch>,
 }
 
 impl<S: ByteSource> FuseFs<S> {
     /// Build the filesystem. `runtime` drives `Engine::read_at`; the caller
-    /// keeps its runtime alive for the life of the mount. FUSE callbacks run on
-    /// the session thread, never inside an async task, so blocking on the
-    /// handle is safe.
+    /// keeps its runtime alive for the life of the mount. Member reads are
+    /// spawned on it and answered from their task, at most
+    /// `config.max_reads` at a time, so the session thread never waits on
+    /// the provider.
     pub fn new(
         catalog: Catalog,
         engine: Arc<Engine<S>>,
         config: MountConfig,
         runtime: tokio::runtime::Handle,
     ) -> Self {
+        let reads = ReadPool::new(runtime, config.max_reads);
         FuseFs {
             catalog,
             engine,
             config,
-            runtime,
+            reads,
             handles: HashMap::new(),
             next_fh: 1,
             inodes: Inodes::new(),
-            timeouts: TimeoutGate::default(),
+            timeouts: Arc::new(Mutex::new(TimeoutGate::default())),
             scratch: HashMap::new(),
         }
     }
@@ -391,6 +396,19 @@ impl<S: ByteSource> FuseFs<S> {
 }
 
 impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
+    /// Let the kernel keep as many background (readahead) reads outstanding
+    /// as the pool serves at once. fuser's default of 16, congested at 12,
+    /// would leave a dozen streams about one readahead request each.
+    fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
+        let wanted = u16::try_from(self.config.max_reads)
+            .unwrap_or(u16::MAX)
+            .max(1);
+        if let Err(nearest) = config.set_max_background(wanted) {
+            let _ = config.set_max_background(nearest);
+        }
+        Ok(())
+    }
+
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let path = match self.child_path(parent, name) {
             Ok(path) => path,
@@ -565,40 +583,38 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
             );
             return reply.error(libc::EINVAL);
         }
-        let mut buf = vec![0u8; size as usize];
-        let started = Instant::now();
-        let outcome = self.runtime.block_on(async {
-            match tokio::time::timeout(self.config.read_timeout, member.read_at(offset, &mut buf))
-                .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(ReadError::Article(ArticleError::Timeout)),
-            }
-        });
-        let elapsed = started.elapsed();
-        if elapsed >= SLOW_READ {
-            // The FUSE session serves one request at a time, so a slow read
-            // stalls every other caller on the mount (#32).
-            log::warn!(
-                "nzbvfs: slow read release={release_id} offset={offset} len={size} took {elapsed:?} ok={}",
-                outcome.is_ok()
-            );
-        } else {
-            log::trace!(
-                "nzbvfs: read release={release_id} offset={offset} len={size} took {elapsed:?}"
-            );
-        }
-
-        match outcome {
-            Ok(read) => reply.data(&buf[..read]),
-            Err(error) => {
-                log::debug!(
-                    "nzbvfs: read release={release_id} offset={offset} len={size} failed: {error}"
-                );
-                let errno = self.timeouts.errno(&release_id, offset, &error);
-                reply.error(errno);
-            }
-        }
+        let timeouts = self.timeouts.clone();
+        self.reads.dispatch(
+            member,
+            offset,
+            size,
+            self.config.read_timeout,
+            move |outcome, elapsed| {
+                if elapsed >= SLOW_READ {
+                    log::warn!(
+                        "nzbvfs: slow read release={release_id} offset={offset} len={size} took {elapsed:?} ok={}",
+                        outcome.is_ok()
+                    );
+                } else {
+                    log::trace!(
+                        "nzbvfs: read release={release_id} offset={offset} len={size} took {elapsed:?}"
+                    );
+                }
+                match outcome {
+                    Ok(data) => reply.data(&data),
+                    Err(error) => {
+                        log::debug!(
+                            "nzbvfs: read release={release_id} offset={offset} len={size} failed: {error}"
+                        );
+                        let errno = match timeouts.lock() {
+                            Ok(mut gate) => gate.errno(&release_id, offset, &error),
+                            Err(_) => libc::EIO,
+                        };
+                        reply.error(errno);
+                    }
+                }
+            },
+        );
     }
 
     fn release(

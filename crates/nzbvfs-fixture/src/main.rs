@@ -55,6 +55,9 @@ GENERATE OPTIONS:
 SERVE OPTIONS:
   --missing <refs>         article indices or message-ids every server lacks
   --port <port>            override the first server's port
+
+SERVE ENVIRONMENT:
+  NZBVFS_FIXTURE_LATENCY_MS  delay before each article reply (default 0)
 "
     );
 }
@@ -213,6 +216,7 @@ async fn run_servers(dir: &Path, missing: &[ArticleRef], port: Option<u16>) -> R
             username: spec.username.clone(),
             password: spec.password.clone(),
             missing: lacking.clone(),
+            latency: article_latency()?,
         };
         let address = format!("{}:{}", spec.host, spec.port);
         let server = MockNntpServer::bind(&address, store.clone(), config)
@@ -239,6 +243,20 @@ async fn run_servers(dir: &Path, missing: &[ArticleRef], port: Option<u16>) -> R
         server.stop().await;
     }
     Ok(())
+}
+
+/// Per-article reply delay for `serve`, from `NZBVFS_FIXTURE_LATENCY_MS`.
+fn article_latency() -> Result<std::time::Duration> {
+    match std::env::var("NZBVFS_FIXTURE_LATENCY_MS") {
+        Ok(value) => {
+            let ms: u64 = value
+                .trim()
+                .parse()
+                .with_context(|| format!("NZBVFS_FIXTURE_LATENCY_MS={value:?}"))?;
+            Ok(std::time::Duration::from_millis(ms))
+        }
+        Err(_) => Ok(std::time::Duration::ZERO),
+    }
 }
 
 fn load_article_order(dir: &Path) -> Result<Vec<String>> {
