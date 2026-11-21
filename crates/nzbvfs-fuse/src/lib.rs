@@ -50,8 +50,10 @@
 //! `/dev/fuse` is absent; any mount failure on a host that has the device is a
 //! test failure.
 
+mod dispatch;
 mod fs;
 mod mount;
 
+pub use dispatch::{DEFAULT_MAX_READS, ReadPool};
 pub use fs::{FuseFs, TTL};
 pub use mount::{MountConfig, mount};

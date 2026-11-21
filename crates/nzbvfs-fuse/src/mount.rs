@@ -48,6 +48,11 @@ pub struct MountConfig {
     /// treated like a provider timeout (`EAGAIN` once, then `EIO`), so a stuck
     /// source cannot hold a FUSE request for ever.
     pub read_timeout: Duration,
+    /// Member reads served at once. Reads run off the FUSE session thread, so
+    /// one stream waiting on the provider no longer stalls the others
+    /// (WI-4442); beyond this bound they queue in arrival order. The kernel's
+    /// background-request limit is raised to match at mount time.
+    pub max_reads: usize,
 }
 
 impl Default for MountConfig {
@@ -61,6 +66,7 @@ impl Default for MountConfig {
             auto_unmount: true,
             default_permissions: true,
             read_timeout: Duration::from_secs(120),
+            max_reads: crate::dispatch::DEFAULT_MAX_READS,
         }
     }
 }
@@ -108,7 +114,7 @@ impl fmt::Display for MountConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} (uid={} gid={} allow_other={} auto_unmount={} default_permissions={} read_timeout={:?})",
+            "{} (uid={} gid={} allow_other={} auto_unmount={} default_permissions={} read_timeout={:?} max_reads={})",
             self.mount_path.display(),
             self.uid,
             self.gid,
@@ -116,6 +122,7 @@ impl fmt::Display for MountConfig {
             self.auto_unmount,
             self.default_permissions,
             self.read_timeout,
+            self.max_reads,
         )
     }
 }
