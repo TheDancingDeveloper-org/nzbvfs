@@ -16,6 +16,8 @@ from .errors import ConfigError
 
 DEFAULT_TAG_DISK = "owner:disk"
 DEFAULT_TAG_NZB = "owner:nzb"
+DEFAULT_STATE_PATH = "arr-sync-state.sqlite"
+DEFAULT_MAX_SWAPS_PER_DAY = 20
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -28,6 +30,14 @@ class InstanceConfig:
     name: str
     kind: str
     side: str
+    base_url: str
+    api_key: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class NzbvfsConfig:
+    """The nzbvfs health endpoint. The API key never appears in ``repr``."""
+
     base_url: str
     api_key: str = field(repr=False)
 
@@ -48,6 +58,12 @@ class Config:
     enable_radarr: bool = False
     radarr_disk: InstanceConfig | None = None
     radarr_nzb: InstanceConfig | None = None
+    swap_to_disk: bool = False
+    state_path: str = DEFAULT_STATE_PATH
+    max_swaps_per_day: int = DEFAULT_MAX_SWAPS_PER_DAY
+    nzbvfs: NzbvfsConfig | None = None
+    disk_root_folder: str | None = None
+    disk_quality_profile_id: int | None = None
 
     @classmethod
     def from_env(
@@ -76,10 +92,21 @@ class Config:
         if tag_disk == tag_nzb:
             raise ConfigError("ARR_SYNC_TAG_DISK and ARR_SYNC_TAG_NZB must differ")
 
+        swap_to_disk = _bool(source, "ARR_SYNC_SWAP_TO_DISK", False)
+        nzbvfs = _nzbvfs(source, required=swap_to_disk)
+
         return cls(
             sonarr_disk=sonarr_disk,
             sonarr_nzb=sonarr_nzb,
             dry_run=_bool(source, "ARR_SYNC_DRY_RUN", True),
+            swap_to_disk=swap_to_disk,
+            state_path=_text(source, "ARR_SYNC_STATE", DEFAULT_STATE_PATH),
+            max_swaps_per_day=_non_negative_int(
+                source, "ARR_SYNC_MAX_SWAPS_PER_DAY", DEFAULT_MAX_SWAPS_PER_DAY
+            ),
+            nzbvfs=nzbvfs,
+            disk_root_folder=_text(source, "ARR_SYNC_DISK_ROOT_FOLDER", "") or None,
+            disk_quality_profile_id=_optional_int(source, "ARR_SYNC_DISK_QUALITY_PROFILE_ID"),
             interval_seconds=_positive_float(source, "ARR_SYNC_INTERVAL_SECONDS", 60.0),
             tag_disk=tag_disk,
             tag_nzb=tag_nzb,
@@ -106,6 +133,38 @@ def _instance(
         base_url=_base_url(raw_url, url_var),
         api_key=api_key,
     )
+
+
+def _nzbvfs(env: Mapping[str, str], *, required: bool) -> NzbvfsConfig | None:
+    """The health endpoint is read only when swaps are on, so it is optional otherwise."""
+    if not required and not env.get("NZBVFS_URL", "").strip():
+        return None
+    raw_url = _required(env, "NZBVFS_URL")
+    api_key = _required(env, "NZBVFS_API_KEY")
+    return NzbvfsConfig(base_url=_base_url(raw_url, "NZBVFS_URL"), api_key=api_key)
+
+
+def _non_negative_int(env: Mapping[str, str], name: str, default: int) -> int:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw, 10)
+    except ValueError:
+        raise ConfigError(f"{name} must be a whole number") from None
+    if value < 0:
+        raise ConfigError(f"{name} must not be negative")
+    return value
+
+
+def _optional_int(env: Mapping[str, str], name: str) -> int | None:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw, 10)
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer") from None
 
 
 def _required(env: Mapping[str, str], name: str) -> str:

@@ -97,6 +97,38 @@ class SonarrClient:
         """Mark a grab failed: Sonarr blocklists the release and re-searches."""
         self._request("POST", f"/history/failed/{history_id}")
 
+    def lookup_series(self, term: str) -> list[dict[str, Any]]:
+        """Search the metadata source, as the Add Series screen does."""
+        return self._get_list("/series/lookup", query=urlencode({"term": term}))
+
+    def list_root_folders(self) -> list[dict[str, Any]]:
+        return self._get_list("/rootfolder")
+
+    def list_quality_profiles(self) -> list[dict[str, Any]]:
+        return self._get_list("/qualityprofile")
+
+    def list_episode_history(self, episode_id: int) -> list[dict[str, Any]]:
+        """Newest-first history records for one episode, grabs and failures alike."""
+        query = urlencode(
+            {
+                "episodeId": episode_id,
+                "pageSize": 250,
+                "sortKey": "date",
+                "sortDirection": "descending",
+            }
+        )
+        payload = self._request("GET", "/history", query=query)
+        records = payload.get("records") if isinstance(payload, dict) else payload
+        if not isinstance(records, list):
+            raise ApiError(self.instance.name, "GET", "/history", 200, "expected records")
+        return [dict(item) for item in records]
+
+    def _get_list(self, path: str, *, query: str = "") -> list[dict[str, Any]]:
+        payload = self._request("GET", path, query=query)
+        if not isinstance(payload, list):
+            raise ApiError(self.instance.name, "GET", path, 200, "expected a JSON array")
+        return list(payload)
+
     def _list_for_series(self, path: str, series_id: int) -> list[dict[str, Any]]:
         query = urlencode({"seriesId": series_id})
         payload = self._request("GET", path, query=query)

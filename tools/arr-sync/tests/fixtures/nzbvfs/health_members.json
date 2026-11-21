@@ -1,0 +1,39 @@
+{
+  "_note": "Hand-written to design §3.3 (notes/nzbvfs-playability-audit-2026-11-21.md). Replace with a recording of GET /api/health/members once WI-4450 (A3) lands. Shape: a top-level object with tripped and members.",
+  "tripped": false,
+  "members": [
+    {
+      "path": "/tv/Severance/Season 01/Severance - S01E01.mkv",
+      "state": "unplayable",
+      "confirmed": true,
+      "checked_at": "2026-11-21T09:00:00Z",
+      "full_checked_at": "2026-11-21T09:00:00Z",
+      "clean_full_audits": 0,
+      "first_clean_at": null,
+      "segments_missing": 14,
+      "reason": "missing articles exceed PAR2 recovery"
+    },
+    {
+      "path": "/tv/Silo/Season 01/Silo - S01E01.mkv",
+      "state": "healthy",
+      "confirmed": false,
+      "checked_at": "2026-11-21T09:00:00Z",
+      "full_checked_at": "2026-11-20T04:00:00Z",
+      "clean_full_audits": 2,
+      "first_clean_at": "2026-11-13T04:00:00Z",
+      "segments_missing": 0,
+      "reason": ""
+    },
+    {
+      "path": "/tv/Foundation (2021)/Season 01/Foundation - S01E01.mkv",
+      "state": "degraded",
+      "confirmed": false,
+      "checked_at": "2026-11-21T09:00:00Z",
+      "full_checked_at": "2026-11-21T09:00:00Z",
+      "clean_full_audits": 0,
+      "first_clean_at": null,
+      "segments_missing": 3,
+      "reason": "damaged PAR2 blocks within recovery"
+    }
+  ]
+}
