@@ -144,8 +144,22 @@ below. All counters are per process and reset on restart.
 | `nzbvfs_cache_evictions_total` | counter | Segments evicted to stay inside the budget |
 | `nzbvfs_readahead_plans_total` | counter | Readahead windows planned |
 | `nzbvfs_readahead_segments_consumed_total` | counter | Planned readahead segments taken up and fetched |
+| `nzbvfs_prefetch_capacity` | gauge | Background readahead fetches allowed at once (`NZBVFS_PREFETCH_CONCURRENCY`) |
+| `nzbvfs_prefetch_queued` | gauge | Planned readahead fetches waiting, across all streams |
+| `nzbvfs_prefetch_in_flight` | gauge | Background readahead fetches running now |
+| `nzbvfs_prefetch_streams_waiting` | gauge | Streams with readahead queued; permits go round-robin between them |
+| `nzbvfs_prefetch_dropped_total` | counter | Planned readahead fetches dropped because their stream seeked away |
 
-The cache counters stay at zero when no cache is configured.
+The cache counters stay at zero when no cache is configured, and the
+prefetch gauges do too, since readahead runs only with a cache.
+
+`NZBVFS_PREFETCH_CONCURRENCY` (default 16) is one budget shared by every
+open stream. Each stream queues its own readahead and holds at most one
+place in line for the next permit, so N streams each get about 1/N of the
+budget and a stream reading alone gets all of it. `queued` divided by
+`streams_waiting` is the average backlog per stream; a stream that seeks
+drops its old backlog (`dropped_total`). FUSE reads themselves are served
+concurrently, up to 64 at once, and do not use this budget.
 
 ## Rollback
 

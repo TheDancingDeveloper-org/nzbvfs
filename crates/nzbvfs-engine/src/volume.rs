@@ -11,10 +11,9 @@ use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tokio::sync::Semaphore;
-
 use crate::error::{OpenError, ReadError, invalid};
 use crate::layout::{SegmentRef, VolumeLayout};
+use crate::prefetch::{Lane, PrefetchPool};
 use crate::recovery::{RepairFailure, RepairSession};
 use crate::source::{ByteSource, Decoded, MessageId, SizeHint};
 
@@ -48,8 +47,9 @@ const PREFETCH_TRACKED: usize = 4096;
 /// concurrently in the background. The source is single-flight, so the read
 /// that follows joins a fetch already in flight instead of repeating it.
 struct Prefetch {
-    /// Bounds background fetches engine-wide.
-    permits: Arc<Semaphore>,
+    /// This stream's queue in the engine-wide budget, which permits are
+    /// shared out of round-robin between streams (WI-4442).
+    lane: Lane,
     window: u64,
     expected: Option<u64>,
     /// Article indices already started in the current sequential run.
@@ -101,12 +101,12 @@ impl<S: ByteSource> Volume<S> {
         let _ = self.repair.set(session);
     }
 
-    /// Turn on background readahead, bounded by `permits`. Only worth it when
-    /// the source keeps what it fetches (the segment cache); without one the
-    /// prefetched bytes would be discarded.
-    pub fn attach_prefetch(&self, permits: Arc<Semaphore>) {
+    /// Turn on background readahead from the shared `pool`. Only worth it
+    /// when the source keeps what it fetches (the segment cache); without one
+    /// the prefetched bytes would be discarded.
+    pub fn attach_prefetch(&self, pool: &PrefetchPool) {
         let _ = self.prefetch.set(Mutex::new(Prefetch {
-            permits,
+            lane: pool.lane(),
             window: PREFETCH_MIN_BYTES,
             expected: None,
             started: HashSet::new(),
@@ -114,7 +114,8 @@ impl<S: ByteSource> Volume<S> {
     }
 
     /// Start background fetches for `[offset, end)` and the readahead window
-    /// past it. Never waits: a full semaphore queues the tasks.
+    /// past it. Never waits: the fetches queue in this stream's lane. A seek
+    /// drops what the lane still holds for the old position.
     fn start_prefetch(&self, offset: u64, end: u64) {
         let Some(prefetch) = self.prefetch.get() else {
             return;
@@ -128,6 +129,7 @@ impl<S: ByteSource> Volume<S> {
         } else {
             prefetch.window = PREFETCH_MIN_BYTES;
             prefetch.started.clear();
+            prefetch.lane.clear();
         }
         prefetch.expected = Some(end);
         let length = self.length().unwrap_or(0);
@@ -156,17 +158,7 @@ impl<S: ByteSource> Volume<S> {
                 continue;
             };
             let hint = SizeHint::encoded(segment.encoded_bytes);
-            let source = self.source.clone();
-            let permits = prefetch.permits.clone();
-            handle.spawn(async move {
-                let Ok(_permit) = permits.acquire_owned().await else {
-                    return;
-                };
-                nzbvfs_article::telemetry::global().readahead_segment_consumed();
-                // The result lands in the cache; a failure is retried, with
-                // repair, by the read that needs the article.
-                let _ = source.fetch(&id, hint).await;
-            });
+            prefetch.lane.push((id, hint), &self.source, &handle);
         }
         // A long sequential run must not grow the set without bound; losing
         // it only means a later read may start an already-cached fetch.
@@ -592,18 +584,21 @@ mod prefetch_tests {
         calls: AtomicUsize,
         in_flight: AtomicUsize,
         peak: AtomicUsize,
+        /// Message-ids in the order their fetches started.
+        log: Mutex<Vec<String>>,
     }
 
     impl ArticleSource for SlowSource {
         async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            self.log.lock().unwrap().push(id.as_str().to_string());
             let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(30)).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             let n: u64 = id
                 .as_str()
-                .trim_start_matches(['<', 'a'])
+                .trim_start_matches(|c: char| !c.is_ascii_digit())
                 .split('@')
                 .next()
                 .unwrap()
@@ -620,9 +615,15 @@ mod prefetch_tests {
     }
 
     fn volume(source: Arc<SlowSource>) -> Volume<SlowSource> {
+        named_volume(source, 'a')
+    }
+
+    /// A volume whose message-ids start with `tag`, so a shared source's log
+    /// says which volume each fetch served.
+    fn named_volume(source: Arc<SlowSource>, tag: char) -> Volume<SlowSource> {
         let segments = (0..ARTICLES)
             .map(|n| SegmentRef {
-                message_id: format!("<a{n}@prefetch.test>"),
+                message_id: format!("<{tag}{n}@prefetch.test>"),
                 number: n as u32 + 1,
                 encoded_bytes: ARTICLE,
             })
@@ -643,6 +644,19 @@ mod prefetch_tests {
         }
     }
 
+    /// Wait until the pool has nothing queued or running, and return its
+    /// final view.
+    async fn idle(pool: &PrefetchPool) -> crate::prefetch::PrefetchStats {
+        for _ in 0..400 {
+            let stats = pool.stats();
+            if stats.queued == 0 && stats.in_flight == 0 && stats.streams == 0 {
+                return stats;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        pool.stats()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn without_prefetch_a_read_fetches_only_its_article() {
         let source = Arc::new(SlowSource::default());
@@ -657,7 +671,7 @@ mod prefetch_tests {
     async fn a_read_starts_the_window_concurrently_and_within_the_bound() {
         let source = Arc::new(SlowSource::default());
         let volume = volume(source.clone());
-        volume.attach_prefetch(Arc::new(Semaphore::new(4)));
+        volume.attach_prefetch(&PrefetchPool::new(4));
         let mut buf = [0u8; 16];
         volume.read_at(0, &mut buf).await.unwrap();
         assert_eq!(buf, [0u8; 16]);
@@ -671,5 +685,92 @@ mod prefetch_tests {
         let peak = source.peak.load(Ordering::SeqCst);
         // Four prefetch permits plus the read's own fetch.
         assert!((2..=5).contains(&peak), "peak in flight = {peak}");
+    }
+
+    /// #42/WI-4442: eight streams share a budget of four. Stream `a` queues
+    /// its whole window first and the others read a moment later. Every
+    /// stream must make progress: none may wait for `a`'s window to drain.
+    /// Under the old single FIFO, the next fetches all went to `a`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn eight_streams_share_the_prefetch_budget_round_robin() {
+        let source = Arc::new(SlowSource::default());
+        let pool = PrefetchPool::new(4);
+        let tags = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+        let volumes: Vec<_> = tags
+            .iter()
+            .map(|tag| {
+                let volume = named_volume(source.clone(), *tag);
+                volume.attach_prefetch(&pool);
+                volume
+            })
+            .collect();
+        let mut buf = [0u8; 16];
+        for volume in &volumes {
+            volume.read_at(0, &mut buf).await.unwrap();
+        }
+        let mark = source.log.lock().unwrap().len();
+        let stats = pool.stats();
+        assert_eq!(stats.streams, tags.len() as u64, "{stats:?}");
+        settle(&source, tags.len() * ARTICLES).await;
+        let log = source.log.lock().unwrap().clone();
+        // The fetches started after every stream had read, in start order.
+        let next: Vec<&String> = log.iter().skip(mark).take(2 * tags.len()).collect();
+        eprintln!("prefetch order after all reads: {next:?}");
+        for tag in tags {
+            let share = next
+                .iter()
+                .filter(|id| id.starts_with(&format!("<{tag}")))
+                .count();
+            assert!(
+                share >= 1,
+                "stream {tag} got none of the next {} prefetch fetches: {next:?}",
+                next.len()
+            );
+        }
+        let idle = idle(&pool).await;
+        assert_eq!(
+            (idle.queued, idle.in_flight, idle.streams),
+            (0, 0, 0),
+            "{idle:?}"
+        );
+    }
+
+    /// Fairness costs a lone stream nothing: it still fills the budget.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lone_stream_uses_the_whole_budget() {
+        let source = Arc::new(SlowSource::default());
+        let volume = volume(source.clone());
+        volume.attach_prefetch(&PrefetchPool::new(4));
+        let mut buf = [0u8; 16];
+        volume.read_at(0, &mut buf).await.unwrap();
+        settle(&source, ARTICLES).await;
+        let peak = source.peak.load(Ordering::SeqCst);
+        assert!(peak >= 4, "peak in flight = {peak}");
+    }
+
+    /// A seek drops what the stream had queued for its old position, so the
+    /// budget goes to where it reads now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_seek_drops_the_old_windows_queue() {
+        let source = Arc::new(SlowSource::default());
+        let volume = volume(source.clone());
+        let pool = PrefetchPool::new(1);
+        volume.attach_prefetch(&pool);
+        let mut buf = [0u8; 16];
+        volume.read_at(0, &mut buf).await.unwrap();
+        let last = (ARTICLES as u64 - 1) * ARTICLE;
+        volume.read_at(last, &mut buf).await.unwrap();
+        assert_eq!(buf, [(ARTICLES - 1) as u8; 16]);
+        let stats = idle(&pool).await;
+        assert!(stats.dropped > 0, "{stats:?}");
+        assert!(
+            source.calls.load(Ordering::SeqCst) < 2 * ARTICLES,
+            "the old window was not fetched in full after the seek"
+        );
+        assert_eq!(
+            (stats.queued, stats.in_flight, stats.streams),
+            (0, 0, 0),
+            "{stats:?}"
+        );
     }
 }
