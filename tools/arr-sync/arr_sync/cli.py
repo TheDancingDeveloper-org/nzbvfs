@@ -13,12 +13,15 @@ from dataclasses import replace
 from . import __version__
 from .config import Config
 from .errors import ArrSyncError, ConfigError
+from .health import NzbvfsHealthClient
 from .http import Transport, UrllibTransport
 from .metrics import Metrics
 from .metrics_server import MetricsServer, Status
 from .ownership import PairSyncer
 from .radarr import run_radarr_cycle
 from .sonarr import SonarrClient
+from .state import SwapStore
+from .swap import SwapCycle, SwapResult
 
 LOGGER = logging.getLogger("arr_sync")
 
@@ -62,6 +65,7 @@ def run(
     metrics = Metrics()
     status = Status()
     server: MetricsServer | None = None
+    store: SwapStore | None = None
     if config.enable_radarr:
         try:
             run_radarr_cycle()
@@ -75,6 +79,11 @@ def run(
         LOGGER.info("metrics listening on :%s", server.port)
 
     try:
+        swapper: SwapCycle | None = None
+        if config.swap_to_disk:
+            # Off by default. Swaps are read in dry-run and written only with --apply.
+            store = SwapStore(config.state_path, writable=not config.dry_run)
+            swapper = _build_swap_cycle(config, transport_factory, metrics, store)
         syncer = PairSyncer(
             SonarrClient(
                 config.sonarr_disk,
@@ -99,6 +108,8 @@ def run(
             metrics.increment("cycles_total", pair="sonarr")
             try:
                 result = syncer.run_cycle()
+                if swapper is not None:
+                    _log_swaps(swapper.run_cycle())
             except ArrSyncError as error:
                 metrics.increment("cycle_errors_total", pair="sonarr")
                 status.record_failure(str(error))
@@ -121,8 +132,43 @@ def run(
                 LOGGER.info("stop requested")
                 return 0
     finally:
+        if store is not None:
+            store.close()
         if server is not None:
             server.stop()
+
+
+def _build_swap_cycle(
+    config: Config,
+    transport_factory: TransportFactory,
+    metrics: Metrics,
+    store: SwapStore,
+) -> SwapCycle:
+    if config.nzbvfs is None:
+        raise ConfigError("NZBVFS_URL and NZBVFS_API_KEY are required when swaps are on")
+    timeout = config.http_timeout_seconds
+    return SwapCycle(
+        disk=SonarrClient(config.sonarr_disk, transport=transport_factory(), timeout=timeout),
+        nzb=SonarrClient(config.sonarr_nzb, transport=transport_factory(), timeout=timeout),
+        health=NzbvfsHealthClient(config.nzbvfs, transport=transport_factory(), timeout=timeout),
+        store=store,
+        metrics=metrics,
+        apply=not config.dry_run,
+        max_swaps_per_day=config.max_swaps_per_day,
+        disk_root_folder=config.disk_root_folder,
+        disk_quality_profile_id=config.disk_quality_profile_id,
+        logger=LOGGER,
+    )
+
+
+def _log_swaps(result: SwapResult) -> None:
+    LOGGER.info(
+        "swap cycle started=%s completed=%s healed=%s tripped=%s",
+        result.started,
+        result.completed,
+        result.healed,
+        result.tripped,
+    )
 
 
 def _install_stop_handlers() -> threading.Event:

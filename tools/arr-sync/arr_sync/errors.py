@@ -24,3 +24,11 @@ class ApiError(ArrSyncError):
         self.body = body
         detail = " ".join(body.split())[:500]
         super().__init__(f"{instance}: {method} {path} returned HTTP {status}: {detail}")
+
+
+class HealthError(ArrSyncError):
+    """nzbvfs did not return a usable health snapshot. Nothing acts on it."""
+
+
+class SwapError(ArrSyncError):
+    """A swap step found the Sonarr state it cannot continue from."""
