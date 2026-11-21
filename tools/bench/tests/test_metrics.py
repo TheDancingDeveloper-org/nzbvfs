@@ -161,6 +161,23 @@ def test_t11_suspect_warm_uses_the_first_byte_only_without_cache_counters() -> N
     assert suspect(fast, None) is None  # no scrape configured
 
 
+def test_wi4446_a_35_style_scrape_sets_the_report_level_not_null() -> None:
+    """The report carries `level` (it was `metrics_level`, so a reader of `level` got null)."""
+    monitor = ApiMonitor("http://api", fetch=lambda url, timeout: (200, numbered(1000, 5, 5)))
+    before = monitor.scrape()
+    after = monitor.scrape()
+    summary = summarise_metrics(
+        before,
+        after,
+        [],
+        stream_bytes=1000,
+        level=monitor.level,
+        warnings=list(monitor.warnings),
+    )
+    assert summary["level"] == "fetch+cache"
+    assert "metrics_level" not in summary
+
+
 class _FakeApi:
     """Serves /health as ok, and /metrics with a request count that grows with each scrape."""
 
@@ -222,7 +239,7 @@ def test_t11_a_run_scrapes_before_during_and_after_into_the_report(tmp_path: Pat
     assert report["health"]["after"]["gate_ok"] is True
     assert report["health"]["warnings"] == []
     metrics = report["metrics"]
-    assert metrics["metrics_level"] == "sab+repair"
+    assert metrics["level"] == "sab+repair"
     assert metrics["before"]["nzbvfs_sab_requests_total"] == 1
     assert metrics["after"]["nzbvfs_sab_requests_total"] > 1
     assert metrics["delta"]["nzbvfs_sab_requests_total"] > 0
@@ -266,7 +283,7 @@ def test_t11_a_run_whose_api_is_down_still_completes(tmp_path: Path) -> None:
         readers[0].close()
     assert outcome.exit_code == 0
     assert outcome.report["metrics"]["before"] is None
-    assert outcome.report["metrics"]["metrics_level"] == "none"
+    assert outcome.report["metrics"]["level"] == "none"
     assert any("unreachable" in w for w in outcome.report["metrics"]["warnings"])
     # No cache counters: the TTFB rule decides, so the flag is a real boolean, not null.
     assert isinstance(outcome.report["streams"][0]["suspect_warm"], bool)
