@@ -6,6 +6,7 @@ use atlas::nntp::{BackgroundBody, BackgroundRead, NntpError, Pool, says_absent};
 use crate::error::ArticleError;
 use crate::metrics::{ArticleMetrics, Metrics};
 use crate::miss::MissCache;
+use crate::telemetry::ProviderOutcome;
 use crate::yenc::{Decoded, decode_article};
 
 /// An advisory description of the article the caller expects. The NZB's
@@ -177,6 +178,24 @@ fn article_body(raw: &[u8]) -> &[u8] {
 
 impl crate::ArticleSource for AtlasArticleSource {
     async fn fetch(&self, id: &crate::MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+        let telemetry = crate::telemetry::global();
+        let _inflight = telemetry.fetch_started();
+        let started = std::time::Instant::now();
+        let result = self.fetch_inner(id, hint).await;
+        match &result {
+            Ok(decoded) => telemetry.fetch_succeeded(decoded.data.len() as u64, started.elapsed()),
+            Err(_) => telemetry.fetch_failed(started.elapsed()),
+        }
+        result
+    }
+}
+
+impl AtlasArticleSource {
+    async fn fetch_inner(
+        &self,
+        id: &crate::MessageId,
+        hint: SizeHint,
+    ) -> Result<Decoded, ArticleError> {
         self.metrics.inc_fetch();
 
         if self.servers.is_empty() {
@@ -205,7 +224,14 @@ impl crate::ArticleSource for AtlasArticleSource {
                 self.metrics.inc_retry();
             }
 
-            match self.attempt(server, id, max_body).await {
+            let attempt = self.attempt(server, id, max_body).await;
+            let outcome = match &attempt {
+                Attempt::Decoded(_) => ProviderOutcome::Ok,
+                Attempt::Missing => ProviderOutcome::Missing,
+                Attempt::Failed(_) => ProviderOutcome::Failed,
+            };
+            crate::telemetry::global().provider_attempt(&server.label, outcome);
+            match attempt {
                 Attempt::Decoded(decoded) => {
                     if any_failure {
                         self.metrics.inc_failover();

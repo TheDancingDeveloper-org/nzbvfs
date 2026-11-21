@@ -125,9 +125,27 @@ kubectl -n personal-arr exec deploy/sonarr-nzb -- \
 docker exec -u abc plex ls /mnt/nzbvfs
 ```
 
-`/metrics` reports repair and SAB counters; see the N11 section of the design
-for what each repair counter means. Article-fetch and cache counters are not
-exposed yet (#35).
+`/metrics` is served on the SAB API listener and reports Prometheus text:
+SAB request counters, the repair counters (see the N11 section of the design
+for what each one means), and the article-fetch, cache and readahead counters
+below. All counters are per process and reset on restart.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `nzbvfs_articles_requested_total` | counter | Article fetches requested from the providers |
+| `nzbvfs_articles_fetched_total` | counter | Fetches that returned decoded bytes |
+| `nzbvfs_articles_failed_total` | counter | Fetches that ended in an error |
+| `nzbvfs_fetch_bytes_total` | counter | Decoded article bytes fetched |
+| `nzbvfs_fetch_latency_seconds` | histogram | Time to fetch one article, across providers |
+| `nzbvfs_fetches_in_flight` | gauge | Article fetches running now |
+| `nzbvfs_provider_fetches_total{provider,outcome}` | counter | Attempts per provider; `outcome` is `ok`, `missing` or `failed` |
+| `nzbvfs_cache_hits_total` | counter | Segment reads served from the cache |
+| `nzbvfs_cache_misses_total` | counter | Segment reads the cache could not serve |
+| `nzbvfs_cache_evictions_total` | counter | Segments evicted to stay inside the budget |
+| `nzbvfs_readahead_plans_total` | counter | Readahead windows planned |
+| `nzbvfs_readahead_segments_consumed_total` | counter | Planned readahead segments taken up and fetched |
+
+The cache counters stay at zero when no cache is configured.
 
 ## Rollback
 

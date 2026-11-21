@@ -526,6 +526,7 @@ impl Shared {
                 }
             }
             self.evictions.fetch_add(1, Ordering::Relaxed);
+            nzbvfs_article::telemetry::global().cache_eviction();
             self.evicted_bytes.fetch_add(len, Ordering::Relaxed);
         }
     }

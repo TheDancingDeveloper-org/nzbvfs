@@ -1043,6 +1043,27 @@ async fn health_reports_pool_mount_and_cache_and_metrics_count() {
             "{name} type"
         );
     }
+    // The article-fetch, cache and readahead families share the listener.
+    for (name, kind) in [
+        ("nzbvfs_articles_requested_total", "counter"),
+        ("nzbvfs_articles_fetched_total", "counter"),
+        ("nzbvfs_articles_failed_total", "counter"),
+        ("nzbvfs_fetch_bytes_total", "counter"),
+        ("nzbvfs_fetch_latency_seconds", "histogram"),
+        ("nzbvfs_cache_hits_total", "counter"),
+        ("nzbvfs_cache_misses_total", "counter"),
+        ("nzbvfs_cache_evictions_total", "counter"),
+        ("nzbvfs_fetches_in_flight", "gauge"),
+        ("nzbvfs_readahead_plans_total", "counter"),
+        ("nzbvfs_readahead_segments_consumed_total", "counter"),
+        ("nzbvfs_provider_fetches_total", "counter"),
+    ] {
+        assert!(text.contains(&format!("# HELP {name} ")), "{name} help");
+        assert!(
+            text.contains(&format!("# TYPE {name} {kind}")),
+            "{name} type"
+        );
+    }
     let requests = text
         .lines()
         .find(|line| line.starts_with("nzbvfs_sab_requests_total "))

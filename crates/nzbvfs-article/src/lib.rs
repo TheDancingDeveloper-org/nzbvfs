@@ -12,6 +12,7 @@ mod error;
 mod metrics;
 mod miss;
 mod repair;
+pub mod telemetry;
 mod yenc;
 
 pub use atlas::{AtlasArticleSource, SizeHint, SourceConfig};
