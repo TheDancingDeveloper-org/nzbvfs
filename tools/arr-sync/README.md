@@ -56,6 +56,47 @@ repository.
 | `ARR_SYNC_ENABLE_RADARR` | `false` | Build the Radarr pair; ownership lands in N12 |
 | `RADARR_DISK_URL` / `RADARR_DISK_API_KEY` | when enabled | Radarr disk instance |
 | `RADARR_NZB_URL` / `RADARR_NZB_API_KEY` | when enabled | Radarr nzb instance |
+| `ARR_SYNC_SWAP_TO_DISK` | `false` | Swap confirmed unplayable episodes from Usenet to disk (see below) |
+| `NZBVFS_URL` / `NZBVFS_API_KEY` | when swaps are on | nzbvfs base URL and API key, for `GET /api/health/members` |
+| `ARR_SYNC_STATE` | `arr-sync-state.sqlite` | sqlite file holding swaps in progress, locks and daily counts |
+| `ARR_SYNC_MAX_SWAPS_PER_DAY` | `20` | Disk swaps started per UTC day |
+| `ARR_SYNC_DISK_ROOT_FOLDER` | first root folder on sonarr-disk | Root folder for a series added to sonarr-disk |
+| `ARR_SYNC_DISK_QUALITY_PROFILE_ID` | first quality profile on sonarr-disk | Profile for a series added to sonarr-disk |
+
+## Swapping an unplayable episode to disk
+
+Off by default. With `ARR_SYNC_SWAP_TO_DISK=true`, each cycle reads nzbvfs
+health (`/api/health/members`). The read fails closed: a response without a
+boolean `tripped` or without a `members` list is an error, and no swap acts.
+If nzbvfs reports `tripped`, nothing acts that cycle.
+
+For a confirmed `unplayable` title, the episode on sonarr-nzb moves through
+these recorded steps:
+
+1. **Re-grab.** The grab is marked failed in sonarr-nzb, so Sonarr blocklists
+   the release and searches again.
+2. **Wait up to 48 hours** for a new nzb file whose sample audit is `healthy`
+   and was checked after the re-grab. A healthy replacement ends the swap with
+   outcome `healed`, and nothing touches disk.
+3. **Disk.** On expiry the series is added to sonarr-disk unmonitored if it is
+   absent, the episode is monitored there, unmonitored in sonarr-nzb, and a
+   search runs on disk. The nzb entry stays visible until the disk file is
+   imported.
+4. **Finish.** When the disk file is imported, the nzb file is deleted and the
+   episode is locked for 30 days (outcome `swapped`).
+
+Each step is written to the state file before the next one runs. A restart
+resumes at the recorded step, and a step repeats safely: it checks Sonarr first
+and does nothing it already did. A Sonarr or health error stops the rest of
+the cycle and is recorded on the swap as `last_error`.
+
+Dry-run (the default) reads everything and writes nothing: no Sonarr write, and
+no state file is created.
+
+Once a disk swap has started, the daily cap (`ARR_SYNC_MAX_SWAPS_PER_DAY`) is
+checked; over the cap, the swap waits and is retried next cycle.
+
+Not yet covered: moving a disk episode back to Usenet (WI-4453).
 
 ## Running
 
