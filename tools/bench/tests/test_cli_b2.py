@@ -124,7 +124,7 @@ def test_an_unreachable_api_is_a_warning_and_the_run_passes(tmp_path: Path) -> N
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["health"]["before"]["reachable"] is False
     assert report["health"]["warnings"]
-    assert report["metrics"]["metrics_level"] == "none"
+    assert report["metrics"]["level"] == "none"
     assert report["metrics"]["amplification"] is None
     assert report["metrics"]["warnings"]
 

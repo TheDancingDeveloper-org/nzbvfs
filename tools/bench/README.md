@@ -57,7 +57,9 @@ the flag wins.
 
 Discovery walks `library/` and `complete/` under the mount for `.mkv`, `.mp4`,
 `.m4v` and `.avi` files of at least 200 MB, skipping names containing `sample` (and
-`sample` directories). Each release directory keeps only its largest file. The walk
+`sample` directories). Under `library/` each episode file is its own release, so a
+season folder with 15 episodes gives 15 candidates (WI-4446). Under `complete/` each
+release directory keeps only its largest file. The walk
 is cached in `<out>/catalogue.json` for that mount; a cached catalogue is trusted
 until `--refresh`, so a release imported since then is found only after a refresh.
 An empty walk is not cached. The order is a seeded hash of each path, so the same
@@ -86,6 +88,11 @@ next release. An explicit `--files` entry with no room exits 2.
 `plan` prints each stream's bitrate, source, start offset, window and room left,
 then the total reserved window in GB as an estimate.
 
+`ledger show|backup|prune|reset --out <dir>` inspects and resets the ledger. Every
+change backs `ledger.json` up first to `ledger.json.bak-<UTC stamp>`, and a write
+refuses while a run holds the lock. `reset --file PATH` forgets one file only. The
+full procedure is in [`docs/bench.md`](../../docs/bench.md).
+
 ## /health and /metrics (§3.5)
 
 Before the run, `/health` must answer `status: ok`, `mount.mounted: true` and
@@ -94,11 +101,11 @@ is a warning and the run goes on. `/metrics` is read before the streams start, e
 `--metrics-interval`, and after they stop. The report records:
 
 - `health`: `before`, `after` and `warnings`.
-- `metrics`: `metrics_level`, `before`, `after`, `delta` (the change in every
+- `metrics`: `level`, `before`, `after`, `delta` (the change in every
   `_total` counter), `timeline`, `cache_hit_ratio` (warning over 10 %),
   `amplification` (fetched bytes over the streams' bytes) and `warnings`.
 
-`metrics_level` is `sab+repair` on today's API (SAB and repair counters only), or
+`level` is `sab+repair` on today's API (SAB and repair counters only), or
 `fetch+cache` once #35 adds fetch and cache counters, or `none` if neither is seen.
 Without cache counters, a stream whose first byte is under 50 ms is flagged
 `suspect_warm`. The fetch and cache counter names the scrape reads are not verified

@@ -171,7 +171,7 @@ def summarise_metrics(
     fetched = delta.get(FETCH_BYTES)
     amplification = fetched / stream_bytes if fetched is not None and stream_bytes > 0 else None
     return {
-        "metrics_level": level,
+        "level": level,
         "before": before,
         "after": after,
         "delta": delta,

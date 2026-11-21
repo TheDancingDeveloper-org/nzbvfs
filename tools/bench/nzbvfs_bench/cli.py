@@ -4,6 +4,7 @@ Commands:
   run   pick the releases, reserve their cold ranges, play the streams, write the report
   plan  print what a run would read (bitrate, offset, room left, GB estimate); writes nothing
   list  print the release catalogue (walking the mount only when it is not cached)
+  ledger  show, back up, prune or reset the cold-offset ledger (see docs/bench.md)
 
 Exit codes: 0 pass, 1 an underrun or a failed stream, 2 configuration error (a bad value, an
 unreadable file, a /health refusal, too few releases, a busy ledger), 3 aborted (deadline,
@@ -38,7 +39,7 @@ from nzbvfs_bench.discover import (
     resolve_bitrate,
     seeded_order,
 )
-from nzbvfs_bench.ledger import Ledger, ledger_lock, window_bytes
+from nzbvfs_bench.ledger import Ledger, backup_ledger, ledger_lock, window_bytes
 from nzbvfs_bench.metrics import DEFAULT_API, ApiMonitor
 from nzbvfs_bench.player import SEEK_KINDS, PlayConfig
 from nzbvfs_bench.reader import FileReader, Reader
@@ -243,6 +244,27 @@ def build_parser() -> argparse.ArgumentParser:
     catalogue.add_argument("--mount", default=_env("MOUNT", "/mnt/nzbvfs"))
     catalogue.add_argument("--out", default=_env("OUT", "nzbvfs-bench-out"))
     catalogue.add_argument("--refresh", action="store_true")
+
+    ledger = commands.add_parser(
+        "ledger", help="show, back up, prune or reset the cold-offset ledger (WI-4446)"
+    )
+    ledger_actions = ledger.add_subparsers(dest="ledger_action", required=True)
+    for action, help_text in (
+        ("show", "print what the ledger holds; writes nothing"),
+        ("backup", "copy ledger.json aside as ledger.json.bak-<UTC stamp>"),
+        ("prune", "drop files that are no longer on disk (backs up first)"),
+        ("reset", "back up, then forget reserved and read ranges (all, or --file)"),
+    ):
+        action_parser = ledger_actions.add_parser(action, help=help_text)
+        action_parser.add_argument("--out", default=_env("OUT", "nzbvfs-bench-out"))
+        if action == "reset":
+            action_parser.add_argument(
+                "--file",
+                action="append",
+                dest="files",
+                metavar="PATH",
+                help="forget only this file's ranges (repeatable); default: every file",
+            )
     return parser
 
 
@@ -363,7 +385,10 @@ def prepare(args: argparse.Namespace, *, commit: bool, probe: Probe = probe_ffpr
         reservation = ledger.reserve(path, size, window_bytes(args.duration, bitrate), rng, run_id)
         if reservation is None:
             if args.files:
-                raise ConfigError(f"no cold range left in the ledger for {path}")
+                raise ConfigError(
+                    f"no cold range left in the ledger for {path}; "
+                    f"`ledger reset --out {out_dir}` backs it up and starts again"
+                )
             continue  # no room left in this file: fall to the next candidate
         picks.append(
             Pick(
@@ -379,7 +404,8 @@ def prepare(args: argparse.Namespace, *, commit: bool, probe: Probe = probe_ffpr
         )
     if len(picks) < streams:
         raise DiscoveryError(
-            f"only {len(picks)} of {streams} releases have a cold range left in the ledger"
+            f"only {len(picks)} of {streams} releases have a cold range left in the ledger; "
+            f"`ledger show --out {out_dir}` shows the room, `ledger reset` backs it up and resets"
         )
     if discovery is not None:
         discovery["selected"] = len(picks)
@@ -593,10 +619,78 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ledger(args: argparse.Namespace) -> int:
+    """`ledger show|backup|prune|reset`. Every change backs the ledger up first (WI-4446).
+
+    The write actions take the ledger lock, so they refuse while a run holds it.
+    """
+    out_dir = Path(args.out)
+    path = out_dir / LEDGER_NAME
+    action = args.ledger_action
+    try:
+        if action == "show":
+            if not path.is_file():
+                print(f"no ledger at {path}: no cold range has been reserved yet")
+                return 0
+            ledger = Ledger.load(path)
+            summary = ledger.summary()
+            print(f"ledger {path}")
+            print(
+                f"  files {summary['files']}  reserved windows {summary['reserved']} "
+                f"({summary['reserved_bytes'] / 1e9:.2f} GB)  read ranges {summary['read']} "
+                f"({summary['read_bytes'] / 1e9:.2f} GB)"
+            )
+            return 0
+        with ledger_lock(out_dir / LOCK_NAME):
+            if not path.is_file():
+                print(f"no ledger at {path}; nothing to {action}")
+                return 0
+            # backup and a full reset copy or replace the raw file, so they also work on a
+            # ledger that no longer parses: that is the case the reset is for.
+            if action == "backup":
+                print(f"backed up {path} to {backup_ledger(path)}")
+                return 0
+            if action == "prune":
+                ledger = Ledger.load(path)
+                missing = [name for name in ledger.files() if not os.path.isfile(name)]
+                if not missing:
+                    print("nothing to prune: every file in the ledger is on disk")
+                    return 0
+                backup = backup_ledger(path)
+                dropped = ledger.prune(lambda name, _size: os.path.isfile(name))
+                ledger.save()
+                print(f"backed up {path} to {backup}")
+                print(f"pruned {len(dropped)} file(s) no longer on disk")
+                return 0
+            # reset
+            if args.files:  # one file needs a readable ledger
+                ledger = Ledger.load(path)
+                backup = backup_ledger(path)
+                dropped = 0
+                for name in args.files:
+                    if ledger.drop(name):
+                        dropped += 1
+                    else:
+                        print(f"not in the ledger: {name}")
+                ledger.save()
+                print(f"backed up {path} to {backup}")
+                print(f"reset {dropped} file(s); the next run starts cold ranges again")
+                return 0
+            backup = backup_ledger(path)
+            Ledger(path).save()  # an empty ledger replaces the old one, readable or not
+            print(f"backed up {path} to {backup}")
+            print("reset the ledger; the next run starts cold ranges again")
+            return 0
+    except ValueError as exc:
+        return _config_error(exc)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "run":
         return _cmd_run(args)
+    if args.command == "ledger":
+        return _cmd_ledger(args)
     if args.command == "plan":
         return _cmd_plan(args)
     return _cmd_list(args)

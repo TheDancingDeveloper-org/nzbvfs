@@ -63,6 +63,27 @@ def test_t8_scan_keeps_the_largest_file_per_release_and_skips_the_rest(tmp_path:
     }
 
 
+def test_wi4446_every_episode_in_a_season_folder_is_its_own_release(tmp_path: Path) -> None:
+    mount = tmp_path / "mnt"
+    season = mount / "library" / "Show" / "Season 01"
+    episodes = [sparse(season / f"Show.S01E{n:02d}.mkv", BIG + n) for n in range(1, 16)]
+    # Each episode is its own release: all 15 are candidates, not the largest one.
+    found = scan(mount)
+    assert sorted(c.path for c in found) == sorted(episodes)
+    assert len(found) == 15
+    assert {c.release for c in found} == {f"Show.S01E{n:02d}" for n in range(1, 16)}
+
+
+def test_wi4446_complete_still_keeps_only_the_largest_file_per_directory(tmp_path: Path) -> None:
+    mount = tmp_path / "mnt"
+    release = mount / "complete" / "tv" / "Season.Pack"
+    sparse(release / "ep1.mkv", BIG + 1)
+    sparse(release / "ep2.mkv", BIG + 2)
+    sparse(mount / "complete" / "tv" / "Other" / "only.mkv", BIG + 3)
+    found = {(c.release, Path(c.path).name) for c in scan(mount)}
+    assert found == {("Season.Pack", "ep2.mkv"), ("Other", "only.mkv")}
+
+
 def test_t8_a_missing_mount_is_a_discovery_error(tmp_path: Path) -> None:
     with pytest.raises(DiscoveryError):
         scan(tmp_path / "nowhere")
