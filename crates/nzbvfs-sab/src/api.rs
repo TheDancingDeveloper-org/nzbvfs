@@ -7,16 +7,17 @@
 //! table, so a restart keeps every job SAB had.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nzbvfs_catalog::{Catalog, Member, NewMember, State};
 use nzbvfs_engine::{ByteSource, Engine, RepairState};
 use nzbvfs_nzb::Nzb;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 use crate::http::{Handler, Request, Response};
 use crate::{http, multipart, xml};
@@ -133,6 +134,25 @@ struct Counters {
     bytes_served: AtomicU64,
 }
 
+/// How long `/health` waits for the mount stat before it calls the mount
+/// unhealthy. A live mount answers in microseconds.
+const MOUNT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The slot holding the one mount probe that may be outstanding. A probe
+/// that never returns (a hung FUSE session) keeps the slot, so later
+/// `/health` calls wait on it instead of parking another thread.
+type ProbeSlot = Arc<Mutex<Option<watch::Receiver<Option<bool>>>>>;
+
+/// The mount check `/health` runs: whether the path is a live mount.
+pub type MountProbe = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// Stats the mount path; the default is a directory stat.
+fn stat_is_dir(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|metadata| metadata.is_dir())
+        .unwrap_or(false)
+}
+
 struct Inner<S: ByteSource> {
     config: SabConfig,
     catalog: Catalog,
@@ -140,6 +160,8 @@ struct Inner<S: ByteSource> {
     paused: AtomicBool,
     history_update: AtomicI64,
     cache_probe: OnceLock<Arc<dyn Fn() -> CacheHealth + Send + Sync>>,
+    mount_probe: OnceLock<MountProbe>,
+    mount_slot: ProbeSlot,
     counters: Counters,
 }
 
@@ -167,6 +189,8 @@ impl<S: ByteSource + 'static> SabService<S> {
                 paused: AtomicBool::new(false),
                 history_update: AtomicI64::new(1),
                 cache_probe: OnceLock::new(),
+                mount_probe: OnceLock::new(),
+                mount_slot: Arc::new(Mutex::new(None)),
                 counters: Counters::default(),
             }),
         }
@@ -178,6 +202,13 @@ impl<S: ByteSource + 'static> SabService<S> {
         self
     }
 
+    /// Replace the mount check `/health` runs (a directory stat by default).
+    /// Lets a test block the probe the way a hung FUSE session would.
+    pub fn with_mount_probe(self, probe: MountProbe) -> Self {
+        let _ = self.inner.mount_probe.set(probe);
+        self
+    }
+
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
         http::serve(listener, self).await
     }
@@ -185,7 +216,7 @@ impl<S: ByteSource + 'static> SabService<S> {
     async fn dispatch(&self, request: &Request) -> Response {
         self.inner.counters.requests.fetch_add(1, Ordering::Relaxed);
         let response = if request.path == "/health" {
-            self.health()
+            self.health().await
         } else if request.path == "/metrics" {
             self.metrics()
         } else {
@@ -841,10 +872,56 @@ impl<S: ByteSource + 'static> SabService<S> {
 
     // ------------------------------------------------------------ health/metrics
 
-    fn health(&self) -> Response {
-        let mounted = std::fs::metadata(&self.inner.config.mount_path)
-            .map(|metadata| metadata.is_dir())
-            .unwrap_or(false);
+    /// Whether the mount answers a stat within `MOUNT_PROBE_TIMEOUT`.
+    ///
+    /// The stat runs on the blocking pool, so a hung FUSE session parks a
+    /// blocking thread, not a tokio worker. At most one probe is outstanding:
+    /// while one is still stuck, callers wait on that probe and never start
+    /// another. A timeout or a panicked probe reads as not mounted.
+    async fn mount_is_live(&self) -> bool {
+        let mut rx = {
+            let mut slot = self
+                .inner
+                .mount_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match slot.as_ref() {
+                Some(outstanding) => outstanding.clone(),
+                None => {
+                    let probe = self
+                        .inner
+                        .mount_probe
+                        .get()
+                        .cloned()
+                        .unwrap_or_else(|| Arc::new(stat_is_dir));
+                    let path = self.inner.config.mount_path.clone();
+                    let (done, rx) = watch::channel(None);
+                    *slot = Some(rx.clone());
+                    let owner = Arc::clone(&self.inner.mount_slot);
+                    drop(tokio::task::spawn_blocking(move || {
+                        let live =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe(&path)))
+                                .unwrap_or(false);
+                        owner
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        done.send_replace(Some(live));
+                    }));
+                    rx
+                }
+            }
+        };
+        match tokio::time::timeout(MOUNT_PROBE_TIMEOUT, rx.wait_for(|result| result.is_some()))
+            .await
+        {
+            Ok(Ok(result)) => matches!(*result, Some(true)),
+            _ => false,
+        }
+    }
+
+    async fn health(&self) -> Response {
+        let mounted = self.mount_is_live().await;
         let cache = self
             .inner
             .cache_probe
