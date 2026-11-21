@@ -144,6 +144,7 @@ impl<S: ByteSource> Volume<S> {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        nzbvfs_article::telemetry::global().readahead_plan();
         for index in first..=last {
             if !prefetch.started.insert(index) {
                 continue;
@@ -161,6 +162,7 @@ impl<S: ByteSource> Volume<S> {
                 let Ok(_permit) = permits.acquire_owned().await else {
                     return;
                 };
+                nzbvfs_article::telemetry::global().readahead_segment_consumed();
                 // The result lands in the cache; a failure is retried, with
                 // repair, by the read that needs the article.
                 let _ = source.fetch(&id, hint).await;

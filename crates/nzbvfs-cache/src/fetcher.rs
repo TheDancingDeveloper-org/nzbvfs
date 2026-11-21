@@ -75,14 +75,17 @@ impl<S: ArticleSource> Fetcher<S> {
     pub async fn get(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
         if let Some(decoded) = self.hot_get(id) {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            nzbvfs_article::telemetry::global().cache_hit();
             return Ok(decoded);
         }
         if let Some(decoded) = self.cache.get(id) {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            nzbvfs_article::telemetry::global().cache_hit();
             self.hot_put(id, &decoded);
             return Ok(decoded);
         }
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        nzbvfs_article::telemetry::global().cache_miss();
 
         let gate = self.gate(id);
         let _guard = gate.lock().await;
@@ -90,6 +93,7 @@ impl<S: ArticleSource> Fetcher<S> {
         // Another caller may have completed the fetch while this one waited.
         if let Some(decoded) = self.hot_get(id).or_else(|| self.cache.get(id)) {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            nzbvfs_article::telemetry::global().cache_hit();
             self.hot_put(id, &decoded);
             return Ok(decoded);
         }

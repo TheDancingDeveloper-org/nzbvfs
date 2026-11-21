@@ -1006,6 +1006,7 @@ impl<S: ByteSource + 'static> SabService<S> {
             repair.deadline_exceeded,
             repair.too_large,
         );
+        let body = body + &nzbvfs_article::telemetry::render();
         Response::new(200, "text/plain; version=0.0.4", body)
     }
 
