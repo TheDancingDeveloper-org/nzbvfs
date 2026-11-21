@@ -131,10 +131,28 @@ impl Lane {
     }
 }
 
+/// A closed volume's lane stops taking turns from live streams: what it
+/// still holds is dropped, and its feeder exits at its next look.
+impl Drop for Lane {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// Start the lane's fetches one permit at a time, until it is empty.
 async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, source: Arc<S>) {
     let counters = pool.counters.clone();
     loop {
+        // An empty lane leaves at once rather than taking a turn in the
+        // permit queue for nothing.
+        {
+            let mut state = lock(&state);
+            if state.jobs.is_empty() {
+                state.feeding = false;
+                counters.streams.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+        }
         // Wait for the permit first and take the job after, so a seek that
         // cleared the lane meanwhile spends nothing. The semaphore is never
         // closed; if it were, the lane would simply stop.

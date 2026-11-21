@@ -627,7 +627,16 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.handles.remove(&fh);
+        if let Some(Handle::Member(closed)) = self.handles.remove(&fh) {
+            // Members of one release can share volumes, so the release's
+            // readahead stops only once no open handle reads any of it.
+            let still_read = self.handles.values().any(|handle| {
+                matches!(handle, Handle::Member(open) if open.release_id == closed.release_id)
+            });
+            if !still_read {
+                closed.member.stop_prefetch();
+            }
+        }
         reply.ok();
     }
 
