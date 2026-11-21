@@ -64,6 +64,8 @@ impl<S: ByteSource> Member<S> {
         if offset >= self.layout.size {
             return Ok(0);
         }
+        // A stream is reading: the playability auditor pauses for a while.
+        crate::audit::READ_ACTIVITY.touch(crate::audit::now_millis());
         let want = (self.layout.size - offset).min(buf.len() as u64);
         let want = usize::try_from(want).map_err(|_| ReadError::OutOfRange {
             offset,
