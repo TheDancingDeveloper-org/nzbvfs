@@ -1006,6 +1006,7 @@ impl<S: ByteSource + 'static> SabService<S> {
             repair.deadline_exceeded,
             repair.too_large,
         );
+        let body = body + &prefetch_metrics(self.inner.engine.prefetch_stats());
         let body = body + &nzbvfs_article::telemetry::render();
         Response::new(200, "text/plain; version=0.0.4", body)
     }
@@ -1281,6 +1282,52 @@ fn derive_release_name(nzb: &Nzb) -> String {
         })
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "release".into())
+}
+
+/// The readahead budget as Prometheus gauges (WI-4442). `queued` over
+/// `streams` is the backlog each waiting stream holds; with the round-robin
+/// budget no stream waits behind another's whole window. All zero when
+/// prefetch is off.
+fn prefetch_metrics(stats: Option<nzbvfs_engine::PrefetchStats>) -> String {
+    let stats = stats.unwrap_or_default();
+    let mut out = String::new();
+    for (name, kind, help, value) in [
+        (
+            "nzbvfs_prefetch_capacity",
+            "gauge",
+            "Background readahead fetches allowed in flight engine-wide.",
+            stats.capacity,
+        ),
+        (
+            "nzbvfs_prefetch_queued",
+            "gauge",
+            "Planned readahead fetches waiting, across all streams.",
+            stats.queued,
+        ),
+        (
+            "nzbvfs_prefetch_in_flight",
+            "gauge",
+            "Background readahead fetches running now.",
+            stats.in_flight,
+        ),
+        (
+            "nzbvfs_prefetch_streams_waiting",
+            "gauge",
+            "Streams with readahead queued, served round-robin.",
+            stats.streams,
+        ),
+        (
+            "nzbvfs_prefetch_dropped_total",
+            "counter",
+            "Planned readahead fetches dropped because their stream seeked away.",
+            stats.dropped,
+        ),
+    ] {
+        out.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

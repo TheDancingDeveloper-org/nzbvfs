@@ -18,6 +18,7 @@ mod error;
 mod layout;
 mod member;
 mod open;
+mod prefetch;
 mod rar5_crypt;
 mod rar_layout;
 mod recovery;
@@ -36,6 +37,7 @@ pub use layout::{
     nzb_password,
 };
 pub use member::Member;
+pub use prefetch::PrefetchStats;
 pub use recovery::{
     NullRepairSink, ParityFileLayout, ParityLayout, RepairFailure, RepairPolicy, RepairSession,
     RepairState, RepairStatus,
