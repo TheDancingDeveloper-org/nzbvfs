@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use atlas::config::UsenetServer;
 use bytes::Bytes;
 use nzbvfs_article::{
-    ArticleError, ArticleSource, AtlasArticleSource, Decoded, MessageId, SizeHint,
+    ArticleError, ArticleSource, AtlasArticleSource, Decoded, MessageId, Presence, SizeHint,
 };
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_fixture::fixture::{FixtureKind, FixtureOptions, generate};
@@ -70,6 +70,10 @@ impl ArticleSource for GatedSource {
         self.started.send(()).expect("test is listening");
         self.release.notified().await;
         Ok(segment(0, 0x5a, self.len))
+    }
+
+    async fn exists(&self, _id: &MessageId) -> Presence {
+        Presence::Present
     }
 }
 
