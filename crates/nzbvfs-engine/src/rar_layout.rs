@@ -725,6 +725,63 @@ pub(crate) async fn expected_end<S: ByteSource>(
     Err(invalid("archive has too many blocks before its end"))
 }
 
+/// The most zero padding accepted after a volume's end-of-archive block.
+pub(crate) const MAX_ZERO_PADDING: u64 = 64 * 1024;
+
+/// Accept the bytes in `[expected_end, length)` only when they are a bounded
+/// run of zeros.
+///
+/// Some release tools pad each volume with 0x00 to a round size (100,000,000
+/// or 100 MiB) after the end-of-archive block, so the headers imply a shorter
+/// volume than the yEnc extents (WI-4440). The padding is read, never
+/// assumed: a non-zero byte, a run above [`MAX_ZERO_PADDING`], or an
+/// `expected_end` past the volume end is still a size mismatch, so a
+/// truncated or otherwise oversized volume is refused. Member offsets and
+/// lengths come from the file header and are unaffected.
+pub(crate) async fn check_zero_padding<S: ByteSource>(
+    volume: &Volume<S>,
+    expected_end: u64,
+    length: u64,
+) -> Result<(), OpenError> {
+    if expected_end >= length {
+        return Err(mismatch(
+            expected_end,
+            length,
+            format!(
+                "RAR volume {:?} has no trailing padding to check",
+                volume.name
+            ),
+        ));
+    }
+    let padding = length - expected_end;
+    if padding > MAX_ZERO_PADDING {
+        return Err(mismatch(
+            expected_end,
+            length,
+            format!(
+                "RAR volume {:?} has {padding} bytes after its end block, above the {MAX_ZERO_PADDING}-byte padding cap",
+                volume.name
+            ),
+        ));
+    }
+    let mut tail = vec![0u8; usize::try_from(padding).unwrap_or(0)];
+    volume
+        .read_at(expected_end, &mut tail)
+        .await
+        .map_err(OpenError::from)?;
+    if tail.iter().any(|byte| *byte != 0) {
+        return Err(mismatch(
+            expected_end,
+            length,
+            format!(
+                "RAR volume {:?} has non-zero bytes after its end block",
+                volume.name
+            ),
+        ));
+    }
+    Ok(())
+}
+
 enum Walk {
     /// The end-of-archive block, with the absolute offset just past it.
     End(u64),

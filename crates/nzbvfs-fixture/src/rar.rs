@@ -46,6 +46,16 @@ fn rar5_block(block_type: u64, block_flags: u64, data_size: Option<u64>, body: &
     out
 }
 
+/// Zero-pad every volume to `size` bytes, as release tools that write round
+/// volume sizes do after the end-of-archive block. Panics if a volume is
+/// already longer than `size`.
+pub fn zero_pad_volumes(volumes: &mut [Vec<u8>], size: usize) {
+    for volume in volumes {
+        assert!(volume.len() <= size, "volume is longer than the pad size");
+        volume.resize(size, 0);
+    }
+}
+
 /// Split `data` into `volumes` stored RAR5 volumes named `partN.rar`.
 pub fn rar5_volumes(member_name: &str, data: &[u8], volumes: usize) -> Vec<Vec<u8>> {
     assert!(volumes > 0, "a RAR5 set needs at least one volume");
