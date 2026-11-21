@@ -25,6 +25,7 @@ def build_syncer(
     apply: bool,
     metrics: Metrics | None = None,
     logger: logging.Logger | None = None,
+    probes: frozenset[int] = frozenset(),
 ) -> PairSyncer:
     return PairSyncer(
         SonarrClient(config.sonarr_disk, transport=transport, timeout=5),
@@ -33,5 +34,6 @@ def build_syncer(
         tag_disk=config.tag_disk,
         tag_nzb=config.tag_nzb,
         apply=apply,
+        probes=probes,
         logger=logger,
     )

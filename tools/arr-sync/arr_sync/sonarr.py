@@ -51,6 +51,59 @@ class SonarrClient:
         query = urlencode({"deleteFiles": "true" if delete_files else "false"})
         self._request("DELETE", f"/series/{series_id}", query=query)
 
+    def add_series(self, series: dict[str, Any]) -> dict[str, Any]:
+        """Add a series from a lookup result, unmonitored and with no search.
+
+        The caller monitors the one episode it needs. ``addOptions`` is sent
+        because Sonarr v4 rejects an add without it.
+        """
+        body = dict(series)
+        body["monitored"] = False
+        body["addOptions"] = {
+            "monitor": "none",
+            "searchForMissingEpisodes": False,
+            "searchForCutoffUnmetEpisodes": False,
+        }
+        payload = self._request("POST", "/series", body=body)
+        return dict(payload)
+
+    def list_episodes(self, series_id: int) -> list[dict[str, Any]]:
+        return self._list_for_series("/episode", series_id)
+
+    def list_episode_files(self, series_id: int) -> list[dict[str, Any]]:
+        return self._list_for_series("/episodefile", series_id)
+
+    def set_episode_monitored(self, episode: dict[str, Any], monitored: bool) -> dict[str, Any]:
+        """PUT the whole episode resource with ``monitored`` changed."""
+        episode_id = episode["id"]
+        body = dict(episode)
+        body["monitored"] = monitored
+        payload = self._request("PUT", f"/episode/{episode_id}", body=body)
+        return dict(payload)
+
+    def delete_episode_file(self, file_id: int) -> None:
+        self._request("DELETE", f"/episodefile/{file_id}")
+
+    def search_episodes(self, episode_ids: list[int]) -> dict[str, Any]:
+        """Queue an EpisodeSearch command for the given episode ids."""
+        payload = self._request(
+            "POST",
+            "/command",
+            body={"name": "EpisodeSearch", "episodeIds": [int(item) for item in episode_ids]},
+        )
+        return dict(payload)
+
+    def mark_grab_failed(self, history_id: int) -> None:
+        """Mark a grab failed: Sonarr blocklists the release and re-searches."""
+        self._request("POST", f"/history/failed/{history_id}")
+
+    def _list_for_series(self, path: str, series_id: int) -> list[dict[str, Any]]:
+        query = urlencode({"seriesId": series_id})
+        payload = self._request("GET", path, query=query)
+        if not isinstance(payload, list):
+            raise ApiError(self.instance.name, "GET", path, 200, "expected a JSON array")
+        return list(payload)
+
     def _request(
         self,
         method: str,
