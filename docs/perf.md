@@ -100,3 +100,53 @@ byte is cold. The live nzbvfs shared the provider pool during the runs.
   container is representative.
 - A 2160p stream needs ~2.5 MB/s; 32 gives ~8× headroom on cold reads.
 - One sample per row, one file, one source.
+
+## Baseline 2026-11-21: Plex-free multi-stream bench
+
+Harness `tools/bench` run as a k3s Job (`indexarr/ops apps/nzbvfs-bench`) on
+Node B, reading the live FUSE mount. Each step: N simulated players, 600 s,
+seed 42, seek none (last step: scrub, 2–3 seeks per stream), each stream paced
+at its file's ffprobe bitrate and kept 30 s ahead; pass = zero underruns.
+Reads are cold: a seeded offset ledger keeps every run off ranges read before
+(it was reset once, before r12, after the 4 GiB cache had cycled several
+times). Files are distinct episodes (Slow Horses, The Expanse), 2160p.
+
+### Before the concurrency fix (nzbvfs `sha-cdbaec26654c`)
+
+| Streams | Result | Per stream | Underruns / stalled | TTFB | Aggregate |
+| --- | --- | --- | --- | --- | --- |
+| 1 | pass | 1.92 MB/s | 0 | 27.2 s | 1.92 MB/s |
+| 4 | **all fail** | 0.36–0.45 MB/s | 47–86 / 277–452 s | 12.6–14.8 s | ≈1.5 MB/s |
+
+Total throughput fell as streams were added: FUSE requests were served one
+at a time and one prefetch pool was shared unfairly (WI-4442).
+
+### After the concurrency fix (nzbvfs `sha-0fad455d6d88`, WI-4442)
+
+Concurrent FUSE reads through a bounded pool, round-robin prefetch per
+stream, readahead runs that survive out-of-order reads.
+
+| Step | Streams | Pass | Aggregate | Read p99 | Notes |
+| --- | --- | --- | --- | --- | --- |
+| r1 | 1 | 1/1 | 0.87 MB/s | 0.31 s | TTFB 0.93 s (was 27 s) |
+| r4 | 4 | 4/4 | 5.74 MB/s | 0.99 s | 2 × 0.9 MB/s + 2 × 1.9 MB/s streams |
+| r8 | 8 | 7/8 | 8.63 MB/s | 1.87 s | the one 2.5 MB/s stream stalled 58 s |
+| r12 | 12 | 5/12 | 10.54 MB/s | 3.40 s | all five 2.67 MB/s streams stalled ~380 s |
+| r12s | 12 (scrub) | 3/12 | 11.28 MB/s | 5.41 s | high-bitrate streams stalled 314–343 s |
+
+No failed articles at any step; Usenet amplification 0.93–1.15; cache hit
+ratio 0.76–0.87.
+
+### What limits 12 streams now
+
+- **A host-wide ceiling of ≈10.5–11.3 MB/s.** It matches the prefetch cap:
+  16 concurrent fetches × ≈0.74 MB per article ÷ ≈1.1 s per article
+  ≈ 10.7 MB/s. The A3 sweep above (16 → 64: 8.9 → 31.4 MB/s for one stream)
+  points the same way.
+- **Equal shares, not bitrate shares.** Round-robin gives each stream the same
+  number of fetches, so at 12 streams every stream gets ≈0.9–1.0 MB/s: enough
+  for the ~0.8 MB/s episodes, starving the ~2.7 MB/s ones.
+- 12 × 2160p at ~2.5 MB/s needs ≈30 MB/s aggregate.
+
+Next: raise `NZBVFS_PREFETCH_CONCURRENCY` (A3 suggests 64), weight the
+prefetch budget by each stream's read rate, and re-run the ramp.
