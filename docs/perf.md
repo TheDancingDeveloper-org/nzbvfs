@@ -150,3 +150,26 @@ ratio 0.76–0.87.
 
 Next: raise `NZBVFS_PREFETCH_CONCURRENCY` (A3 suggests 64), weight the
 prefetch budget by each stream's read rate, and re-run the ramp.
+
+### After prefetch 64 (ops #731, WI-4443)
+
+Same image as the previous table (`sha-0fad455d6d88`), with
+`NZBVFS_PREFETCH_CONCURRENCY` raised from 16 to 64 (provider pool
+100/100/50/45 connections). Same harness, 600 s per step, seed 42; Slow
+Horses episodes first (7 at ~0.8 MB/s, 5 high-bitrate at ~2.7 MB/s). The cold
+ledger was reset before p4 and before p12, each time after the 4 GiB cache had
+cycled several times.
+
+| Step | Streams | Pass | Aggregate | Read p99 | Articles failed | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| p4 | 4 | 4/4 | 3.65 MB/s | 0.36 s | 0 | low-bitrate files only |
+| p8 | 8 | **8/8** | 8.93 MB/s | 0.82 s | 14 | the 2.77 MB/s stream now holds (was a 58 s stall) |
+| p12 | 12 | **11/12** | **20.04 MB/s** | 0.55 s | 303 | one 2.9 s stall; all five ~2.7 MB/s streams held |
+| p12s | 12 (scrub) | 10/12 | 22.14 MB/s | 1.99 s | 216 | stalls of 14.6 s and 6.0 s; seek recovery mostly 1–6 s, worst 11 s |
+
+- Raising the cap removed the ≈11 MB/s ceiling: aggregate roughly doubled and
+  every high-bitrate stream kept up, without bitrate-weighted sharing.
+- The remaining stalls are short and coincide with article fetch failures,
+  which appear only at 12 streams (0–14 at ≤8 streams, 216–303 at 12).
+- Not tested: backward seeks. `--seek back` (≈30 s rewind, cache path) was not
+  run; a cold rewind beyond the cache is WI-4444.
