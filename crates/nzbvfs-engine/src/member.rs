@@ -40,6 +40,17 @@ impl<S: ByteSource> Member<S> {
         &self.layout
     }
 
+    /// Drop the readahead this member's volumes still have queued, when the
+    /// last handle reading it closes. Players and *arr apps open, probe and
+    /// close often; without this a closed member's queue keeps taking
+    /// round-robin turns from live streams (WI-4442). Reads still work and
+    /// start a fresh run.
+    pub fn stop_prefetch(&self) {
+        for volume in &self.volumes {
+            volume.stop_prefetch();
+        }
+    }
+
     /// Read up to `buf.len()` bytes at `offset`, stopping at the member end.
     ///
     /// The mapping is flat: chunk `n` starts where chunk `n-1` ended, and a

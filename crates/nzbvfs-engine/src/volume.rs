@@ -41,6 +41,38 @@ pub const PREFETCH_MIN_BYTES: u64 = 4 * 1024 * 1024;
 pub const PREFETCH_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Started indices remembered per volume before the set is reset.
 const PREFETCH_TRACKED: usize = 4096;
+/// Read runs tracked per volume: concurrent readers of one member (two
+/// players, a scanner and a player) each keep their own run.
+const PREFETCH_RUNS: usize = 4;
+/// How far behind a run's furthest read a read may land and still belong to
+/// the run. FUSE reads are served concurrently, so one stream's in-flight
+/// readahead requests reach the engine in any order (WI-4442).
+const PREFETCH_BEHIND_BYTES: u64 = PREFETCH_MAX_BYTES;
+
+/// One reader's sequential run through a volume.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    /// Where the run began; nothing before it belongs to the run.
+    start: u64,
+    /// The furthest read end seen in the run.
+    expected: u64,
+    window: u64,
+    /// When the run was last read, in `Prefetch::tick` units.
+    used: u64,
+}
+
+impl Run {
+    /// A read at `offset` continues this run: it lands between the run's
+    /// start (at most `PREFETCH_BEHIND_BYTES` behind its furthest read) and
+    /// the end of its readahead window. Only a read outside that is a seek.
+    fn covers(&self, offset: u64) -> bool {
+        let low = self
+            .start
+            .max(self.expected.saturating_sub(PREFETCH_BEHIND_BYTES));
+        let high = self.expected.saturating_add(self.window);
+        low <= offset && offset <= high
+    }
+}
 
 /// Readahead for one volume (#32). Articles are fetched one at a time by the
 /// read path; this starts the ones a read covers, and a window past it,
@@ -50,10 +82,21 @@ struct Prefetch {
     /// This stream's queue in the engine-wide budget, which permits are
     /// shared out of round-robin between streams (WI-4442).
     lane: Lane,
-    window: u64,
-    expected: Option<u64>,
-    /// Article indices already started in the current sequential run.
+    /// Live runs, at most `PREFETCH_RUNS`; the least recently read is
+    /// replaced first.
+    runs: Vec<Run>,
+    tick: u64,
+    /// Article indices already started in the current runs.
     started: HashSet<usize>,
+}
+
+impl Prefetch {
+    /// Drop the queue and forget every run: the readers have gone.
+    fn stop(&mut self) {
+        self.lane.clear();
+        self.runs.clear();
+        self.started.clear();
+    }
 }
 
 pub(crate) struct Volume<S: ByteSource> {
@@ -107,15 +150,31 @@ impl<S: ByteSource> Volume<S> {
     pub fn attach_prefetch(&self, pool: &PrefetchPool) {
         let _ = self.prefetch.set(Mutex::new(Prefetch {
             lane: pool.lane(),
-            window: PREFETCH_MIN_BYTES,
-            expected: None,
+            runs: Vec::new(),
+            tick: 0,
             started: HashSet::new(),
         }));
     }
 
+    /// Drop this volume's queued readahead and its runs, when no open handle
+    /// reads it any more. The volume stays usable; the next read starts a
+    /// new run.
+    pub fn stop_prefetch(&self) {
+        if let Some(prefetch) = self.prefetch.get()
+            && let Ok(mut prefetch) = prefetch.lock()
+        {
+            prefetch.stop();
+        }
+    }
+
     /// Start background fetches for `[offset, end)` and the readahead window
-    /// past it. Never waits: the fetches queue in this stream's lane. A seek
-    /// drops what the lane still holds for the old position.
+    /// past it. Never waits: the fetches queue in this stream's lane.
+    ///
+    /// A read inside a live run continues it, in whatever order concurrent
+    /// reads arrive; one that advances the run grows its window. A read
+    /// outside every run starts a new one: a seek, or another reader. That
+    /// drops what the lane still holds, and the runs that remain re-plan
+    /// their windows on their next read.
     fn start_prefetch(&self, offset: u64, end: u64) {
         let Some(prefetch) = self.prefetch.get() else {
             return;
@@ -123,20 +182,41 @@ impl<S: ByteSource> Volume<S> {
         let Ok(mut prefetch) = prefetch.lock() else {
             return;
         };
-        let sequential = prefetch.expected == Some(offset);
-        if sequential {
-            prefetch.window = prefetch.window.saturating_mul(2).min(PREFETCH_MAX_BYTES);
-        } else {
-            prefetch.window = PREFETCH_MIN_BYTES;
-            prefetch.started.clear();
-            prefetch.lane.clear();
-        }
-        prefetch.expected = Some(end);
+        prefetch.tick += 1;
+        let tick = prefetch.tick;
+        let plan_end = match prefetch.runs.iter_mut().find(|run| run.covers(offset)) {
+            Some(run) => {
+                if end > run.expected {
+                    run.window = run.window.saturating_mul(2).min(PREFETCH_MAX_BYTES);
+                    run.expected = end;
+                }
+                run.used = tick;
+                run.expected.saturating_add(run.window)
+            }
+            None => {
+                prefetch.started.clear();
+                prefetch.lane.clear();
+                if prefetch.runs.len() >= PREFETCH_RUNS
+                    && let Some(oldest) = prefetch
+                        .runs
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, run)| run.used)
+                        .map(|(at, _)| at)
+                {
+                    prefetch.runs.swap_remove(oldest);
+                }
+                prefetch.runs.push(Run {
+                    start: offset,
+                    expected: end,
+                    window: PREFETCH_MIN_BYTES,
+                    used: tick,
+                });
+                end.saturating_add(PREFETCH_MIN_BYTES)
+            }
+        };
         let length = self.length().unwrap_or(0);
-        let last_byte = end
-            .saturating_add(prefetch.window)
-            .min(length)
-            .saturating_sub(1);
+        let last_byte = plan_end.min(length).saturating_sub(1);
         let (Ok(first), Ok(last)) = (self.index_for(offset), self.index_for(last_byte)) else {
             return;
         };
@@ -621,7 +701,12 @@ mod prefetch_tests {
     /// A volume whose message-ids start with `tag`, so a shared source's log
     /// says which volume each fetch served.
     fn named_volume(source: Arc<SlowSource>, tag: char) -> Volume<SlowSource> {
-        let segments = (0..ARTICLES)
+        sized_volume(source, tag, ARTICLES)
+    }
+
+    /// A volume of `articles` articles, tagged like [`named_volume`].
+    fn sized_volume(source: Arc<SlowSource>, tag: char, articles: usize) -> Volume<SlowSource> {
+        let segments = (0..articles)
             .map(|n| SegmentRef {
                 message_id: format!("<{tag}{n}@prefetch.test>"),
                 number: n as u32 + 1,
@@ -629,7 +714,7 @@ mod prefetch_tests {
             })
             .collect();
         let volume = Volume::new("v".into(), segments, source).unwrap();
-        volume.set_length(ARTICLES as u64 * ARTICLE).unwrap();
+        volume.set_length(articles as u64 * ARTICLE).unwrap();
         volume
     }
 
@@ -748,29 +833,144 @@ mod prefetch_tests {
         assert!(peak >= 4, "peak in flight = {peak}");
     }
 
-    /// A seek drops what the stream had queued for its old position, so the
-    /// budget goes to where it reads now.
+    fn runs(volume: &Volume<SlowSource>) -> Vec<Run> {
+        volume.prefetch.get().unwrap().lock().unwrap().runs.clone()
+    }
+
+    /// WI-4442 review: with FUSE reads served concurrently, one stream's
+    /// in-flight readahead requests reach the engine out of order. They
+    /// continue the stream's run: the window keeps growing and nothing
+    /// queued is dropped. Exact-offset matching took each one for a seek.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_seek_drops_the_old_windows_queue() {
+    async fn out_of_order_reads_continue_the_run() {
         let source = Arc::new(SlowSource::default());
-        let volume = volume(source.clone());
+        let volume = sized_volume(source, 'a', 200);
+        let pool = PrefetchPool::new(2);
+        volume.attach_prefetch(&pool);
+        let at = |n: u64| n * ARTICLE;
+        let mut buf = [0u8; 16];
+        volume.read_at(at(0), &mut buf).await.unwrap();
+        // Three reads in flight at once, plus two that arrive reversed.
+        let (mut x, mut y, mut z) = ([0u8; 16], [0u8; 16], [0u8; 16]);
+        let (rx, ry, rz) = tokio::join!(
+            volume.read_at(at(3), &mut x),
+            volume.read_at(at(1), &mut y),
+            volume.read_at(at(2), &mut z),
+        );
+        rx.unwrap();
+        ry.unwrap();
+        rz.unwrap();
+        assert_eq!((x[0], y[0], z[0]), (3, 1, 2));
+        volume.read_at(at(5), &mut buf).await.unwrap();
+        volume.read_at(at(4), &mut buf).await.unwrap();
+
+        let stats = pool.stats();
+        assert_eq!(stats.dropped, 0, "nothing queued was dropped: {stats:?}");
+        let runs = runs(&volume);
+        assert_eq!(runs.len(), 1, "one run: {runs:?}");
+        assert!(
+            runs[0].window > PREFETCH_MIN_BYTES,
+            "the window grew: {runs:?}"
+        );
+    }
+
+    /// Two readers of one member each keep their own run, so they do not
+    /// reset each other's window or drop each other's queue on every read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_readers_of_one_volume_keep_their_own_runs() {
+        let source = Arc::new(SlowSource::default());
+        let volume = sized_volume(source, 'a', 200);
+        let pool = PrefetchPool::new(2);
+        volume.attach_prefetch(&pool);
+        let mut buf = [0u8; 16];
+        // Reader `b` is far outside reader `a`'s window (150 articles of
+        // 64 KiB is past 4 MiB); its first read is a new run.
+        volume.read_at(0, &mut buf).await.unwrap();
+        volume.read_at(150 * ARTICLE, &mut buf).await.unwrap();
+        let after_join = pool.stats().dropped;
+        for n in 1..6u64 {
+            volume.read_at(n * ARTICLE, &mut buf).await.unwrap();
+            assert_eq!(buf[0], n as u8);
+            volume.read_at((150 + n) * ARTICLE, &mut buf).await.unwrap();
+            assert_eq!(buf[0], (150 + n) as u8);
+        }
+        let stats = pool.stats();
+        assert_eq!(
+            stats.dropped, after_join,
+            "alternating readers dropped nothing more: {stats:?}"
+        );
+        let runs = runs(&volume);
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!(
+            runs.iter().all(|run| run.window > PREFETCH_MIN_BYTES),
+            "both windows grew: {runs:?}"
+        );
+    }
+
+    /// A seek outside every run is still a seek: a new run with the minimum
+    /// window, and the lane's stale backlog dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_outside_every_run_starts_a_new_one() {
+        let source = Arc::new(SlowSource::default());
+        let volume = sized_volume(source, 'a', 200);
         let pool = PrefetchPool::new(1);
         volume.attach_prefetch(&pool);
         let mut buf = [0u8; 16];
         volume.read_at(0, &mut buf).await.unwrap();
-        let last = (ARTICLES as u64 - 1) * ARTICLE;
-        volume.read_at(last, &mut buf).await.unwrap();
-        assert_eq!(buf, [(ARTICLES - 1) as u8; 16]);
+        volume.read_at(ARTICLE, &mut buf).await.unwrap();
+        volume.read_at(180 * ARTICLE, &mut buf).await.unwrap();
+        assert!(pool.stats().dropped > 0, "{:?}", pool.stats());
+        let runs = runs(&volume);
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        let newest = runs.iter().max_by_key(|run| run.used).unwrap();
+        assert_eq!(newest.start, 180 * ARTICLE);
+        assert_eq!(newest.window, PREFETCH_MIN_BYTES);
         let stats = idle(&pool).await;
-        assert!(stats.dropped > 0, "{stats:?}");
-        assert!(
-            source.calls.load(Ordering::SeqCst) < 2 * ARTICLES,
-            "the old window was not fetched in full after the seek"
-        );
         assert_eq!(
             (stats.queued, stats.in_flight, stats.streams),
             (0, 0, 0),
             "{stats:?}"
         );
+    }
+
+    /// A closed volume's lane stops taking budget turns: its queue is
+    /// dropped and its feeder leaves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_volume_leaves_the_budget() {
+        let source = Arc::new(SlowSource::default());
+        let pool = PrefetchPool::new(1);
+        {
+            let volume = volume(source.clone());
+            volume.attach_prefetch(&pool);
+            let mut buf = [0u8; 16];
+            volume.read_at(0, &mut buf).await.unwrap();
+            assert!(pool.stats().queued > 0, "{:?}", pool.stats());
+        }
+        let stats = idle(&pool).await;
+        assert_eq!((stats.queued, stats.streams), (0, 0), "{stats:?}");
+        assert!(stats.dropped > 0, "{stats:?}");
+        assert!(
+            source.calls.load(Ordering::SeqCst) < ARTICLES,
+            "the dropped queue was not fetched"
+        );
+    }
+
+    /// `stop_prefetch`, called when the last handle closes, drops the queue
+    /// and the runs; the volume still reads and starts afresh.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop_prefetch_drops_queue_and_runs() {
+        let source = Arc::new(SlowSource::default());
+        let volume = volume(source);
+        let pool = PrefetchPool::new(1);
+        volume.attach_prefetch(&pool);
+        let mut buf = [0u8; 16];
+        volume.read_at(0, &mut buf).await.unwrap();
+        volume.stop_prefetch();
+        assert!(runs(&volume).is_empty());
+        let stats = idle(&pool).await;
+        assert_eq!((stats.queued, stats.streams), (0, 0), "{stats:?}");
+        volume.read_at(ARTICLE, &mut buf).await.unwrap();
+        assert_eq!(buf[0], 1);
+        assert_eq!(runs(&volume).len(), 1);
     }
 }
