@@ -1,9 +1,10 @@
 """Release discovery, the catalogue cache and the bitrate probe (design section 3.3).
 
 Discovery walks ``library/`` and ``complete/`` under the mount for video files of at least
-200 MB, skipping anything named like a sample. Each release directory keeps only its largest
-file. The walk is cached in ``catalogue.json`` under the output directory, so a run does not
-walk a large tree again; ``--refresh`` walks it again.
+200 MB, skipping anything named like a sample. Under ``library/`` each episode file is its
+own release; under ``complete/`` each release directory keeps only its largest file. The
+walk is cached in ``catalogue.json`` under the output directory, so a run does not walk a
+large tree again; ``--refresh`` walks it again.
 
 The bitrate comes from ffprobe (``format=bit_rate``, 60 s timeout) when ``auto`` is set and
 ffprobe answers, else from the fixed flag. The source is reported per stream.
@@ -25,6 +26,7 @@ from typing import Any
 MIN_RELEASE_BYTES = 200 * 10**6
 VIDEO_SUFFIXES = frozenset({".mkv", ".mp4", ".m4v", ".avi"})
 ROOTS = ("library", "complete")
+LIBRARY_ROOT = "library"
 CATALOGUE_SCHEMA = "nzbvfs-bench/catalogue"
 CATALOGUE_SCHEMA_VERSION = 1
 PROBE_TIMEOUT_S = 60.0
@@ -61,17 +63,24 @@ def is_video(name: str) -> bool:
 
 
 def scan(mount: Path) -> list[Candidate]:
-    """Walk the mount and keep the largest eligible file of each release directory."""
+    """Walk the mount and collect the eligible video files.
+
+    Under ``library/`` every episode file is its own release, so a season folder holding
+    many episodes gives many candidates (WI-4446). Under ``complete/`` a release directory
+    keeps only its largest file. The label is the file stem under ``library/`` and the
+    directory name under ``complete/``.
+    """
     if not mount.is_dir():
         raise DiscoveryError(f"mount {mount} is not a directory")
+    found: list[Candidate] = []
     best: dict[str, Candidate] = {}
     for root_name in ROOTS:
         root = mount / root_name
         if not root.is_dir():
             continue
+        per_directory = root_name != LIBRARY_ROOT
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [name for name in dirnames if not is_sample(name)]
-            release = os.path.basename(dirpath)
             for name in filenames:
                 if not is_video(name):
                     continue
@@ -82,11 +91,16 @@ def scan(mount: Path) -> list[Candidate]:
                     continue
                 if size < MIN_RELEASE_BYTES:
                     continue
-                candidate = Candidate(path=full, size=size, release=release)
-                current = best.get(release)
+                if not per_directory:
+                    stem = os.path.splitext(name)[0]
+                    found.append(Candidate(path=full, size=size, release=stem))
+                    continue
+                candidate = Candidate(path=full, size=size, release=os.path.basename(dirpath))
+                current = best.get(dirpath)
                 if current is None or (size, full) > (current.size, current.path):
-                    best[release] = candidate
-    return sorted(best.values(), key=lambda candidate: candidate.path)
+                    best[dirpath] = candidate
+    found.extend(best.values())
+    return sorted(found, key=lambda candidate: candidate.path)
 
 
 def load_catalogue(cache: Path, mount: Path, *, refresh: bool = False) -> Catalogue:

@@ -16,7 +16,7 @@ import json
 import math
 import os
 import random
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -186,6 +186,41 @@ class Ledger:
         self._entry(path, size).spans.append(Span(start, start + length, run_id))
         return Reservation(start=start, length=length, cut=length < window)
 
+    def files(self) -> list[str]:
+        return sorted(self._files)
+
+    def summary(self) -> dict[str, Any]:
+        """Counts for `ledger show`: files, reserved windows, read ranges and bytes reserved."""
+        entries = list(self._files.values())
+        return {
+            "files": len(entries),
+            "reserved": sum(len(entry.spans) for entry in entries),
+            "read": sum(len(entry.reads) for entry in entries),
+            "reserved_bytes": sum(s.end - s.start for e in entries for s in e.spans),
+            "read_bytes": sum(s.end - s.start for e in entries for s in e.reads),
+        }
+
+    def drop(self, path: str) -> bool:
+        """Forget every reservation and read range of one file. True when it had any."""
+        return self._files.pop(path, None) is not None
+
+    def prune(self, keep: Callable[[str, int], bool]) -> list[str]:
+        """Drop the files `keep(path, size)` rejects, such as ones gone from the mount.
+
+        Returns the dropped paths, sorted. A file whose size changed is not pruned here: its
+        saved ranges are already ignored by `spans`, `_taken` and `_entry`.
+        """
+        dropped = sorted(name for name, entry in self._files.items() if not keep(name, entry.size))
+        for name in dropped:
+            del self._files[name]
+        return dropped
+
+    def clear(self) -> int:
+        """Forget every file. Returns how many files were dropped."""
+        count = len(self._files)
+        self._files = {}
+        return count
+
     def record_reads(
         self,
         path: str,
@@ -228,6 +263,24 @@ class Ledger:
         temporary = self.path.with_name(self.path.name + ".tmp")
         temporary.write_text(json.dumps(body, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(temporary, self.path)
+
+
+def backup_ledger(path: Path, now: datetime | None = None) -> Path:
+    """Copy the ledger to ``<name>.bak-<UTC stamp>`` beside it and return that path.
+
+    A ledger that does not exist has nothing to back up: that is a LedgerError, so a reset
+    never claims to have saved something it did not.
+    """
+    if not path.is_file():
+        raise LedgerError(f"no ledger at {path}; nothing to back up")
+    stamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
+    target = path.with_name(f"{path.name}.bak-{stamp}")
+    if target.exists():
+        raise LedgerError(f"{target} already exists; try again in a second")
+    temporary = target.with_name(target.name + ".tmp")
+    temporary.write_bytes(path.read_bytes())
+    os.replace(temporary, target)
+    return target
 
 
 @contextmanager
