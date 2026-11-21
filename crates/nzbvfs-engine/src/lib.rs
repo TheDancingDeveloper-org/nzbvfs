@@ -12,6 +12,7 @@
 //! guessed at; a file whose chunks, archive headers and yEnc
 //! extents disagree is refused with [`OpenError::SizeMismatch`].
 
+pub mod audit;
 mod classify;
 mod engine;
 mod error;

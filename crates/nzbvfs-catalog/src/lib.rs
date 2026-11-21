@@ -17,6 +17,7 @@
 
 mod catalog;
 mod error;
+mod health;
 mod migrate;
 mod model;
 mod path;
