@@ -1,6 +1,7 @@
 """Report v1: report.json, the summary table and the delimited JSON block (design section 3.7).
 
-Discovery, health and metrics are owned by B2 and are written as null here.
+Discovery, health and metrics are null when the run did not discover or scrape anything (for
+example, a run with --files and --api "").
 """
 
 from __future__ import annotations
@@ -44,7 +45,14 @@ def build_report(
     config: dict[str, Any],
     environment: dict[str, Any],
     results: Sequence[StreamResult],
+    bitrate_sources: Sequence[str] | None = None,
+    discovery: dict[str, Any] | None = None,
+    health: dict[str, Any] | None = None,
+    metrics: dict[str, Any] | None = None,
+    metrics_level: str | None = None,
 ) -> dict[str, Any]:
+    """`metrics_level` None means no API scrape was configured, so the TTFB cold check is off."""
+    sources = list(bitrate_sources) if bitrate_sources is not None else None
     return {
         "schema": SCHEMA,
         "schema_version": SCHEMA_VERSION,
@@ -59,21 +67,46 @@ def build_report(
         },
         "config": config,
         "environment": environment,
-        "discovery": None,
-        "health": None,
-        "metrics": None,
+        "discovery": discovery,
+        "health": health,
+        "metrics": metrics,
         "aggregate": aggregate(results),
-        "streams": [stream_record(index, result) for index, result in enumerate(results)],
+        "streams": [
+            stream_record(
+                index,
+                result,
+                bitrate_source=sources[index] if sources is not None else "flag",
+                metrics_level=metrics_level,
+            )
+            for index, result in enumerate(results)
+        ],
     }
 
 
-def stream_record(index: int, result: StreamResult) -> dict[str, Any]:
+WARM_TTFB_S = 0.05
+CACHE_LEVEL = "fetch+cache"
+
+
+def _suspect_warm(result: StreamResult, metrics_level: str | None) -> bool | None:
+    """Without cache counters a first byte under 50 ms suggests the read was served warm."""
+    if metrics_level is None or metrics_level == CACHE_LEVEL:
+        return None
+    return result.ttfb_s is not None and result.ttfb_s < WARM_TTFB_S
+
+
+def stream_record(
+    index: int,
+    result: StreamResult,
+    *,
+    bitrate_source: str = "flag",
+    metrics_level: str | None = None,
+) -> dict[str, Any]:
     return {
         "index": index,
         "file": result.path,
         "file_size": result.file_size,
         "bitrate_bps": result.bitrate_bps,
-        "bitrate_source": "flag",
+        "bitrate_source": bitrate_source,
         "start_offset": result.start_offset,
         "elapsed_s": result.elapsed_s,
         "ttfb_s": result.ttfb_s,
@@ -99,7 +132,7 @@ def stream_record(index: int, result: StreamResult) -> dict[str, Any]:
             for seek in result.seeks
         ],
         "errors": dict(sorted(result.errors.items())),
-        "suspect_warm": None,
+        "suspect_warm": _suspect_warm(result, metrics_level),
         "verdict": result.verdict,
         "failure": result.failure,
         "aborted": result.aborted,

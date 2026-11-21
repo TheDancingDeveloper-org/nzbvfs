@@ -95,6 +95,8 @@ def test_one_stream_end_to_end_passes_and_prints_the_report(
             str(tmp_path / "mnt"),
             "--out",
             str(tmp_path / "out"),
+            "--api",
+            "",
         ]
     )
     assert code == 0

@@ -5,26 +5,42 @@ per file, the way a media player would: a startup burst, then a buffer topped up
 at the file's bitrate, with optional seeks. A stream passes when it never runs
 out of buffer. The design is WI-4429 (sections 3.2, 3.7, 3.8, 3.10).
 
-This is B1: the core player, the runner, the report and the CI tests. Release
-discovery, ffprobe bitrates, the cold-offset ledger, and the `/health` and
-`/metrics` scrape are B2. Their report fields are written as `null` for now.
+B1 is the core player, the runner, the report and the CI tests. B2 adds release
+discovery with a catalogue cache, the bitrate from ffprobe (or a fixed flag), the
+seeded cold-offset ledger, and the `/health` pre-flight with `/metrics` scraped
+before, during and after the run. The design is WI-4429 (sections 3.3 to 3.5).
 
 ## Usage
 
 ```sh
+# Pick 12 releases from the mount (discovery), plan first, then run.
+python -m nzbvfs_bench plan --mount /mnt/nzbvfs --out /out --duration 300
+python -m nzbvfs_bench run  --mount /mnt/nzbvfs --out /out --duration 300
+
+# Or name the files yourself (one stream each; discovery is skipped).
 python -m nzbvfs_bench run --files /mnt/nzbvfs/library/a.mkv /mnt/nzbvfs/library/b.mkv \
-  --bitrate-mbps 20 --duration 300 --seek none --out /out
+  --bitrate-mbps 20 --duration 300 --out /out
+
+python -m nzbvfs_bench list --mount /mnt/nzbvfs --out /out   # the catalogue
 ```
+
+Three commands: `run` plays the streams and writes a report; `plan` prints what a
+run would read and writes nothing; `list` prints the release catalogue.
 
 One stream starts per file, `--stagger` seconds after the previous one. Each
 option also reads a `NZBVFS_BENCH_*` environment variable (for example
-`NZBVFS_BENCH_DURATION`, `NZBVFS_BENCH_OUT`, `NZBVFS_BENCH_MOUNT`); the flag wins.
+`NZBVFS_BENCH_DURATION`, `NZBVFS_BENCH_OUT`, `NZBVFS_BENCH_MOUNT`, `NZBVFS_BENCH_API`);
+the flag wins.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--files PATH...` | required | One stream per file |
-| `--bitrate-mbps` | 20 | Content bitrate, Mbit/s |
+| `--files PATH...` | (discovery) | Play these files, one stream each, instead of discovering |
+| `--streams` | 12 | Releases to pick by discovery; fewer than this exits 2 |
+| `--seed` | 0 | Seeds the release order, the ledger offsets and the seek targets |
+| `--refresh` | off | Walk the mount again instead of using `catalogue.json` |
+| `--bitrate-mbps` | 20 | Fixed content bitrate, Mbit/s (used when ffprobe cannot say) |
 | `--bitrate-scale` | 1.0 | Multiplier on the bitrate, to measure headroom |
+| `--bitrate-source` | auto | `auto`: ffprobe, else the flag; `flag`: never probe |
 | `--duration` | 300 | Seconds each stream plays |
 | `--chunk` | 1MiB | Read size; at most 16MiB |
 | `--buffer-ahead` | 30s | Buffer kept ahead of playback |
@@ -32,17 +48,69 @@ option also reads a `NZBVFS_BENCH_*` environment variable (for example
 | `--resume` | 2s | Buffer needed to resume after a stall |
 | `--seek` | none | `none`, `scrub` (2 or 3 seeded jumps) or `back` (30 s back, once) |
 | `--stagger` | 1s | Delay between stream starts |
-| `--seed` | 0 | Seeds the seek targets |
+| `--api` | http://192.168.1.75:8085 | The nzbvfs API for `/health` and `/metrics`; `""` turns it off |
+| `--metrics-interval` | 10s | How often `/metrics` is scraped during the run |
 | `--out` | nzbvfs-bench-out | Output directory; must not be under `--mount` |
-| `--mount` | /mnt/nzbvfs | The mount under test (used by the `--out` guard) |
+| `--mount` | /mnt/nzbvfs | The mount under test |
+
+## Discovery and the catalogue (§3.3)
+
+Discovery walks `library/` and `complete/` under the mount for `.mkv`, `.mp4`,
+`.m4v` and `.avi` files of at least 200 MB, skipping names containing `sample` (and
+`sample` directories). Each release directory keeps only its largest file. The walk
+is cached in `<out>/catalogue.json` for that mount; a cached catalogue is trusted
+until `--refresh`, so a release imported since then is found only after a refresh.
+An empty walk is not cached. The order is a seeded hash of each path, so the same
+seed picks the same releases. Fewer releases than `--streams` exits 2.
+
+## Bitrate (§3.3)
+
+In `auto` mode each file is probed with `ffprobe -show_entries format=bit_rate`,
+with a 60 s timeout. The probe reads the file's head and tail, so the ledger keeps
+cold reads out of those parts. A probe that fails, times out or prints no bit rate
+falls back to `--bitrate-mbps` for that file. `--bitrate-scale` multiplies either
+source. Each stream reports `bitrate_source` (`ffprobe` or `flag`); the config
+reports the mode.
+
+## The cold-offset ledger (§3.4)
+
+Each stream reserves a window before it reads: duration x bitrate x 1.1, plus
+64 MiB of prefetch overshoot, capped at the allowed span. Offsets are drawn from the
+2 % to 98 % part of a file, with seeded choice, and never overlap an earlier
+reservation. `<out>/ledger.json` is written before the first read, so a run that dies
+mid-way still leaves its ranges reserved. The ledger is shared by runs in the same
+`--out`. A run holds an exclusive `flock` on `<out>/ledger.lock`; a second run exits 2.
+The harness never wipes the cache. A file whose reservations are full falls to the
+next release. An explicit `--files` entry with no room exits 2.
+
+`plan` prints each stream's bitrate, source, start offset, window and room left,
+then the total reserved window in GB as an estimate.
+
+## /health and /metrics (§3.5)
+
+Before the run, `/health` must answer `status: ok`, `mount.mounted: true` and
+`pool.state: configured`; otherwise the run exits 2. If the API is unreachable, that
+is a warning and the run goes on. `/metrics` is read before the streams start, every
+`--metrics-interval`, and after they stop. The report records:
+
+- `health`: `before`, `after` and `warnings`.
+- `metrics`: `metrics_level`, `before`, `after`, `delta` (the change in every
+  `_total` counter), `timeline`, `cache_hit_ratio` (warning over 10 %),
+  `amplification` (fetched bytes over the streams' bytes) and `warnings`.
+
+`metrics_level` is `sab+repair` on today's API (SAB and repair counters only), or
+`fetch+cache` once #35 adds fetch and cache counters, or `none` if neither is seen.
+Without cache counters, a stream whose first byte is under 50 ms is flagged
+`suspect_warm`. The fetch and cache counter names the scrape reads are not verified
+against #35, which is still open; they are set in one place in `metrics.py`.
 
 ## Output
 
 Each run writes `<out>/runs/<run-id>/`:
 
 - `report.json`: report v1 (`schema`, `schema_version`, `run`, `config`,
-  `environment`, `aggregate`, `streams`, plus `discovery`, `health` and
-  `metrics`, which are null in B1).
+  `environment`, `aggregate`, `streams`, plus `discovery`, `health` and `metrics`,
+  which are null when discovery or the scrape did not run).
 - `streams.jsonl`: a snapshot of every stream, written every 10 s and at the end.
 
 The run also prints the summary table, then the report between
@@ -55,7 +123,7 @@ carries the full result.
 |---|---|
 | 0 | Every stream passed: no underrun, no failed read sequence |
 | 1 | At least one stream had an underrun, or failed (for example, startup never completed, or five reads failed in a row) |
-| 2 | Bad configuration or an unreadable file, or `--out` under the mount |
+| 2 | Bad configuration or an unreadable file, `--out` under the mount, too few releases, a `/health` refusal, a busy ledger, or a file with no cold range left |
 | 3 | Aborted: the harness deadline, SIGTERM or SIGINT, or the mount was lost (ENOTCONN). The report is still written, marked partial |
 
 The harness deadline is the stream duration plus 120 s.
@@ -87,12 +155,11 @@ The harness deadline is the stream duration plus 120 s.
 - Every run has a wall-clock deadline (duration plus 120 s).
 - Chunks are capped at 16 MiB, because nzbvfs refuses larger FUSE requests.
 
-## Not in B1
+## Not yet built
 
-- Release discovery, catalogue cache, and the seeded cold-offset ledger (B2).
-- ffprobe bitrate (`bitrate_source` is always `flag`), `/health` and `/metrics` (B2).
 - `--direct` (O_DIRECT). Plex reads buffered, and the default is buffered.
 - The container image and the k3s Job (B3).
+- The fetch and cache counters on `/metrics`: they are #35, still open.
 
 ## Tests
 
@@ -106,5 +173,13 @@ The player tests run on a virtual clock. Their assertions are about outcomes
 (underrun times, errno counts, seek targets), not timing. The real-time tests
 (T6) use 12 sparse files, read through a paced reader. They wait on events set
 by the code under test, never on fixed sleeps.
+
+B2 tests: `test_discover.py` (T8 discovery, the catalogue and seed order; T9 the
+ffprobe seam, its fallback and the scale), `test_ledger.py` (T10 offsets, the head
+and tail, falling over, write-before-read, the lock), `test_metrics.py` (T11 the
+`/health` gate, both counter formats, degrading, deltas, the hit ratio, a scraped
+run), and `test_cli_b2.py` (exit 2 on a `/health` refusal, a warning on an
+unreachable API, `plan` writes nothing). ffprobe and the API are fakes, and the HTTP
+used is a local `http.server`.
 
 The library has no third-party dependencies. It requires Python 3.12 or later.

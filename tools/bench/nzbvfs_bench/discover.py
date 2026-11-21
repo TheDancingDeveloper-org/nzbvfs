@@ -1,0 +1,188 @@
+"""Release discovery, the catalogue cache and the bitrate probe (design section 3.3).
+
+Discovery walks ``library/`` and ``complete/`` under the mount for video files of at least
+200 MB, skipping anything named like a sample. Each release directory keeps only its largest
+file. The walk is cached in ``catalogue.json`` under the output directory, so a run does not
+walk a large tree again; ``--refresh`` walks it again.
+
+The bitrate comes from ffprobe (``format=bit_rate``, 60 s timeout) when ``auto`` is set and
+ffprobe answers, else from the fixed flag. The source is reported per stream.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import subprocess
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+MIN_RELEASE_BYTES = 200 * 10**6
+VIDEO_SUFFIXES = frozenset({".mkv", ".mp4", ".m4v", ".avi"})
+ROOTS = ("library", "complete")
+CATALOGUE_SCHEMA = "nzbvfs-bench/catalogue"
+CATALOGUE_SCHEMA_VERSION = 1
+PROBE_TIMEOUT_S = 60.0
+BITRATE_AUTO = "auto"
+BITRATE_FLAG = "flag"
+BITRATE_MODES = (BITRATE_AUTO, BITRATE_FLAG)
+
+
+class DiscoveryError(ValueError):
+    """Too few releases to play, or no mount to walk (exit code 2)."""
+
+
+@dataclass(frozen=True)
+class Candidate:
+    path: str
+    size: int
+    release: str
+
+
+@dataclass(frozen=True)
+class Catalogue:
+    candidates: list[Candidate]
+    status: str  # "hit", "miss" or "refreshed"
+    cache_path: Path
+    scanned_at: str
+
+
+def is_sample(name: str) -> bool:
+    return "sample" in name.lower()
+
+
+def is_video(name: str) -> bool:
+    return os.path.splitext(name)[1].lower() in VIDEO_SUFFIXES and not is_sample(name)
+
+
+def scan(mount: Path) -> list[Candidate]:
+    """Walk the mount and keep the largest eligible file of each release directory."""
+    if not mount.is_dir():
+        raise DiscoveryError(f"mount {mount} is not a directory")
+    best: dict[str, Candidate] = {}
+    for root_name in ROOTS:
+        root = mount / root_name
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [name for name in dirnames if not is_sample(name)]
+            release = os.path.basename(dirpath)
+            for name in filenames:
+                if not is_video(name):
+                    continue
+                full = os.path.join(dirpath, name)
+                try:
+                    size = os.stat(full).st_size
+                except OSError:
+                    continue
+                if size < MIN_RELEASE_BYTES:
+                    continue
+                candidate = Candidate(path=full, size=size, release=release)
+                current = best.get(release)
+                if current is None or (size, full) > (current.size, current.path):
+                    best[release] = candidate
+    return sorted(best.values(), key=lambda candidate: candidate.path)
+
+
+def load_catalogue(cache: Path, mount: Path, *, refresh: bool = False) -> Catalogue:
+    """The cached walk when it matches this mount, else a fresh walk that is cached."""
+    if not refresh:
+        cached = _read_cache(cache, mount)
+        if cached is not None:
+            candidates, scanned_at = cached
+            return Catalogue(candidates, "hit", cache, scanned_at)
+    candidates = scan(mount)
+    scanned_at = datetime.now(UTC).isoformat()
+    if candidates:  # an empty walk is not cached, so a release added later is found
+        _write_cache(cache, mount, candidates, scanned_at)
+    return Catalogue(candidates, "refreshed" if refresh else "miss", cache, scanned_at)
+
+
+def seeded_order(candidates: Sequence[Candidate], seed: int) -> list[Candidate]:
+    """A stable pseudo-random order: the same seed and paths always give the same order."""
+
+    def key(candidate: Candidate) -> str:
+        return hashlib.sha256(f"{seed}\0{candidate.path}".encode()).hexdigest()
+
+    return sorted(candidates, key=key)
+
+
+def _read_cache(cache: Path, mount: Path) -> tuple[list[Candidate], str] | None:
+    try:
+        data: Any = json.loads(cache.read_text(encoding="utf-8"))
+        if data.get("schema") != CATALOGUE_SCHEMA or data.get("mount") != str(mount):
+            return None
+        candidates = [
+            Candidate(path=str(item["path"]), size=int(item["size"]), release=str(item["release"]))
+            for item in data["candidates"]
+        ]
+        return candidates, str(data.get("scanned_at", ""))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _write_cache(cache: Path, mount: Path, candidates: list[Candidate], scanned_at: str) -> None:
+    body = {
+        "schema": CATALOGUE_SCHEMA,
+        "schema_version": CATALOGUE_SCHEMA_VERSION,
+        "mount": str(mount),
+        "scanned_at": scanned_at,
+        "candidates": [{"path": c.path, "size": c.size, "release": c.release} for c in candidates],
+    }
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    temporary = cache.with_name(cache.name + ".tmp")
+    temporary.write_text(json.dumps(body, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, cache)
+
+
+# ----- bitrate ------------------------------------------------------------------
+
+Probe = Callable[[str], float | None]
+
+
+def probe_ffprobe(path: str, run: Callable[..., Any] = subprocess.run) -> float | None:
+    """The container bitrate in bytes per second from ffprobe, or None when it cannot say."""
+    command = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration,bit_rate",
+        "-of",
+        "json",
+        path,
+    ]
+    try:
+        completed = run(
+            command, capture_output=True, text=True, timeout=PROBE_TIMEOUT_S, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return parse_ffprobe_bitrate(completed.stdout)
+
+
+def parse_ffprobe_bitrate(text: str) -> float | None:
+    """ffprobe prints bits per second; the player works in bytes per second."""
+    try:
+        value = float(json.loads(text)["format"]["bit_rate"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    return value / 8 if math.isfinite(value) and value > 0 else None
+
+
+def resolve_bitrate(
+    path: str, *, flag_bps: float, mode: str, probe: Probe = probe_ffprobe
+) -> tuple[float, str]:
+    """(bit/s, source): ffprobe in auto mode when it answers, else the fixed flag."""
+    if mode == BITRATE_AUTO:
+        measured = probe(path)
+        if measured is not None:
+            return measured, "ffprobe"
+    return flag_bps, BITRATE_FLAG
