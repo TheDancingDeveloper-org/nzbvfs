@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use nzbvfs_article::{ArticleError, ArticleSource, Decoded, MessageId, SizeHint};
+use nzbvfs_article::{ArticleError, ArticleSource, Decoded, MessageId, Presence, SizeHint};
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 
 struct CountingSource {
@@ -25,6 +25,10 @@ impl ArticleSource for CountingSource {
             crc_ok: Some(true),
             meta: Default::default(),
         })
+    }
+
+    async fn exists(&self, _id: &MessageId) -> Presence {
+        Presence::Present
     }
 }
 

@@ -653,6 +653,7 @@ mod prefetch_tests {
 
     use super::*;
     use crate::source::{ArticleError, ArticleSource};
+    use nzbvfs_article::Presence;
 
     const ARTICLE: u64 = 64 * 1024;
     const ARTICLES: usize = 20;
@@ -691,6 +692,10 @@ mod prefetch_tests {
                 crc_ok: Some(true),
                 meta: Default::default(),
             })
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
         }
     }
 

@@ -3,6 +3,7 @@ use std::time::Duration;
 use atlas::config::UsenetServer;
 use atlas::nntp::{BackgroundBody, BackgroundRead, NntpError, Pool, says_absent};
 
+use crate::Presence;
 use crate::error::ArticleError;
 use crate::metrics::{ArticleMetrics, Metrics};
 use crate::miss::MissCache;
@@ -72,6 +73,13 @@ enum Attempt {
     Decoded(Decoded),
     Missing,
     Failed(ArticleError),
+}
+
+/// One server's answer to a STAT, before the answers are combined.
+enum Probe {
+    Present,
+    Missing,
+    Unknown(ArticleError),
 }
 
 /// An [`crate::ArticleSource`] over one Atlas pool per configured provider.
@@ -188,9 +196,61 @@ impl crate::ArticleSource for AtlasArticleSource {
         }
         result
     }
+
+    async fn exists(&self, id: &crate::MessageId) -> Presence {
+        if self.servers.is_empty() {
+            return Presence::Unknown(ArticleError::Protocol {
+                detail: "no NNTP servers configured".into(),
+            });
+        }
+
+        // Asked in the same priority order as `fetch`, one server at a time.
+        // Atlas's STAT over a single-server pool answers for that server
+        // only, and the public API does not say which server answered, so
+        // the list of servers tried is built here.
+        //
+        // The miss cache is neither read nor written: a probe must reflect
+        // the provider now, and a probe is not a playback miss.
+        let mut tried = Vec::with_capacity(self.servers.len());
+        let mut unknown: Option<ArticleError> = None;
+        for server in &self.servers {
+            tried.push(server.label.clone());
+            match self.probe(server, id).await {
+                Probe::Present => return Presence::Present,
+                Probe::Missing => {}
+                Probe::Unknown(error) => {
+                    unknown.get_or_insert(error);
+                }
+            }
+        }
+
+        // A server that could not be asked does not make the article missing,
+        // even when every other server said it is not there.
+        match unknown {
+            Some(error) => Presence::Unknown(error),
+            None => Presence::Missing { tried },
+        }
+    }
 }
 
 impl AtlasArticleSource {
+    async fn probe(&self, server: &Server, id: &crate::MessageId) -> Probe {
+        // STAT transfers no body, so the byte cap does not apply; zero says so.
+        match server
+            .pool
+            .background_read(id.as_str(), 0, BackgroundRead::Stat)
+            .await
+        {
+            Ok(BackgroundBody::Body(_)) => Probe::Present,
+            Ok(BackgroundBody::Missing) => Probe::Missing,
+            Ok(BackgroundBody::TooBig) => Probe::Unknown(ArticleError::Protocol {
+                detail: format!("{}: STAT answered with an unexpected body", server.label),
+            }),
+            Err(error) if says_absent(&error) => Probe::Missing,
+            Err(error) => Probe::Unknown(classify(&error, &server.label)),
+        }
+    }
+
     async fn fetch_inner(
         &self,
         id: &crate::MessageId,
