@@ -29,11 +29,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atlas::config::UsenetServer;
-use nzbvfs_article::{ArticleSource, AtlasArticleSource, RepairSink};
+use nzbvfs_article::{ArticleSource, AtlasArticleSource, Presence, RepairSink};
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_catalog::Catalog;
+use nzbvfs_engine::audit::{AuditConfig, Gate, READ_ACTIVITY, now_secs, run_once};
 use nzbvfs_engine::{
-    ArticleError, ByteSource, Decoded, Engine, MessageId, NullRepairSink, RepairPolicy, SizeHint,
+    ArticleError, Decoded, Engine, MessageId, NullRepairSink, RepairPolicy, SizeHint,
 };
 use nzbvfs_fuse::{MountConfig, mount};
 use nzbvfs_sab::{CacheHealth, Category, PoolHealth, SabConfig, SabService};
@@ -121,11 +122,37 @@ enum Source {
     Cached(Fetcher<AtlasArticleSource>),
 }
 
-impl ByteSource for Source {
+impl ArticleSource for Source {
     async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
         match self {
             Source::Direct(source) => ArticleSource::fetch(source, id, hint).await,
             Source::Cached(fetcher) => fetcher.get(id, hint).await,
+        }
+    }
+
+    /// STAT only: the cache and its counters are not touched.
+    async fn exists(&self, id: &MessageId) -> Presence {
+        match self {
+            Source::Direct(source) => ArticleSource::exists(source, id).await,
+            Source::Cached(fetcher) => ArticleSource::exists(fetcher.source(), id).await,
+        }
+    }
+}
+
+/// How long the auditor waits when nothing is due.
+const AUDIT_IDLE: Duration = Duration::from_secs(60);
+
+/// The playability auditor (WI-4449). Runs until the process exits.
+async fn audit_loop(store: Catalog, source: Arc<Source>, cfg: AuditConfig) {
+    let gate = Gate::new(cfg.rate_per_sec, &READ_ACTIVITY);
+    loop {
+        match run_once(&store, source.as_ref(), &gate, &cfg, now_secs()).await {
+            Ok(0) => tokio::time::sleep(AUDIT_IDLE).await,
+            Ok(checked) => log::debug!("audit: {checked} member(s) audited"),
+            Err(error) => {
+                log::warn!("audit: {error}; retrying in {}s", AUDIT_IDLE.as_secs());
+                tokio::time::sleep(AUDIT_IDLE).await;
+            }
         }
     }
 }
@@ -252,11 +279,27 @@ async fn run() -> io::Result<()> {
     } else {
         0
     };
+    let source = Arc::new(source);
     let engine = Arc::new(
-        Engine::with_repair(Arc::new(source), nzbvfs_engine::DEFAULT_MAX_OPEN, repair)
+        Engine::with_repair(source.clone(), nzbvfs_engine::DEFAULT_MAX_OPEN, repair)
             .with_prefetch(prefetch),
     );
     log::info!("nzbvfs: prefetch concurrency {prefetch}");
+
+    // Off unless NZBVFS_AUDIT=1. Its checks never use the prefetch budget.
+    if env::var("NZBVFS_AUDIT").as_deref() == Ok("1") {
+        let cfg = AuditConfig {
+            concurrency: (env_u32("NZBVFS_AUDIT_CONCURRENCY", 4)? as usize).max(1),
+            rate_per_sec: env_u32("NZBVFS_AUDIT_RATE", 200)?.max(1),
+            ..AuditConfig::default()
+        };
+        log::info!(
+            "nzbvfs: playability audit on ({} in flight, {} checks/s)",
+            cfg.concurrency,
+            cfg.rate_per_sec
+        );
+        tokio::spawn(audit_loop(catalogue.clone(), source.clone(), cfg));
+    }
 
     let mountpoint = env::var_os("NZBVFS_MOUNT")
         .map(PathBuf::from)

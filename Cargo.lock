@@ -2399,6 +2399,7 @@ dependencies = [
  "atlas",
  "bytes",
  "cbc",
+ "futures-util",
  "hmac 0.12.1",
  "nzbvfs-article",
  "nzbvfs-cache",

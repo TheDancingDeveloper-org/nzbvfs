@@ -87,7 +87,7 @@ impl Catalog {
         migrate::version(&connection)
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
         self.inner.lock().map_err(|_| CatalogError::Poisoned)
     }
 
