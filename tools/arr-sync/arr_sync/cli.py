@@ -18,6 +18,7 @@ from .http import Transport, UrllibTransport
 from .metrics import Metrics
 from .metrics_server import MetricsServer, Status
 from .ownership import PairSyncer
+from .probe import ProbeCycle, ProbeResult
 from .radarr import run_radarr_cycle
 from .sonarr import SonarrClient
 from .state import SwapStore
@@ -80,10 +81,14 @@ def run(
 
     try:
         swapper: SwapCycle | None = None
-        if config.swap_to_disk:
+        prober: ProbeCycle | None = None
+        if config.swap_to_disk or config.swap_to_nzb:
             # Off by default. Swaps are read in dry-run and written only with --apply.
             store = SwapStore(config.state_path, writable=not config.dry_run)
+        if config.swap_to_disk and store is not None:
             swapper = _build_swap_cycle(config, transport_factory, metrics, store)
+        if config.swap_to_nzb and store is not None:
+            prober = _build_probe_cycle(config, transport_factory, metrics, store)
         syncer = PairSyncer(
             SonarrClient(
                 config.sonarr_disk,
@@ -106,10 +111,15 @@ def run(
 
         while True:
             metrics.increment("cycles_total", pair="sonarr")
+            if store is not None:
+                # Open probes stay monitored on both sides; the planner must not resolve them.
+                syncer.probes = store.probe_ids()
             try:
                 result = syncer.run_cycle()
                 if swapper is not None:
                     _log_swaps(swapper.run_cycle())
+                if prober is not None:
+                    _log_probes(prober.run_cycle())
             except ArrSyncError as error:
                 metrics.increment("cycle_errors_total", pair="sonarr")
                 status.record_failure(str(error))
@@ -158,6 +168,42 @@ def _build_swap_cycle(
         disk_root_folder=config.disk_root_folder,
         disk_quality_profile_id=config.disk_quality_profile_id,
         logger=LOGGER,
+    )
+
+
+def _build_probe_cycle(
+    config: Config,
+    transport_factory: TransportFactory,
+    metrics: Metrics,
+    store: SwapStore,
+) -> ProbeCycle:
+    if config.nzbvfs is None:
+        raise ConfigError("NZBVFS_URL and NZBVFS_API_KEY are required when swaps are on")
+    timeout = config.http_timeout_seconds
+    return ProbeCycle(
+        disk=SonarrClient(config.sonarr_disk, transport=transport_factory(), timeout=timeout),
+        nzb=SonarrClient(config.sonarr_nzb, transport=transport_factory(), timeout=timeout),
+        health=NzbvfsHealthClient(config.nzbvfs, transport=transport_factory(), timeout=timeout),
+        store=store,
+        metrics=metrics,
+        apply=not config.dry_run,
+        max_swaps_per_day=config.max_swaps_per_day,
+        probes_per_day=config.probes_per_day,
+        nzb_root_folder=config.nzb_root_folder,
+        nzb_quality_profile_id=config.nzb_quality_profile_id,
+        require_recycle_bin=config.require_recycle_bin,
+        logger=LOGGER,
+    )
+
+
+def _log_probes(result: ProbeResult) -> None:
+    LOGGER.info(
+        "probe cycle started=%s completed=%s dropped=%s refused=%s tripped=%s",
+        result.started,
+        result.completed,
+        result.dropped,
+        result.refused,
+        result.tripped,
     )
 
 
