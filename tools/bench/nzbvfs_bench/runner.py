@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
 
+from nzbvfs_bench.ledger import Ledger
 from nzbvfs_bench.metrics import ApiMonitor, summarise_metrics
 from nzbvfs_bench.player import MountLost, PlayConfig, RealClock, StreamPlayer
 from nzbvfs_bench.reader import Reader
@@ -43,10 +44,15 @@ class RunSpec:
     environment: dict[str, Any] = field(default_factory=dict)
     flush_interval_s: float = FLUSH_INTERVAL_S
     run_id: str | None = None
-    # Per stream, when set: the measured or flagged bitrate, its source, and the reserved offset.
+    # Per stream, when set: the measured or flagged bitrate, its source, the reserved cold window
+    # [start, end) that confines its reads (§3.4), and whether that window was cut to the span.
     bitrates_bps: Sequence[float] | None = None
     bitrate_sources: Sequence[str] | None = None
-    start_offsets: Sequence[int] | None = None
+    windows: Sequence[tuple[int, int] | None] | None = None
+    window_cuts: Sequence[bool] | None = None
+    # When set, the ledger gets the ranges the run read, saved at the end of the run (under the
+    # ledger lock the caller holds). A run that aborts or runs out of time still records them.
+    ledger: Ledger | None = None
     # Discovery facts for the report, the /health pre-flight answer, and the API scraper.
     discovery: dict[str, Any] | None = None
     health_before: dict[str, Any] | None = None
@@ -56,26 +62,6 @@ class RunSpec:
 
 def _pick(values: Sequence[Any] | None, index: int, default: Any) -> Any:
     return values[index] if values is not None else default
-
-
-class _ReservedStart(StreamPlayer):
-    """A stream that starts at the offset the cold-offset ledger reserved for it (§3.4)."""
-
-    def __init__(
-        self,
-        reader: Reader,
-        path: str,
-        config: PlayConfig,
-        *,
-        clock: RealClock,
-        stop: Any,
-        start_offset: int,
-    ) -> None:
-        if not 0 <= start_offset < reader.size:
-            raise ValueError(f"start offset {start_offset} is outside {path}")
-        super().__init__(reader, path, config, clock=clock, stop=stop)
-        self._offset = start_offset
-        self.result.start_offset = start_offset
 
 
 @dataclass(frozen=True)
@@ -97,7 +83,7 @@ class Runner:
         self._stop_reason: str | None = None
         self._t0 = 0.0
         self._players = [
-            _ReservedStart(
+            StreamPlayer(
                 reader,
                 path,
                 replace(
@@ -107,7 +93,8 @@ class Runner:
                 ),
                 clock=RealClock(),
                 stop=self._stop_event.is_set,
-                start_offset=_pick(spec.start_offsets, index, 0),
+                window=_pick(spec.windows, index, None),
+                window_cut=bool(_pick(spec.window_cuts, index, False)),
             )
             for index, (reader, path) in enumerate(zip(spec.readers, spec.paths, strict=True))
         ]
@@ -173,6 +160,12 @@ class Runner:
             helper.join(GRACE_S)
         finished = datetime.now(UTC)
         results = [player.result for player in self._players]
+        if spec.ledger is not None:
+            for result in results:
+                spec.ledger.record_reads(
+                    result.path, result.file_size, result.read_ranges, self.run_id
+                )
+            spec.ledger.save()
 
         health: dict[str, Any] | None = None
         metrics: dict[str, Any] | None = None

@@ -16,7 +16,7 @@ import json
 import math
 import os
 import random
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -60,12 +60,29 @@ class Span:
 class Reservation:
     start: int
     length: int
+    # True when the window was longer than the allowed span and was cut to it (§3.4).
+    cut: bool = False
 
 
 @dataclass
 class _FileEntry:
     size: int
     spans: list[Span] = field(default_factory=list)
+    # Byte ranges the runs actually read (merged per stream), so later runs never reserve them.
+    reads: list[Span] = field(default_factory=list)
+
+
+def merge_intervals(intervals: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sorted, non-overlapping, non-touching [start, end) intervals covering the same bytes."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(intervals):
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
 
 
 def _subtract(free: list[tuple[int, int]], taken: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -107,6 +124,10 @@ class Ledger:
                         Span(int(s["start"]), int(s["end"]), s.get("run_id"))
                         for s in entry["reserved"]
                     ],
+                    reads=[
+                        Span(int(s["start"]), int(s["end"]), s.get("run_id"))
+                        for s in entry.get("read", [])
+                    ],
                 )
                 for name, entry in data["files"].items()
             }
@@ -123,12 +144,18 @@ class Ledger:
             return []
         return list(entry.spans)
 
+    def _taken(self, path: str, size: int) -> list[tuple[int, int]]:
+        """Every byte range a run has reserved or read for this file."""
+        entry = self._files.get(path)
+        if entry is None or entry.size != size:
+            return []
+        return [(span.start, span.end) for span in [*entry.spans, *entry.reads]]
+
     def free_segments(self, path: str, size: int) -> list[tuple[int, int]]:
         lo, hi = allowed_span(size)
         if hi <= lo:
             return []
-        taken = [(span.start, span.end) for span in self.spans(path, size)]
-        return _subtract([(lo, hi)], taken)
+        return _subtract([(lo, hi)], self._taken(path, size))
 
     def room_bytes(self, path: str, size: int) -> int:
         """Bytes of the allowed part of a file that no reservation covers."""
@@ -156,15 +183,30 @@ class Ledger:
             return None
         seg_start, seg_end = rng.choice(viable)
         start = rng.randint(seg_start, seg_end - length)
+        self._entry(path, size).spans.append(Span(start, start + length, run_id))
+        return Reservation(start=start, length=length, cut=length < window)
+
+    def record_reads(
+        self,
+        path: str,
+        size: int,
+        ranges: Iterable[tuple[int, int]],
+        run_id: str | None = None,
+    ) -> None:
+        """Record the byte ranges one stream actually read, merged: one entry per range."""
+        merged = merge_intervals(ranges)
+        if merged:
+            self._entry(path, size).reads.extend(Span(start, end, run_id) for start, end in merged)
+
+    def _entry(self, path: str, size: int) -> _FileEntry:
         entry = self._files.get(path)
         if entry is None or entry.size != size:
             entry = _FileEntry(size=size)
             self._files[path] = entry
-        entry.spans.append(Span(start, start + length, run_id))
-        return Reservation(start=start, length=length)
+        return entry
 
     def save(self) -> None:
-        """Write the ledger atomically. Called before any read of the run."""
+        """Write the ledger atomically. Called before any read of the run, and again at its end."""
         body = {
             "schema": LEDGER_SCHEMA,
             "schema_version": LEDGER_SCHEMA_VERSION,
@@ -174,6 +216,9 @@ class Ledger:
                     "size": entry.size,
                     "reserved": [
                         {"start": s.start, "end": s.end, "run_id": s.run_id} for s in entry.spans
+                    ],
+                    "read": [
+                        {"start": s.start, "end": s.end, "run_id": s.run_id} for s in entry.reads
                     ],
                 }
                 for name, entry in sorted(self._files.items())

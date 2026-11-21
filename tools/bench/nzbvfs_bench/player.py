@@ -20,6 +20,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from nzbvfs_bench.ledger import merge_intervals
 from nzbvfs_bench.reader import Reader
 from nzbvfs_bench.safety import check_chunk
 
@@ -29,6 +30,7 @@ SCRUB_SEEK_COUNTS = (2, 3)
 SCRUB_WINDOW = (0.2, 0.8)
 MAX_CONSECUTIVE_FAILURES = 5
 SLEEP_SLICE_S = 0.05
+MIN_SLEEP_S = 0.001
 UNREAD_TRIES = 64
 MOUNT_LOST_ERRNO = errno.ENOTCONN
 
@@ -131,6 +133,12 @@ class StreamResult:
     errors: dict[str, int] = field(default_factory=dict)
     failure: str | None = None
     aborted: bool = False
+    # The cold-offset window [start, end) the stream was confined to, when it had one (§3.4).
+    window: tuple[int, int] | None = None
+    # True when the reserved window was cut to the file's 2-98 % span (the report flags it).
+    window_cut: bool = False
+    # Byte ranges actually read, merged: one entry per range, never one per chunk.
+    read_ranges: list[tuple[int, int]] = field(default_factory=list)
 
     @property
     def underrun_s(self) -> float:
@@ -156,18 +164,36 @@ class StreamPlayer:
         *,
         clock: Clock,
         stop: Callable[[], bool] | None = None,
+        window: tuple[int, int] | None = None,
+        window_cut: bool = False,
     ) -> None:
         if reader.size <= 0:
             raise ValueError(f"{path} is empty; there is nothing to play")
+        if window is None:
+            base, limit = 0, reader.size
+        else:
+            base, limit = window
+            if not 0 <= base < limit <= reader.size:
+                raise ValueError(f"window {window} is outside {path}")
         self._reader = reader
         self._cfg = config
         self._clock = clock
         self._stop = stop
         self._rng = random.Random(config.seed)
         self._bps = config.bitrate_bps
-        self._chunks = max(1, math.ceil(reader.size / config.chunk_bytes))
+        # Every read and seek stays in [base, limit): the whole file, or the reserved window.
+        self._base = base
+        self._limit = limit
+        self._chunks = max(1, math.ceil((limit - base) / config.chunk_bytes))
         self._read_chunks: set[int] = set()
-        self.result = StreamResult(path=path, file_size=reader.size, bitrate_bps=config.bitrate_bps)
+        self.result = StreamResult(
+            path=path,
+            file_size=reader.size,
+            bitrate_bps=config.bitrate_bps,
+            start_offset=base,
+            window=None if window is None else (base, limit),
+            window_cut=window_cut,
+        )
         self._phase = "startup"
         self._fetched_s = 0.0
         self._played_s = 0.0
@@ -175,7 +201,7 @@ class StreamPlayer:
         self._t0 = 0.0
         self._t = 0.0
         self._phase_started = 0.0
-        self._offset = 0
+        self._offset = base
         self._consecutive = 0
         self._seek_plan: list[tuple[float, str]] = []
         self._pending_seek: SeekEvent | None = None
@@ -230,7 +256,8 @@ class StreamPlayer:
                 wait = min(buffered - self._cfg.buffer_ahead_s, duration - elapsed)
                 if self._seek_plan:
                     wait = min(wait, self._seek_plan[0][0] - elapsed)
-                self._sleep(wait)
+                # A wait below the clock's resolution would never move time on: sleep a floor.
+                self._sleep(max(wait, MIN_SLEEP_S))
                 continue
             self._read_once(now)
 
@@ -286,12 +313,11 @@ class StreamPlayer:
     # ----- reads --------------------------------------------------------------------
 
     def _read_once(self, start: float) -> None:
-        total = self.result.file_size
-        if self._offset >= total:
-            self._offset = self._unread_offset()
+        if self._offset >= self._limit:
+            self._offset = self._wrap_offset()
             return
         offset = self._offset
-        size = min(self._cfg.chunk_bytes, total - offset)
+        size = min(self._cfg.chunk_bytes, self._limit - offset)
         data = self._attempt(offset, size)
         end = self._clock.now()
         self._advance(end)
@@ -311,7 +337,8 @@ class StreamPlayer:
         result.latencies_s.append(latency)
         if result.ttfb_s is None:
             result.ttfb_s = latency
-        self._read_chunks.add(offset // self._cfg.chunk_bytes)
+        self._read_chunks.add((offset - self._base) // self._cfg.chunk_bytes)
+        result.read_ranges = merge_intervals([*result.read_ranges, (offset, offset + len(data))])
         self._offset = offset + len(data)
         self._consecutive = 0
         self._fetched_s += len(data) / self._bps
@@ -355,7 +382,8 @@ class StreamPlayer:
         from_offset = self._offset
         if kind == "back":
             back = int(BACK_SEEK_S * self._bps)
-            target = max(0, from_offset - back) // chunk * chunk
+            behind = max(self._base, from_offset - back) - self._base
+            target = self._base + behind // chunk * chunk
         else:
             target = self._unread_offset()
         event = SeekEvent(kind=kind, at_s=elapsed, from_offset=from_offset, to_offset=target)
@@ -367,13 +395,21 @@ class StreamPlayer:
         self._phase = "startup"
         self._phase_started = self._t
 
+    def _wrap_offset(self) -> int:
+        """Where a read goes once it reaches the end of its range: back to the window start
+        when the stream has one (so it never leaves the reservation), else a fresh offset."""
+        if self.result.window is not None:
+            return self._base
+        return self._unread_offset()
+
     def _unread_offset(self) -> int:
-        """A random chunk-aligned offset not read yet; the harness never re-reads for choice."""
+        """A random chunk-aligned offset inside the range, not read yet. The harness never
+        re-reads for choice. Always inside [base, limit)."""
         for _ in range(UNREAD_TRIES):
             index = self._rng.randrange(self._chunks)
             if index not in self._read_chunks:
-                return index * self._cfg.chunk_bytes
-        return 0
+                return self._base + index * self._cfg.chunk_bytes
+        return self._base
 
     # ----- waiting ------------------------------------------------------------------
 
