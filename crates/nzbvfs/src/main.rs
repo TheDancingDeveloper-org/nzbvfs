@@ -7,7 +7,7 @@
 //!   "usenet": { "servers": [ { "host": "news.example", "port": 563,
 //!                              "username": "u", "password": "p" } ] },
 //!   "cache": { "dir": "/var/cache/nzbvfs", "budget_bytes": 268435456 },
-//!   "fuse": { "mountpoint": "/mnt/nzbvfs", "complete_dir": "/complete" }
+//!   "fuse": { "mountpoint": "/mnt/nzbvfs", "complete_dir": "/mnt/nzbvfs/complete" }
 //! }
 //! ```
 //!

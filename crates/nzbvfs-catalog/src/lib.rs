@@ -24,4 +24,4 @@ mod path;
 pub use catalog::{Catalog, ReleaseOrigin};
 pub use error::{CatalogError, Result};
 pub use migrate::SCHEMA_VERSION;
-pub use model::{DirEntry, EntryKind, Member, NewMember, Stat, State};
+pub use model::{DirEntry, EntryKind, Member, NewMember, RebindConflict, Stat, State};

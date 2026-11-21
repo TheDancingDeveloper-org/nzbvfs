@@ -258,3 +258,95 @@ fn a_host_mount_prefix_is_stripped_from_members_and_directories() {
     // Idempotent: a second boot rewrites nothing.
     assert_eq!(catalog.rebind_mount_prefix("/mnt/nzbvfs").unwrap(), 0);
 }
+
+/// Two rows that are one path once the mount prefix is stripped must not abort
+/// the rebind. The newer row (higher member id) keeps the path, in either
+/// order; the loss is recorded once; the non-colliding row still rebinds.
+#[test]
+fn a_rebind_collision_keeps_the_newer_row_and_records_the_loss() {
+    let catalog = Catalog::open_in_memory().unwrap();
+
+    // Collision where the already-relative row is the newer one.
+    let stale_a = insert_ready(
+        &catalog,
+        "/mnt/nzbvfs/complete/tv/Show/S01E01.mkv",
+        4096,
+        1_700_000_000,
+    );
+    let newer_a = insert_ready(
+        &catalog,
+        "/complete/tv/Show/S01E01.mkv",
+        8192,
+        1_700_000_100,
+    );
+
+    // Collision where the repaired (host-prefixed) row is the newer one.
+    let older_b = insert_ready(
+        &catalog,
+        "/complete/tv/Show/S01E03.mkv",
+        2048,
+        1_700_000_000,
+    );
+    let newer_b = insert_ready(
+        &catalog,
+        "/mnt/nzbvfs/complete/tv/Show/S01E03.mkv",
+        1024,
+        1_700_000_200,
+    );
+
+    // No collision: this one must still be rebound.
+    insert_ready(
+        &catalog,
+        "/mnt/nzbvfs/complete/tv/Show/S01E02.mkv",
+        4096,
+        1_700_000_000,
+    );
+
+    // Two renames (S01E02, and S01E03 whose newer row is kept); the two dropped
+    // rows are not counted.
+    let rewritten = catalog.rebind_mount_prefix("/mnt/nzbvfs").unwrap();
+    assert_eq!(rewritten, 2);
+
+    let winner_a = catalog
+        .member("/complete/tv/Show/S01E01.mkv")
+        .unwrap()
+        .expect("collision keeps exactly one row at the path");
+    assert_eq!(winner_a.id, newer_a);
+    assert_eq!(winner_a.size, 8192);
+    assert!(catalog.member_by_id(stale_a).unwrap().is_none());
+
+    let winner_b = catalog
+        .member("/complete/tv/Show/S01E03.mkv")
+        .unwrap()
+        .expect("collision keeps exactly one row at the path");
+    assert_eq!(winner_b.id, newer_b);
+    assert_eq!(winner_b.size, 1024);
+    assert!(catalog.member_by_id(older_b).unwrap().is_none());
+
+    assert!(
+        catalog
+            .member("/complete/tv/Show/S01E02.mkv")
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        catalog
+            .stat("/mnt/nzbvfs/complete/tv/Show/S01E02.mkv")
+            .unwrap(),
+        None
+    );
+
+    // The marker records each loss, oldest first, and names the winner.
+    let conflicts = catalog.rebind_conflicts().unwrap();
+    assert_eq!(conflicts.len(), 2);
+    assert_eq!(conflicts[0].path, "/complete/tv/Show/S01E01.mkv");
+    assert_eq!(conflicts[0].kept_member_id, newer_a);
+    assert_eq!(conflicts[0].dropped_member_id, stale_a);
+    assert_eq!(conflicts[1].path, "/complete/tv/Show/S01E03.mkv");
+    assert_eq!(conflicts[1].kept_member_id, newer_b);
+    assert_eq!(conflicts[1].dropped_member_id, older_b);
+
+    // One-shot: a later boot rewrites nothing and records nothing new.
+    assert_eq!(catalog.rebind_mount_prefix("/mnt/nzbvfs").unwrap(), 0);
+    assert_eq!(catalog.rebind_conflicts().unwrap().len(), 2);
+}

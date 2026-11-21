@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{CatalogError, Result, is_unique_violation};
 use crate::migrate;
-use crate::model::{DirEntry, EntryKind, Member, NewMember, Stat, State};
+use crate::model::{DirEntry, EntryKind, Member, NewMember, RebindConflict, Stat, State};
 use crate::path::{ancestors, like_subtree, name, normalize, parent, within};
 
 const MEMBER_COLUMNS: &str = "id, path, nzb_blob, member_index, size, mtime, layout_json, \
@@ -391,6 +391,13 @@ impl Catalog {
     /// Rows are written relative now; this repairs a catalogue written before
     /// that, and is a no-op on one that is already relative.
     ///
+    /// Two rows can become one path once the prefix is stripped: a repaired
+    /// `/mnt/nzbvfs/complete/x` and an already-relative `/complete/x`. That is
+    /// not an error and does not abort the rebind. The newer row (the higher
+    /// member id) keeps the path, the other is deleted, and the loss is written
+    /// to `rebind_conflicts` and logged to stderr as a warning. The rest of the
+    /// rebind still commits. Dropped rows are not counted.
+    ///
     /// Returns the number of rows rewritten.
     pub fn rebind_mount_prefix(&self, prefix: &str) -> Result<usize> {
         let prefix = normalize(prefix)?;
@@ -416,18 +423,53 @@ impl Catalog {
                 continue;
             };
             let rebound = format!("/{rest}");
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM members WHERE path = ?1",
+                    [&rebound],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(existing_id) = existing else {
+                tx.execute(
+                    "UPDATE members SET path = ?2 WHERE id = ?1",
+                    params![id, rebound],
+                )
+                .map_err(|error| {
+                    if is_unique_violation(&error) {
+                        CatalogError::AlreadyExists(rebound.clone())
+                    } else {
+                        CatalogError::from(error)
+                    }
+                })?;
+                rewritten += 1;
+                continue;
+            };
+
+            // Collision: keep the newer row (higher id) at the path, drop the other.
+            let (kept, dropped) = if id > existing_id {
+                (id, existing_id)
+            } else {
+                (existing_id, id)
+            };
+            tx.execute("DELETE FROM members WHERE id = ?1", [dropped])?;
             tx.execute(
-                "UPDATE members SET path = ?2 WHERE id = ?1",
-                params![id, rebound],
-            )
-            .map_err(|error| {
-                if is_unique_violation(&error) {
-                    CatalogError::AlreadyExists(rebound.clone())
-                } else {
-                    CatalogError::from(error)
-                }
-            })?;
-            rewritten += 1;
+                "INSERT INTO rebind_conflicts
+                     (path, kept_member_id, dropped_member_id, recorded_at)
+                 VALUES (?1, ?2, ?3, CAST(strftime('%s', 'now') AS INTEGER))",
+                params![rebound, kept, dropped],
+            )?;
+            eprintln!(
+                "nzbvfs-catalog: warning: {path} collides with {rebound} once {prefix} is \
+                 stripped; kept member {kept}, dropped member {dropped}"
+            );
+            if kept == id {
+                tx.execute(
+                    "UPDATE members SET path = ?2 WHERE id = ?1",
+                    params![id, rebound],
+                )?;
+                rewritten += 1;
+            }
         }
 
         tx.execute("DELETE FROM directories WHERE path = ?1", [&prefix])?;
@@ -439,6 +481,26 @@ impl Catalog {
         )?;
         tx.commit()?;
         Ok(rewritten + changed)
+    }
+
+    /// The rows a startup rebind dropped on a path collision, oldest first.
+    pub fn rebind_conflicts(&self) -> Result<Vec<RebindConflict>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT path, kept_member_id, dropped_member_id, recorded_at
+             FROM rebind_conflicts ORDER BY id",
+        )?;
+        let conflicts = statement
+            .query_map([], |row| {
+                Ok(RebindConflict {
+                    path: row.get(0)?,
+                    kept_member_id: row.get(1)?,
+                    dropped_member_id: row.get(2)?,
+                    recorded_at: row.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(conflicts)
     }
 
     /// List a directory's direct children, files and directories together,
