@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from .config import NzbvfsConfig
@@ -20,6 +20,10 @@ from .http import Response, Transport, UrllibTransport
 HEALTH_PATH = "/api/health/members"
 STATE_UNPLAYABLE = "unplayable"
 STATE_HEALTHY = "healthy"
+STATE_DEGRADED = "degraded"
+# Probe gates (WI-4453): three clean full audits spanning at least 21 days.
+PROBE_MIN_CLEAN_FULL_AUDITS = 3
+PROBE_MIN_CLEAN_SPAN_SECONDS = 21 * 86400
 
 
 @dataclass(frozen=True)
@@ -31,6 +35,18 @@ class Member:
     confirmed: bool
     checked_at: datetime | None
     reason: str = ""
+    full_checked_at: datetime | None = None
+    clean_full_audits: int = 0
+    first_clean_at: datetime | None = None
+
+    def clean_for_probe(self) -> bool:
+        """Healthy on enough full audits that span the probe window (WI-4453 gate 2)."""
+        if self.state != STATE_HEALTHY or self.clean_full_audits < PROBE_MIN_CLEAN_FULL_AUDITS:
+            return False
+        if self.first_clean_at is None or self.full_checked_at is None:
+            return False
+        span = (self.full_checked_at - self.first_clean_at).total_seconds()
+        return span >= PROBE_MIN_CLEAN_SPAN_SECONDS
 
 
 @dataclass(frozen=True)
@@ -105,12 +121,18 @@ def _parse_member(raw: Any) -> Member:
     confirmed = raw.get("confirmed", False)
     if not isinstance(confirmed, bool):
         raise HealthError("nzbvfs health: member 'confirmed' must be a boolean")
+    clean_full_audits = raw.get("clean_full_audits", 0)
+    if not isinstance(clean_full_audits, int) or isinstance(clean_full_audits, bool):
+        raise HealthError("nzbvfs health: member 'clean_full_audits' must be an integer")
     return Member(
         path=path,
         state=state,
         confirmed=confirmed,
         checked_at=_timestamp(raw.get("checked_at")),
         reason=str(raw.get("reason") or ""),
+        full_checked_at=_timestamp(raw.get("full_checked_at")),
+        clean_full_audits=clean_full_audits,
+        first_clean_at=_timestamp(raw.get("first_clean_at")),
     )
 
 
@@ -118,6 +140,7 @@ def _timestamp(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(value)
     except ValueError:
         return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)

@@ -107,6 +107,15 @@ class SonarrClient:
     def list_quality_profiles(self) -> list[dict[str, Any]]:
         return self._get_list("/qualityprofile")
 
+    def recycle_bin_configured(self) -> bool:
+        """True when media management names a recycle bin, so a delete is recoverable."""
+        payload = self._request("GET", "/config/mediamanagement")
+        if not isinstance(payload, dict):
+            raise ApiError(
+                self.instance.name, "GET", "/config/mediamanagement", 200, "expected object"
+            )
+        return bool(str(payload.get("recycleBin") or "").strip())
+
     def list_episode_history(self, episode_id: int) -> list[dict[str, Any]]:
         """Newest-first history records for one episode, grabs and failures alike."""
         query = urlencode(

@@ -59,6 +59,9 @@ ACTIVE = "active"
 DONE = "done"
 CANCELLED = "cancelled"
 
+# Columns added after the first release. An existing database gets them with ALTER TABLE.
+_ADDED_COLUMNS = {"gates_at": "REAL"}
+
 _SWAP_COLUMNS = (
     "key",
     "season",
@@ -79,6 +82,7 @@ _SWAP_COLUMNS = (
     "last_error",
     "started_at",
     "updated_at",
+    "gates_at",
 )
 
 
@@ -103,6 +107,8 @@ class SwapRow:
     last_error: str | None
     started_at: float
     updated_at: float
+    # Probe only (WI-4453): when every probe gate first passed.
+    gates_at: float | None = None
 
 
 def day_of(now: float) -> str:
@@ -120,6 +126,7 @@ class SwapStore:
         if writable:
             self._db = sqlite3.connect(path)
             self._db.executescript(SCHEMA)
+            self._add_missing_columns()
         elif os.path.exists(path):
             self._db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         else:
@@ -130,6 +137,13 @@ class SwapStore:
     def close(self) -> None:
         self._db.close()
 
+    def _add_missing_columns(self) -> None:
+        present = {row[1] for row in self._db.execute("PRAGMA table_info(swaps)")}
+        with self._db:
+            for name, kind in _ADDED_COLUMNS.items():
+                if name not in present:
+                    self._db.execute(f"ALTER TABLE swaps ADD COLUMN {name} {kind}")
+
     def get(self, key: str, season: int, episode: int) -> SwapRow | None:
         row = self._db.execute(
             "SELECT * FROM swaps WHERE key = ? AND season = ? AND episode = ?",
@@ -137,12 +151,22 @@ class SwapStore:
         ).fetchone()
         return _to_row(row) if row is not None else None
 
-    def active(self) -> list[SwapRow]:
+    def active(self, direction: str | None = None) -> list[SwapRow]:
         rows = self._db.execute(
-            "SELECT * FROM swaps WHERE state = ? ORDER BY started_at, key, season, episode",
-            (ACTIVE,),
+            "SELECT * FROM swaps WHERE state = ? AND (? IS NULL OR direction = ?) "
+            "ORDER BY started_at, key, season, episode",
+            (ACTIVE, direction, direction),
         ).fetchall()
         return [_to_row(row) for row in rows]
+
+    def probe_ids(self) -> frozenset[int]:
+        """nzb episode ids of open probes. The pair planner leaves these monitored on both sides."""
+        rows = self._db.execute(
+            "SELECT nzb_episode_id FROM swaps WHERE state = ? AND direction = ? "
+            "AND nzb_episode_id IS NOT NULL",
+            (ACTIVE, "to_nzb"),
+        ).fetchall()
+        return frozenset(int(row[0]) for row in rows)
 
     def start(self, row: dict[str, Any]) -> None:
         """Record a new swap. The caller has checked that no active swap exists."""
@@ -199,4 +223,8 @@ class SwapStore:
 
 
 def _to_row(row: sqlite3.Row) -> SwapRow:
-    return SwapRow(**{column: row[column] for column in _SWAP_COLUMNS})
+    present = row.keys()
+    # A read-only open of an older file has no gates_at column; it reads as unset.
+    return SwapRow(
+        **{column: (row[column] if column in present else None) for column in _SWAP_COLUMNS}
+    )
