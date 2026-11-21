@@ -31,6 +31,9 @@ const API_KEY: &str = "fixture-api-key-not-a-secret";
 const COMPLETE_DIR: &str = "/complete";
 const MEDIA: &str = "Episode.S01E01.mkv";
 
+/// A mount check handed to the service; see `SabService::with_mount_probe`.
+type MountProbeFn = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
 // ---------------------------------------------------------------- fixture IO
 
 fn media_bytes(len: usize) -> Vec<u8> {
@@ -130,7 +133,7 @@ async fn start_service(
     cache: Option<CacheHealth>,
     mount: PathBuf,
 ) -> Harness {
-    start_service_with_complete_dir(fixture, gate, cache, mount, COMPLETE_DIR).await
+    start_service_with_complete_dir(fixture, gate, cache, mount, COMPLETE_DIR, None).await
 }
 
 async fn start_service_with_complete_dir(
@@ -139,6 +142,7 @@ async fn start_service_with_complete_dir(
     cache: Option<CacheHealth>,
     mount: PathBuf,
     complete_dir: &str,
+    mount_probe: Option<MountProbeFn>,
 ) -> Harness {
     let tmp = tempfile::tempdir().unwrap();
     fs::create_dir_all(tmp.path().join("complete/tv")).unwrap();
@@ -173,6 +177,10 @@ async fn start_service_with_complete_dir(
     );
     let service = match cache {
         Some(cache) => service.with_cache_probe(Arc::new(move || cache)),
+        None => service,
+    };
+    let service = match mount_probe {
+        Some(probe) => service.with_mount_probe(probe),
         None => service,
     };
     let service = Arc::new(service);
@@ -971,6 +979,7 @@ async fn complete_dir_below_the_mount_is_stored_mount_relative() {
         None,
         PathBuf::from("/mnt/nzbvfs"),
         "/mnt/nzbvfs/complete",
+        None,
     )
     .await;
 
@@ -1051,6 +1060,86 @@ async fn health_reports_pool_mount_and_cache_and_metrics_count() {
     let health = http(harness.addr, "GET", "/health", &[], &[]).await;
     assert_eq!(health.status, 503);
     assert_eq!(health.json()["mount"]["mounted"], false);
+}
+
+/// Holds a mount probe's gate closed until it is opened; opened on drop so a
+/// panicked assertion cannot leave a blocking thread parked at shutdown.
+type ProbeGate = Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+fn open_probe_gate(gate: &ProbeGate) {
+    let (open, signal) = &**gate;
+    *open.lock().unwrap() = true;
+    signal.notify_all();
+}
+
+struct ProbeReleaser(ProbeGate);
+
+impl Drop for ProbeReleaser {
+    fn drop(&mut self) {
+        open_probe_gate(&self.0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_mount_probe_degrades_health_without_stacking_probes() {
+    // The probe blocks until released, the way a stat on a hung FUSE session does.
+    let gate: ProbeGate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe: MountProbeFn = {
+        let gate = gate.clone();
+        let calls = calls.clone();
+        Arc::new(move |_: &Path| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (open, signal) = &*gate;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = signal.wait(open).unwrap();
+            }
+            true
+        })
+    };
+    let _probe_release = ProbeReleaser(gate.clone());
+
+    let fixture = fixture_release(false).await;
+    let mount = tempfile::tempdir().unwrap();
+    let gate_sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let _release_on_drop = GateReleaser(gate_sem.clone());
+    let harness = start_service_with_complete_dir(
+        fixture,
+        gate_sem.clone(),
+        None,
+        mount.path().to_path_buf(),
+        COMPLETE_DIR,
+        Some(probe),
+    )
+    .await;
+
+    // The stat hangs; /health must still answer, unhealthy, within its timeout.
+    let started = std::time::Instant::now();
+    let first = http(harness.addr, "GET", "/health", &[], &[]).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "/health answered within its probe timeout"
+    );
+    assert_eq!(first.status, 503);
+    assert_eq!(first.json()["mount"]["mounted"], false);
+
+    // A second call while that probe is still stuck reports the same
+    // outstanding probe and does not start another.
+    let second = http(harness.addr, "GET", "/health", &[], &[]).await;
+    assert_eq!(second.status, 503);
+    assert_eq!(second.json()["mount"]["mounted"], false);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one outstanding mount probe"
+    );
+
+    // Once the stat returns, the mount reads as live again.
+    open_probe_gate(&gate);
+    let recovered = http(harness.addr, "GET", "/health", &[], &[]).await;
+    assert_eq!(recovered.status, 200);
+    assert_eq!(recovered.json()["mount"]["mounted"], true);
 }
 
 // ------------------------------------------------------------ Handler adapters
