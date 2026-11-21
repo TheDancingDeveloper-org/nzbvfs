@@ -108,11 +108,11 @@ def run(
             else:
                 status.record_success()
                 LOGGER.info(
-                    "cycle complete conflicts=%s actions=%s tagged=%s removed=%s dry_run=%s",
-                    result.conflicts,
+                    "cycle complete shared=%s actions=%s tagged=%s episodes_resolved=%s dry_run=%s",
+                    result.shared,
                     result.actions,
                     result.tagged,
-                    result.removed,
+                    result.episodes_resolved,
                     config.dry_run,
                 )
                 if once:
@@ -146,7 +146,7 @@ def _setup_logging(level: str) -> None:
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="arr-sync",
-        description="Per-series ownership between the nzbvfs Sonarr instances.",
+        description="Per-episode ownership between the nzbvfs Sonarr instances.",
     )
     parser.add_argument("--version", action="version", version=__version__)
     mode = parser.add_mutually_exclusive_group()

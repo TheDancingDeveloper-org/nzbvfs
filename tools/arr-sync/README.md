@@ -1,15 +1,30 @@
 # arr-sync
 
-Per-series ownership between the two Sonarr instances in the nzbvfs stack.
-A series belongs to exactly one instance:
+Per-episode ownership between the two Sonarr instances in the nzbvfs stack.
+A series may exist on both instances. An episode is monitored on exactly one
+of them, and that instance owns it.
 
-- only on `sonarr-disk` -> tagged `owner:disk`
-- only on `sonarr-nzb` -> tagged `owner:nzb`
-- on both -> a conflict: disk wins. The disk copy is tagged `owner:disk`;
-  the nzb copy is unmonitored and deleted with `deleteFiles=false`.
+- A series on only one instance is tagged by where it lives: `owner:disk` on
+  `sonarr-disk`, `owner:nzb` on `sonarr-nzb`. The owner tag says where new
+  episodes start.
+- A series on both instances is left alone: its tags are kept and it is never
+  deleted.
+- An episode monitored on both instances (and not a probe) is resolved. If the
+  disk instance has a file, the nzb copy is unmonitored. Otherwise the disk copy
+  is unmonitored. One log line (`episode-resolved`) and one
+  `episodes_resolved_total` increment are emitted per episode.
 
-One log line and one `conflicts_total` counter increment are emitted per
-conflict per cycle.
+Probes are nzb episode ids passed to `PairSyncer(probes=...)`; a probe is never
+resolved. Nothing in this version fills that set. The swap work (WI-4453) will
+read it from its state file.
+
+One log line (`shared`) and one `shared_series_total` increment are emitted per
+series on both instances per cycle.
+
+`SonarrClient` also gains the episode calls the swap work needs (`list_episodes`,
+`list_episode_files`, `set_episode_monitored`, `delete_episode_file`,
+`add_series` unmonitored, `search_episodes`, `mark_grab_failed`). Planning uses
+only the episode reads and `set_episode_monitored`.
 
 ## Safety
 

@@ -33,13 +33,20 @@ class FakeArr:
     series: list[dict[str, Any]] = field(default_factory=list)
     tags: list[dict[str, Any]] = field(default_factory=list)
     fail_status: int | None = None
+    episodes: list[dict[str, Any]] = field(default_factory=list)
+    episode_files: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.series = copy.deepcopy(self.series)
         self.tags = copy.deepcopy(self.tags)
+        self.episodes = copy.deepcopy(self.episodes)
+        self.episode_files = copy.deepcopy(self.episode_files)
 
     def next_tag_id(self) -> int:
         return max((int(tag["id"]) for tag in self.tags), default=0) + 1
+
+    def next_series_id(self) -> int:
+        return max((int(item["id"]) for item in self.series), default=0) + 1
 
 
 class RoutingTransport:
@@ -98,6 +105,25 @@ class RoutingTransport:
         if method == "DELETE" and len(segments) == 2 and segments[0] == "series":
             server.series = [item for item in server.series if int(item["id"]) != int(segments[1])]
             return Response(200, b"", {})
+        if method == "POST" and segments == ["series"]:
+            added = dict(decoded, id=server.next_series_id())
+            server.series.append(added)
+            return _json(201, added)
+        if method == "GET" and segments == ["episode"]:
+            return _json(200, _for_series(server.episodes, query))
+        if method == "GET" and segments == ["episodefile"]:
+            return _json(200, _for_series(server.episode_files, query))
+        if method == "PUT" and len(segments) == 2 and segments[0] == "episode":
+            return _replace(server.episodes, int(segments[1]), decoded)
+        if method == "DELETE" and len(segments) == 2 and segments[0] == "episodefile":
+            server.episode_files = [
+                item for item in server.episode_files if int(item["id"]) != int(segments[1])
+            ]
+            return Response(200, b"", {})
+        if method == "POST" and segments == ["command"]:
+            return _json(201, {"id": 1, "name": decoded["name"], "body": decoded})
+        if method == "POST" and len(segments) == 3 and segments[:2] == ["history", "failed"]:
+            return Response(200, b"", {})
         return _json(404, {"message": f"no fixture route for {method} {parts.path}"})
 
 
@@ -127,6 +153,13 @@ def json_response(status: int, payload: Any) -> Response:
 
 def _json(status: int, payload: Any) -> Response:
     return Response(status, json.dumps(payload).encode(), {"Content-Type": "application/json"})
+
+
+def _for_series(items: list[dict[str, Any]], query: dict[str, list[str]]) -> list[dict[str, Any]]:
+    wanted = query.get("seriesId")
+    if not wanted:
+        return copy.deepcopy(items)
+    return [copy.deepcopy(item) for item in items if str(item["seriesId"]) == wanted[0]]
 
 
 def _replace(series: list[dict[str, Any]], series_id: int, replacement: dict[str, Any]) -> Response:

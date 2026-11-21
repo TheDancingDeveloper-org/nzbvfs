@@ -36,18 +36,23 @@ def make_pair() -> MakePair:
         series_nzb: list[dict[str, Any]] | None = None,
         tags_disk: list[dict[str, Any]] | None = None,
         tags_nzb: list[dict[str, Any]] | None = None,
+        episodes_disk: list[dict[str, Any]] | None = None,
+        episodes_nzb: list[dict[str, Any]] | None = None,
     ) -> tuple[FakeArr, FakeArr, RoutingTransport]:
         disk = FakeArr(
             "sonarr-disk.test",
             "disk-key",
             series_disk if series_disk is not None else load("series_disk.json"),
             tags_disk if tags_disk is not None else load("tags_disk.json"),
+            episodes=episodes_disk if episodes_disk is not None else load("episodes_disk.json"),
+            episode_files=load("episodefiles_disk.json"),
         )
         nzb = FakeArr(
             "sonarr-nzb.test",
             "nzb-key",
             series_nzb if series_nzb is not None else load("series_nzb.json"),
             tags_nzb if tags_nzb is not None else load("tags_nzb.json"),
+            episodes=episodes_nzb if episodes_nzb is not None else load("episodes_nzb.json"),
         )
         return disk, nzb, RoutingTransport([disk, nzb])
 
