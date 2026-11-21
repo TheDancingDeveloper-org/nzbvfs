@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use nzbvfs_article::telemetry;
-use nzbvfs_article::{ArticleError, ArticleSource, Decoded, MessageId, SizeHint};
+use nzbvfs_article::{ArticleError, ArticleSource, Decoded, MessageId, Presence, SizeHint};
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use std::sync::Arc;
 
@@ -20,6 +20,10 @@ impl ArticleSource for Fixed {
             crc_ok: Some(true),
             meta: Default::default(),
         })
+    }
+
+    async fn exists(&self, _id: &MessageId) -> Presence {
+        Presence::Present
     }
 }
 

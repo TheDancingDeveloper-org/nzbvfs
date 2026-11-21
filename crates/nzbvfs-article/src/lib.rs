@@ -25,6 +25,24 @@ pub use repair::{
 };
 pub use yenc::{Decoded, YencMeta, decode_article};
 
+/// The answer to "is this article on the provider?", given without fetching
+/// its body.
+///
+/// `Unknown` covers every failure to ask (timeout, auth, protocol). It is
+/// never a miss: a provider that did not answer says nothing about the
+/// article.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Presence {
+    /// Some server answered that it has the article.
+    Present,
+    /// Every server answered that it does not have the article. `tried` is
+    /// in priority order.
+    Missing { tried: Vec<String> },
+    /// No server said the article is present, and at least one could not be
+    /// asked to a conclusion.
+    Unknown(ArticleError),
+}
+
 /// Where decoded article bytes come from.
 ///
 /// The trait is async and not object-safe on purpose: the engine holds one
@@ -36,4 +54,8 @@ pub trait ArticleSource: Send + Sync {
         id: &MessageId,
         hint: SizeHint,
     ) -> impl std::future::Future<Output = Result<Decoded, ArticleError>> + Send;
+
+    /// Whether the article is present, without transferring its body. Does
+    /// not write the miss cache or any playback counter.
+    fn exists(&self, id: &MessageId) -> impl std::future::Future<Output = Presence> + Send;
 }
