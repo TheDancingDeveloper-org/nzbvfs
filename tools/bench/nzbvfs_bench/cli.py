@@ -81,6 +81,8 @@ class Pick:
     start_offset: int
     window: int
     room_left: int
+    # True when the window was cut to the file's 2-98 % span: the stream stays inside it (§3.4).
+    window_cut: bool = False
 
 
 @dataclass
@@ -97,6 +99,7 @@ class Prepared:
     health_before: dict[str, Any] | None = None
     monitor: ApiMonitor | None = None
     readers: list[Reader] = field(default_factory=list)
+    ledger: Ledger | None = None
 
     def spec(self) -> RunSpec:
         return RunSpec(
@@ -111,7 +114,9 @@ class Prepared:
             run_id=self.run_id,
             bitrates_bps=[pick.bitrate_bps for pick in self.picks],
             bitrate_sources=[pick.bitrate_source for pick in self.picks],
-            start_offsets=[pick.start_offset for pick in self.picks],
+            windows=[(pick.start_offset, pick.start_offset + pick.window) for pick in self.picks],
+            window_cuts=[pick.window_cut for pick in self.picks],
+            ledger=self.ledger,
             discovery=self.discovery,
             health_before=self.health_before,
             monitor=self.monitor,
@@ -369,6 +374,7 @@ def prepare(args: argparse.Namespace, *, commit: bool, probe: Probe = probe_ffpr
                 start_offset=reservation.start,
                 window=reservation.length,
                 room_left=ledger.room_bytes(path, size),
+                window_cut=reservation.cut,
             )
         )
     if len(picks) < streams:
@@ -432,6 +438,7 @@ def prepare(args: argparse.Namespace, *, commit: bool, probe: Probe = probe_ffpr
         health_before=health_before,
         monitor=monitor,
         readers=readers,
+        ledger=ledger,
     )
 
 
