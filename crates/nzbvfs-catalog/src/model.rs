@@ -113,6 +113,17 @@ pub enum EntryKind {
     Dir,
 }
 
+/// A row a startup rebind dropped because, once the host mount prefix was
+/// stripped, it collided with another row. The newer row (the higher member
+/// id) was kept at the path; this records the loss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebindConflict {
+    pub path: String,
+    pub kept_member_id: i64,
+    pub dropped_member_id: i64,
+    pub recorded_at: i64,
+}
+
 /// The result of stat-ing a path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stat {
