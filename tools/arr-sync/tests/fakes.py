@@ -38,6 +38,7 @@ class FakeArr:
     fail_status: int | None = None
     episodes: list[dict[str, Any]] = field(default_factory=list)
     episode_files: list[dict[str, Any]] = field(default_factory=list)
+    media_management: dict[str, Any] = field(default_factory=lambda: {"recycleBin": ""})
     lookup: list[dict[str, Any]] = field(default_factory=list)
     root_folders: list[dict[str, Any]] = field(default_factory=list)
     quality_profiles: list[dict[str, Any]] = field(default_factory=list)
@@ -159,6 +160,8 @@ class RoutingTransport:
             return _json(201, added)
         if method == "GET" and segments == ["series", "lookup"]:
             return _json(200, server.lookup)
+        if method == "GET" and segments == ["config", "mediamanagement"]:
+            return _json(200, server.media_management)
         if method == "GET" and segments == ["rootfolder"]:
             return _json(200, server.root_folders)
         if method == "GET" and segments == ["qualityprofile"]:

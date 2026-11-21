@@ -18,6 +18,7 @@ DEFAULT_TAG_DISK = "owner:disk"
 DEFAULT_TAG_NZB = "owner:nzb"
 DEFAULT_STATE_PATH = "arr-sync-state.sqlite"
 DEFAULT_MAX_SWAPS_PER_DAY = 20
+DEFAULT_PROBES_PER_DAY = 3
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -59,6 +60,11 @@ class Config:
     radarr_disk: InstanceConfig | None = None
     radarr_nzb: InstanceConfig | None = None
     swap_to_disk: bool = False
+    swap_to_nzb: bool = False
+    require_recycle_bin: bool = True
+    probes_per_day: int = DEFAULT_PROBES_PER_DAY
+    nzb_root_folder: str | None = None
+    nzb_quality_profile_id: int | None = None
     state_path: str = DEFAULT_STATE_PATH
     max_swaps_per_day: int = DEFAULT_MAX_SWAPS_PER_DAY
     nzbvfs: NzbvfsConfig | None = None
@@ -93,13 +99,26 @@ class Config:
             raise ConfigError("ARR_SYNC_TAG_DISK and ARR_SYNC_TAG_NZB must differ")
 
         swap_to_disk = _bool(source, "ARR_SYNC_SWAP_TO_DISK", False)
-        nzbvfs = _nzbvfs(source, required=swap_to_disk)
+        swap_to_nzb = _bool(source, "ARR_SYNC_SWAP_TO_NZB", False)
+        nzbvfs = _nzbvfs(source, required=swap_to_disk or swap_to_nzb)
+        nzb_root_folder = _text(source, "ARR_SYNC_NZB_ROOT_FOLDER", "") or None
+        if swap_to_nzb and nzb_root_folder is None:
+            raise ConfigError(
+                "ARR_SYNC_NZB_ROOT_FOLDER is required when ARR_SYNC_SWAP_TO_NZB is on"
+            )
 
         return cls(
             sonarr_disk=sonarr_disk,
             sonarr_nzb=sonarr_nzb,
             dry_run=_bool(source, "ARR_SYNC_DRY_RUN", True),
             swap_to_disk=swap_to_disk,
+            swap_to_nzb=swap_to_nzb,
+            require_recycle_bin=_bool(source, "ARR_SYNC_REQUIRE_RECYCLE_BIN", True),
+            probes_per_day=_non_negative_int(
+                source, "ARR_SYNC_PROBES_PER_DAY", DEFAULT_PROBES_PER_DAY
+            ),
+            nzb_root_folder=nzb_root_folder,
+            nzb_quality_profile_id=_optional_int(source, "ARR_SYNC_NZB_QUALITY_PROFILE_ID"),
             state_path=_text(source, "ARR_SYNC_STATE", DEFAULT_STATE_PATH),
             max_swaps_per_day=_non_negative_int(
                 source, "ARR_SYNC_MAX_SWAPS_PER_DAY", DEFAULT_MAX_SWAPS_PER_DAY

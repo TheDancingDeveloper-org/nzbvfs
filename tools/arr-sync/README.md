@@ -15,8 +15,8 @@ of them, and that instance owns it.
   `episodes_resolved_total` increment are emitted per episode.
 
 Probes are nzb episode ids passed to `PairSyncer(probes=...)`; a probe is never
-resolved. Nothing in this version fills that set. The swap work (WI-4453) will
-read it from its state file.
+resolved. The open probes of the disk-to-Usenet swap are read from the state
+file each cycle (see below).
 
 One log line (`shared`) and one `shared_series_total` increment are emitted per
 series on both instances per cycle.
@@ -62,6 +62,11 @@ repository.
 | `ARR_SYNC_MAX_SWAPS_PER_DAY` | `20` | Disk swaps started per UTC day |
 | `ARR_SYNC_DISK_ROOT_FOLDER` | first root folder on sonarr-disk | Root folder for a series added to sonarr-disk |
 | `ARR_SYNC_DISK_QUALITY_PROFILE_ID` | first quality profile on sonarr-disk | Profile for a series added to sonarr-disk |
+| `ARR_SYNC_SWAP_TO_NZB` | `false` | Move disk episodes to Usenet once they pass the probe gates (see below) |
+| `ARR_SYNC_NZB_ROOT_FOLDER` | required when swaps to nzb are on | Root folder for a series added to sonarr-nzb (the nzbvfs library) |
+| `ARR_SYNC_NZB_QUALITY_PROFILE_ID` | first quality profile on sonarr-nzb | Profile for a series added to sonarr-nzb |
+| `ARR_SYNC_PROBES_PER_DAY` | `3` | Disk episodes probed on Usenet per UTC day |
+| `ARR_SYNC_REQUIRE_RECYCLE_BIN` | `1` | When on, a disk delete is refused unless sonarr-disk has a recycle bin configured; `0` skips the check |
 
 ## Swapping an unplayable episode to disk
 
@@ -96,7 +101,42 @@ no state file is created.
 Once a disk swap has started, the daily cap (`ARR_SYNC_MAX_SWAPS_PER_DAY`) is
 checked; over the cap, the swap waits and is retried next cycle.
 
-Not yet covered: moving a disk episode back to Usenet (WI-4453).
+## Moving a disk episode to Usenet
+
+Off by default: `ARR_SYNC_SWAP_TO_NZB=true` turns it on. It deletes the disk
+copy, so it has its own guards and is tested both ways.
+
+A few disk-owned episodes a day (`ARR_SYNC_PROBES_PER_DAY`) are probed. The
+series is added to sonarr-nzb if absent, the episode is monitored there and
+searched. Disk keeps ownership and its file. The probe is left monitored on
+both sides; the pair planner does not resolve it.
+
+Every gate must pass:
+
+1. the nzb file is imported;
+2. its quality is equal or better than the disk file's, by the disk series'
+   quality profile order (a later item in the profile is better, as in Sonarr's
+   cutoff order);
+3. nzbvfs reports the file `healthy` on three full audits spanning at least 21
+   days.
+
+Then the swap waits for a sample audit that is `healthy` and was checked after
+the gates passed. The delete happens in the same cycle as that audit. A cycle
+that finds it not healthy cancels the swap: the disk monitor is restored and
+the nzb file unlinked. Otherwise the disk episode is unmonitored, the nzb
+episode monitored, and the disk file deleted through the Sonarr API (outcome
+`swapped`, locked for 30 days).
+
+A probe that fails a gate, or has not passed within 30 days, is dropped: the
+nzb file is unlinked, nothing on disk changes, and the episode is locked for 30
+days (outcome `dropped`).
+
+The delete needs sonarr-disk's recycle bin to be configured, so a deleted file
+is recoverable. Without one the swap is refused, logged and counted
+(`arr_sync_swap_refused_total`). `ARR_SYNC_REQUIRE_RECYCLE_BIN=0` allows it.
+
+The same daily cap (`ARR_SYNC_MAX_SWAPS_PER_DAY`) applies, counted per
+direction. Each step is recorded before the next one runs, as above.
 
 ## Running
 

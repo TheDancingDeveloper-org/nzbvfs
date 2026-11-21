@@ -99,7 +99,7 @@ class SwapCycle:
         self._outcomes = {}
         started = 0
 
-        for row in self.store.active():
+        for row in self.store.active(DIRECTION):
             if not self.apply:
                 self.log.info(
                     "dry-run would resume swap key=%s S%02dE%02d step=%s",
@@ -285,18 +285,8 @@ class SwapCycle:
         return self._set(row, step="disk_monitor", disk_series_id=int(series["id"]))
 
     def _add_disk_series(self, key: str) -> dict[str, Any]:
-        if not key.startswith("tvdb:"):
-            raise SwapError(f"cannot add {key} to sonarr-disk: no TVDB id")
-        tvdb_id = key.removeprefix("tvdb:")
-        matches = [
-            item for item in self.disk.lookup_series(key) if str(item.get("tvdbId", "")) == tvdb_id
-        ]
-        if not matches:
-            raise SwapError(f"sonarr-disk lookup found no series for {key}")
-        root = self._root_folder_path()
-        profile = self._quality_profile_id()
         self.log.info("adding series to sonarr-disk key=%s unmonitored", key)
-        return self.disk.add_series(dict(matches[0], rootFolderPath=root, qualityProfileId=profile))
+        return add_series(self.disk, key, self._root_folder_path(), self._quality_profile_id())
 
     def _root_folder_path(self) -> str:
         if self.disk_root_folder:
@@ -406,6 +396,17 @@ class SwapCycle:
             if int(item["id"]) == file_id:
                 return str(item.get("path") or "")
         return None
+
+
+def add_series(client: SonarrClient, key: str, root: str, profile: int) -> dict[str, Any]:
+    """Add the series for a TVDB key from the instance's own lookup, unmonitored."""
+    if not key.startswith("tvdb:"):
+        raise SwapError(f"cannot add {key} to {client.instance.name}: no TVDB id")
+    tvdb_id = key.removeprefix("tvdb:")
+    matches = [item for item in client.lookup_series(key) if str(item.get("tvdbId", "")) == tvdb_id]
+    if not matches:
+        raise SwapError(f"{client.instance.name} lookup found no series for {key}")
+    return client.add_series(dict(matches[0], rootFolderPath=root, qualityProfileId=profile))
 
 
 def _season_episode(episode: dict[str, Any]) -> tuple[int, int]:
