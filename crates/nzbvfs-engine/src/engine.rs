@@ -16,6 +16,7 @@ use crate::error::{OpenError, invalid};
 use crate::layout::Layout;
 use crate::member::Member;
 use crate::open;
+use crate::prefetch::{PrefetchPool, PrefetchStats};
 use crate::recovery::{RepairContext, RepairPolicy, RepairState, RepairStatus};
 use crate::source::ByteSource;
 use crate::volume::Volume;
@@ -26,7 +27,7 @@ pub struct Engine<S: ByteSource> {
     source: Arc<S>,
     max_open: usize,
     repair: Option<RepairPolicy>,
-    prefetch: Option<Arc<tokio::sync::Semaphore>>,
+    prefetch: Option<PrefetchPool>,
     cache: Mutex<Cache<S>>,
 }
 
@@ -116,12 +117,18 @@ impl<S: ByteSource> Engine<S> {
     }
 
     /// Prefetch articles ahead of reads on reopened releases, with at most
-    /// `concurrency` background fetches in flight engine-wide. Use only with
-    /// a caching source. `0` leaves prefetch off.
+    /// `concurrency` background fetches in flight engine-wide, shared
+    /// round-robin between the streams that want them. Use only with a
+    /// caching source. `0` leaves prefetch off.
     pub fn with_prefetch(mut self, concurrency: usize) -> Self {
-        self.prefetch =
-            (concurrency > 0).then(|| Arc::new(tokio::sync::Semaphore::new(concurrency)));
+        self.prefetch = (concurrency > 0).then(|| PrefetchPool::new(concurrency));
         self
+    }
+
+    /// The readahead budget's queue depth and use, or `None` when prefetch
+    /// is off.
+    pub fn prefetch_stats(&self) -> Option<PrefetchStats> {
+        self.prefetch.as_ref().map(PrefetchPool::stats)
     }
 
     pub fn max_open(&self) -> usize {
@@ -202,8 +209,8 @@ impl<S: ByteSource> Engine<S> {
         let mut volumes = Vec::with_capacity(layout.volumes.len());
         for volume in &layout.volumes {
             let volume = Volume::from_layout(volume, self.source.clone())?;
-            if let Some(permits) = &self.prefetch {
-                volume.attach_prefetch(permits.clone());
+            if let Some(pool) = &self.prefetch {
+                volume.attach_prefetch(pool);
             }
             volumes.push(Arc::new(volume));
         }
