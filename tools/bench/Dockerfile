@@ -10,6 +10,10 @@ RUN python -m pip install --no-cache-dir --prefix=/install .
 
 FROM python:3.12-slim-bookworm
 
+# Links the GHCR package to the repo, so its access (and the estate pull
+# secret) follows the repository rather than a private unlinked package.
+LABEL org.opencontainers.image.source=https://github.com/TheDancingDeveloper-org/nzbvfs
+
 # ffprobe gives each release its real bitrate (design §3.3); without it the
 # harness falls back to --bitrate-mbps.
 RUN apt-get update \
