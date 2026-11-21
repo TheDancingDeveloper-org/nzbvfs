@@ -433,7 +433,12 @@ async fn probe_rar<S: ByteSource>(
                 let expected =
                     rar_layout::expected_end(&volume, format, head.header_key.as_ref(), data_end)
                         .await?;
-                if expected != length {
+                if expected < length {
+                    // A release tool may zero-pad a volume to a round size
+                    // past its end-of-archive block (WI-4440). Only that
+                    // bounded, all-zero tail is accepted.
+                    rar_layout::check_zero_padding(&volume, expected, length).await?;
+                } else if expected != length {
                     return Err(mismatch(
                         expected,
                         length,

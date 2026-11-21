@@ -742,3 +742,123 @@ fn a_version_1_layout_still_loads_without_a_key() {
     let error = Layout::from_json(&keyed).unwrap_err();
     assert!(error.to_string().contains("no key"), "{error}");
 }
+
+/// Post `volumes` as `*.partN.rar` and try to open the release.
+async fn open_posted_volumes(
+    volumes: &[Vec<u8>],
+) -> (
+    Result<Arc<nzbvfs_engine::Release<AtlasArticleSource>>, OpenError>,
+    MockNntpServer,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ArticleStore::new();
+    let mut files = Vec::new();
+    for (index, bytes) in volumes.iter().enumerate() {
+        let name = format!("Episode.S01E01.part{}.rar", index + 1);
+        let posted = yenc::post_file(&name, bytes, &PostOptions::default(), &mut |article| {
+            store.insert(article)
+        });
+        files.push(NzbFile::from_posted(POSTER, DATE, &posted));
+    }
+    let nzb_path = tmp.path().join("padded.nzb");
+    nzb::write(&nzb_path, &files).unwrap();
+    let nzb = Nzb::open(&nzb_path).unwrap();
+    let server = MockNntpServer::start(store, MockServerConfig::default())
+        .await
+        .unwrap();
+    let source = Arc::new(AtlasArticleSource::with_config(
+        &[server_config(server.port())],
+        SourceConfig::default(),
+    ));
+    let opened = Engine::with_default_capacity(source)
+        .open("padded", &nzb)
+        .await;
+    (opened, server)
+}
+
+fn assert_size_mismatch(
+    result: Result<Arc<nzbvfs_engine::Release<AtlasArticleSource>>, OpenError>,
+) {
+    match result {
+        Err(OpenError::SizeMismatch { .. }) => {}
+        Err(other) => panic!("expected SizeMismatch, got {other}"),
+        Ok(_) => panic!("a volume with unexplained trailing bytes must not open"),
+    }
+}
+
+/// WI-4440: release tools zero-pad each volume to a round size after the
+/// end-of-archive block (live: 99,999,982 -> 100,000,000, +18; and
+/// 104,857,593 -> 104,857,600, +7). The padding is read and accepted, and the
+/// member's offsets and bytes do not change.
+async fn assert_zero_padded_volumes_open(kind: FixtureKind, gap: usize) {
+    let data = media_bytes(120 * 1024);
+    let plain = match kind {
+        FixtureKind::Rar5 => nzbvfs_fixture::rar::rar5_volumes(MEDIA, &data, 3),
+        FixtureKind::Rar4 => nzbvfs_fixture::rar::rar4_volumes(MEDIA, &data, 3),
+        _ => unreachable!("only RAR fixtures are padded"),
+    };
+    let reference = {
+        let (opened, _server) = open_posted_volumes(&plain).await;
+        opened.unwrap().member(0).unwrap().layout().chunks.clone()
+    };
+
+    // Pad every volume to the same round size: `gap` bytes past the longest.
+    let size = plain.iter().map(Vec::len).max().unwrap() + gap;
+    let mut padded = plain.clone();
+    nzbvfs_fixture::rar::zero_pad_volumes(&mut padded, size);
+
+    let (opened, _server) = open_posted_volumes(&padded).await;
+    let release = opened.unwrap_or_else(|error| panic!("{kind:?} +{gap}: {error}"));
+    let member = release.member(0).unwrap();
+    assert_eq!(member.size(), data.len() as u64);
+    let chunks = &member.layout().chunks;
+    assert_eq!(chunks.len(), reference.len());
+    for (padded, plain) in chunks.iter().zip(&reference) {
+        assert_eq!(padded.data_start, plain.data_start, "offsets are unchanged");
+        assert_eq!(padded.len, plain.len, "lengths are unchanged");
+    }
+    release.layout().validate().unwrap();
+    let mut whole = vec![0u8; data.len()];
+    member.read_at(0, &mut whole).await.unwrap();
+    assert_eq!(whole, data, "{kind:?} +{gap} member is byte-exact");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4440_zero_padded_rar_volumes_open_with_exact_member_offsets() {
+    assert_zero_padded_volumes_open(FixtureKind::Rar5, 18).await;
+    assert_zero_padded_volumes_open(FixtureKind::Rar5, 7).await;
+    assert_zero_padded_volumes_open(FixtureKind::Rar4, 18).await;
+    assert_zero_padded_volumes_open(FixtureKind::Rar4, 7).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4440_unexplained_trailing_bytes_still_fail_the_invariant() {
+    let data = media_bytes(120 * 1024);
+    let base = nzbvfs_fixture::rar::rar5_volumes(MEDIA, &data, 3);
+
+    // A non-zero byte in the padding.
+    let mut dirty = base.clone();
+    dirty[0].extend_from_slice(&[0, 0, 0, 1, 0, 0, 0]);
+    let (opened, _server) = open_posted_volumes(&dirty).await;
+    assert_size_mismatch(opened);
+
+    // Padding above the cap, even though every byte is zero.
+    let mut huge = base.clone();
+    let len = huge[0].len() + 64 * 1024 + 1;
+    huge[0].resize(len, 0);
+    let (opened, _server) = open_posted_volumes(&huge).await;
+    assert_size_mismatch(opened);
+
+    // Exactly the cap is accepted (the bound is inclusive).
+    let mut at_cap = base.clone();
+    let len = at_cap[0].len() + 64 * 1024;
+    at_cap[0].resize(len, 0);
+    let (opened, _server) = open_posted_volumes(&at_cap).await;
+    opened.expect("padding at the cap opens");
+
+    // A volume truncated by one byte: the end block is cut short.
+    let mut cut = base.clone();
+    cut[0].pop();
+    let (opened, _server) = open_posted_volumes(&cut).await;
+    assert!(opened.is_err(), "a volume short by one byte must not open");
+}
