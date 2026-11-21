@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,6 +20,10 @@ pub struct MockServerConfig {
     pub username: String,
     pub password: String,
     pub missing: BTreeSet<String>,
+    /// Delay before answering each `BODY`/`ARTICLE`/`HEAD`/`STAT`, standing
+    /// in for a provider's round trip. Zero (the default) answers at once.
+    /// Concurrency tests use it so a serialised path shows up as wall time.
+    pub latency: Duration,
 }
 
 impl Default for MockServerConfig {
@@ -27,6 +32,7 @@ impl Default for MockServerConfig {
             username: "fixture".into(),
             password: "fixture".into(),
             missing: BTreeSet::new(),
+            latency: Duration::ZERO,
         }
     }
 }
@@ -37,7 +43,15 @@ impl MockServerConfig {
             username: username.into(),
             password: password.into(),
             missing: BTreeSet::new(),
+            latency: Duration::ZERO,
         }
+    }
+
+    /// Answer every article request `latency` late. Each connection waits on
+    /// its own, so N connections still overlap their waits.
+    pub fn with_latency(mut self, latency: Duration) -> Self {
+        self.latency = latency;
+        self
     }
 
     pub fn missing<I, S>(mut self, ids: I) -> Self
@@ -239,6 +253,9 @@ async fn serve_connection(
                     .inner
                     .article_requests
                     .fetch_add(1, Ordering::Relaxed);
+                if !config.latency.is_zero() {
+                    tokio::time::sleep(config.latency).await;
+                }
                 let message_id = rest.trim_start_matches('<').trim_end_matches('>');
                 let wanted = format!("<{message_id}>");
                 match article_for(&store, &config, &wanted) {
