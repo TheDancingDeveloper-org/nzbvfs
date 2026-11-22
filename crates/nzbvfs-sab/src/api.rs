@@ -409,6 +409,17 @@ impl<S: ByteSource + 'static> SabService<S> {
             }));
         }
 
+        // SABnzbd's queue is first-in, first-out: the oldest pending job is
+        // index 0. Keep that order, then renumber so `index` matches it.
+        slots.sort_by(|a, b| {
+            a["time_added"]
+                .as_i64()
+                .cmp(&b["time_added"].as_i64())
+                .then_with(|| a["nzo_id"].as_str().cmp(&b["nzo_id"].as_str()))
+        });
+        for (position, slot) in slots.iter_mut().enumerate() {
+            slot["index"] = json!(position);
+        }
         let start = unsigned_param(request, "start");
         let limit = unsigned_param(request, "limit");
         let matched = slots.len();
@@ -569,6 +580,14 @@ impl<S: ByteSource + 'static> SabService<S> {
             }));
         }
 
+        // SABnzbd lists history newest-first. Sonarr and Radarr read only the
+        // first page, so the order must be fixed before start/limit applies.
+        slots.sort_by(|a, b| {
+            b["completed"]
+                .as_i64()
+                .cmp(&a["completed"].as_i64())
+                .then_with(|| a["nzo_id"].as_str().cmp(&b["nzo_id"].as_str()))
+        });
         let start = unsigned_param(request, "start");
         let limit = unsigned_param(request, "limit");
         let matched = slots.len();
