@@ -53,7 +53,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push
+      - name: Build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         env:
           APPZ4FUN_CI_READ_TOKEN: ${{ secrets.APPZ4FUN_CI_READ_TOKEN }}
@@ -66,7 +66,10 @@ jobs:
           # it is read from); a bare name is not a documented form.
           secret-envs: |
             APPZ4FUN_CI_READ_TOKEN=APPZ4FUN_CI_READ_TOKEN
-          push: true
+          # Loaded into the local daemon, not pushed: the smoke test below runs
+          # this exact image, and the push step pushes that same image.
+          push: false
+          load: true
           tags: |
             ${{ steps.name.outputs.image }}:sha-${{ github.sha }}
             ${{ steps.name.outputs.image }}:main
@@ -74,6 +77,23 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           provenance: mode=min
+      - name: Smoke test nzbvfs binary
+        # Runs the binary as the runtime user (abc) with the image's own
+        # entrypoint bypassed. --reset-audit-breaker needs no provider or FUSE
+        # and exits 0 once the catalogue opens; a binary that cannot be
+        # executed (exit 126, the WI-4477 failure) fails the job before any push.
+        run: |
+          set -euo pipefail
+          img="${{ steps.name.outputs.image }}:sha-${{ github.sha }}"
+          out=$(docker run --rm --user abc --entrypoint /usr/local/bin/nzbvfs "$img" --reset-audit-breaker 2>&1) \
+            || { echo "$out"; echo "::error::nzbvfs smoke test failed: the binary does not run as abc"; exit 1; }
+          echo "$out"
+          grep -q 'audit breaker cleared' <<<"$out"
+      - name: Push nzbvfs image
+        run: |
+          set -euo pipefail
+          docker push "${{ steps.name.outputs.image }}:sha-${{ github.sha }}"
+          docker push "${{ steps.name.outputs.image }}:main"
 
   arr-sync:
     name: arr-sync
@@ -96,12 +116,13 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push
+      - name: Build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: tools/arr-sync
           file: tools/arr-sync/Dockerfile
-          push: true
+          push: false
+          load: true
           tags: |
             ${{ steps.name.outputs.image }}:sha-${{ github.sha }}
             ${{ steps.name.outputs.image }}:main
@@ -109,6 +130,18 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           provenance: mode=min
+      - name: Smoke test arr-sync entrypoint
+        # Runs as the image's runtime UID (65532) and exits 0 only if the
+        # installed entrypoint starts.
+        run: |
+          set -euo pipefail
+          img="${{ steps.name.outputs.image }}:sha-${{ github.sha }}"
+          docker run --rm --user 65532:65532 "$img" --version
+      - name: Push arr-sync image
+        run: |
+          set -euo pipefail
+          docker push "${{ steps.name.outputs.image }}:sha-${{ github.sha }}"
+          docker push "${{ steps.name.outputs.image }}:main"
 
   bench:
     name: bench
@@ -131,12 +164,13 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push
+      - name: Build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: tools/bench
           file: tools/bench/Dockerfile
-          push: true
+          push: false
+          load: true
           tags: |
             ${{ steps.name.outputs.image }}:sha-${{ github.sha }}
             ${{ steps.name.outputs.image }}:main
@@ -144,3 +178,15 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           provenance: mode=min
+      - name: Smoke test bench entrypoint
+        # Runs as the image's runtime UID (1000) and exits 0 only if the
+        # installed entrypoint starts.
+        run: |
+          set -euo pipefail
+          img="${{ steps.name.outputs.image }}:sha-${{ github.sha }}"
+          docker run --rm --user 1000:1000 "$img" --help >/dev/null
+      - name: Push bench image
+        run: |
+          set -euo pipefail
+          docker push "${{ steps.name.outputs.image }}:sha-${{ github.sha }}"
+          docker push "${{ steps.name.outputs.image }}:main"
