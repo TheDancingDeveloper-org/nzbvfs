@@ -306,7 +306,10 @@ behaviour and metadata latency (readdir+stat about 16 ms per entry).
 **Changes.**
 
 - `open` returns `FOPEN_KEEP_CACHE` for catalogue members; the page cache
-  survives re-opens. Invalidation rule: see "FUSE tuning" in operations.md.
+  survives re-opens. `FUSE_AUTO_INVAL_DATA` is requested, and the first open
+  after a member row changes is answered without the flag. There is no
+  `notify_inval_inode`; see "FUSE tuning" in operations.md for the exact rule
+  and its one gap.
 - Catalogue files get a 300 s attribute/entry TTL (`NZBVFS_ATTR_TTL_SECS`);
   directories keep 1 s (`NZBVFS_DIR_TTL_SECS`), so a new release appears
   within a second.
@@ -322,7 +325,8 @@ behaviour and metadata latency (readdir+stat about 16 ms per entry).
 
 **Verified.** `cargo nextest run -p nzbvfs-fuse -p nzbvfs`, clippy
 `-D warnings` and fmt (see the commit). The mount tests skip where `/dev/fuse`
-is absent, and the build pod has none.
+is absent, and the build pod has none. The CI `fuse` job runs `t11`,
+`ttl_and_threads` and `mount_entry` on a runner with `/dev/fuse`.
 
 **Before/after on Node B: not measured.** Record on the next prod run, with
 the same files before and after:
@@ -340,3 +344,9 @@ under the connection mutex on every call. Worker threads keep a slow call off
 the session thread, but parallel catalogue calls still serialise there. The
 long TTL is what cuts the call count; making the catalogue read concurrently
 or caching its namespace is separate work.
+
+Honesty note: because of that mutex, "N parallel stats take about one stat's
+time" is **not** claimed or tested for catalogue-bound calls. The pool test
+(`dispatch.rs`) shows the worker pool itself runs slow jobs in parallel; the
+FuseFs test (`ttl_and_threads.rs`) shows parallel stats through the catalogue
+all succeed, with no timing claim.

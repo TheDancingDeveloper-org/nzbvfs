@@ -100,10 +100,10 @@ jobs:
           if ! cargo nextest --version 2>/dev/null | grep -Fx 'cargo-nextest 0.9.103'; then
             cargo install --locked cargo-nextest --version 0.9.103 --force
           fi
-      # T11 skips only when /dev/fuse is absent, so this is a real mount test
+      # The FUSE tests skip only when /dev/fuse is absent, so this is a real mount test
       # on a FUSE-capable runner and an honest skip on one that is not.
       - name: T11 FUSE mount
-        run: cargo nextest run -p nzbvfs-fuse -E 'test(t11)' --no-tests=pass
+        run: cargo nextest run -p nzbvfs-fuse -E 'test(t11) | binary(ttl_and_threads) | binary(mount_entry)' --no-tests=pass
       - name: Report /dev/fuse presence
         if: always()
         run: |
