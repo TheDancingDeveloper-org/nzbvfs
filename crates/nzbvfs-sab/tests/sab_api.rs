@@ -1220,3 +1220,161 @@ async fn handler_is_callable_without_a_socket() {
     assert_eq!(body, json!({"status": true}));
     let _: BTreeSet<String> = BTreeSet::new();
 }
+
+/// Insert a job straight into the catalogue with its own time, so the order
+/// tests control completion (or queue-add) time without a second NNTP fixture.
+fn insert_job(harness: &Harness, nzo: &str, category: &str, mtime: i64, nzb: &[u8], ready: bool) {
+    let size = nzbvfs_nzb::Nzb::parse_bytes(nzb).unwrap().total_bytes();
+    let row = nzbvfs_catalog::NewMember::new(
+        format!("{COMPLETE_DIR}/{category}/{nzo}/{MEDIA}"),
+        nzb.to_vec(),
+        0,
+        size,
+        mtime,
+    )
+    .with_sab_nzo_id(nzo)
+    .with_category(category);
+    let row_id = harness.catalog.insert(&row).unwrap();
+    if ready {
+        harness
+            .catalog
+            .mark_ready(row_id, &completed_layout(size), mtime)
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_lists_newest_completion_first_and_pages_after_that() {
+    let fixture = fixture_release(false).await;
+    let nzb = fixture.nzb.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let _release_on_drop = GateReleaser(gate.clone());
+    let harness = start_service(
+        fixture,
+        gate.clone(),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+    )
+    .await;
+
+    // The oldest completion has the alphabetically first id and the newest the
+    // middle one, so only a real completion-time sort puts the newest on page 1.
+    insert_job(&harness, "SABnzbd_nzo_a", "tv", 1_000, &nzb, true);
+    insert_job(&harness, "SABnzbd_nzo_b", "tv", 3_000, &nzb, true);
+    insert_job(&harness, "SABnzbd_nzo_c", "tv", 2_000, &nzb, true);
+
+    let page1 = api(harness.addr, "mode=history&start=0&limit=2")
+        .await
+        .json();
+    assert_eq!(
+        page1["history"]["noofslots"], 3,
+        "noofslots is the total, not the page size"
+    );
+    assert_eq!(
+        ids_of(&page1["history"]),
+        vec!["SABnzbd_nzo_b".to_string(), "SABnzbd_nzo_c".to_string()]
+    );
+
+    // start/limit page through the same newest-first order.
+    let page2 = api(harness.addr, "mode=history&start=2&limit=2")
+        .await
+        .json();
+    assert_eq!(ids_of(&page2["history"]), vec!["SABnzbd_nzo_a".to_string()]);
+    let middle = api(harness.addr, "mode=history&start=1&limit=1")
+        .await
+        .json();
+    assert_eq!(
+        ids_of(&middle["history"]),
+        vec!["SABnzbd_nzo_c".to_string()]
+    );
+    let all = api(harness.addr, "mode=history&start=0&limit=0")
+        .await
+        .json();
+    assert_eq!(
+        ids_of(&all["history"]),
+        vec![
+            "SABnzbd_nzo_b".to_string(),
+            "SABnzbd_nzo_c".to_string(),
+            "SABnzbd_nzo_a".to_string()
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_category_filter_applies_before_order_and_paging() {
+    let fixture = fixture_release(false).await;
+    let nzb = fixture.nzb.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let _release_on_drop = GateReleaser(gate.clone());
+    let harness = start_service(
+        fixture,
+        gate.clone(),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+    )
+    .await;
+
+    insert_job(&harness, "SABnzbd_nzo_a", "tv", 1_000, &nzb, true);
+    insert_job(&harness, "SABnzbd_nzo_b", "tv", 3_000, &nzb, true);
+    insert_job(&harness, "SABnzbd_nzo_c", "tv", 2_000, &nzb, true);
+    // The newest of all is a movie, so it leads only the unfiltered list.
+    insert_job(&harness, "SABnzbd_nzo_movie", "movies", 5_000, &nzb, true);
+
+    let unfiltered = api(harness.addr, "mode=history&start=0&limit=1")
+        .await
+        .json();
+    assert_eq!(unfiltered["history"]["noofslots"], 4);
+    assert_eq!(
+        ids_of(&unfiltered["history"]),
+        vec!["SABnzbd_nzo_movie".to_string()]
+    );
+
+    let tv_first = api(harness.addr, "mode=history&cat=tv&start=0&limit=1")
+        .await
+        .json();
+    assert_eq!(
+        tv_first["history"]["noofslots"], 3,
+        "the count is the filtered total"
+    );
+    assert_eq!(
+        ids_of(&tv_first["history"]),
+        vec!["SABnzbd_nzo_b".to_string()]
+    );
+
+    let tv_second = api(harness.addr, "mode=history&cat=tv&start=1&limit=1")
+        .await
+        .json();
+    assert_eq!(
+        ids_of(&tv_second["history"]),
+        vec!["SABnzbd_nzo_c".to_string()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_lists_oldest_pending_job_first() {
+    let fixture = fixture_release(false).await;
+    let nzb = fixture.nzb.clone();
+    // Keep the gate shut so the pending rows stay queued for the whole test.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let _release_on_drop = GateReleaser(gate.clone());
+    let harness = start_service(
+        fixture,
+        gate.clone(),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+    )
+    .await;
+
+    // SABnzbd's queue is FIFO: the job added first is index 0, whatever its id.
+    insert_job(&harness, "SABnzbd_nzo_z", "tv", 1_000, &nzb, false);
+    insert_job(&harness, "SABnzbd_nzo_m", "tv", 2_000, &nzb, false);
+
+    let queue = api(harness.addr, "mode=queue&start=0&limit=0").await.json();
+    assert_eq!(
+        ids_of(&queue["queue"]),
+        vec!["SABnzbd_nzo_z".to_string(), "SABnzbd_nzo_m".to_string()]
+    );
+    assert_eq!(queue["queue"]["slots"][0]["index"], 0);
+    assert_eq!(queue["queue"]["slots"][1]["index"], 1);
+    assert_eq!(queue["queue"]["noofslots"], 2);
+}
