@@ -325,9 +325,10 @@ class ProbeCycle:
         if nzb_file is None:
             return self._drop(row, "nzb file gone before the swap")
         path = str(nzb_file.get("path") or "")
-        if row.release is None and path:
-            row = self._set(row, release=release_of(path))
         member = snapshot.get(path)
+        if row.release is None and path:
+            name = member.release if member is not None else None
+            row = self._set(row, release=name or release_of(path))
         if member is None or not _checked_since(member, row.gates_at):
             return None
         if member.state != STATE_HEALTHY:

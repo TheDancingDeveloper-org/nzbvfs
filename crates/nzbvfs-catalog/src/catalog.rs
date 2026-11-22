@@ -14,7 +14,7 @@ use crate::model::{DirEntry, EntryKind, Member, NewMember, RebindConflict, Stat,
 use crate::path::{ancestors, like_subtree, name, normalize, parent, within};
 
 const MEMBER_COLUMNS: &str = "id, path, nzb_blob, member_index, size, mtime, layout_json, \
-                              state, sab_nzo_id, category, error";
+                              state, sab_nzo_id, category, error, release_name";
 
 /// Where a release came from: the SAB job, its NZB bytes and its category.
 /// Every member row copies these, so they travel together.
@@ -23,6 +23,8 @@ pub struct ReleaseOrigin<'a> {
     pub nzo_id: &'a str,
     pub nzb_blob: &'a [u8],
     pub category: &'a str,
+    /// The release's SAB name, stored on every member row (WI-4486).
+    pub release_name: &'a str,
 }
 
 /// A sqlite catalogue shared cheaply between threads.
@@ -117,8 +119,8 @@ impl Catalog {
         let inserted = tx.execute(
             "INSERT INTO members
                 (path, nzb_blob, member_index, size, mtime, layout_json,
-                 state, sab_nzo_id, category, error)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'pending', ?6, ?7, NULL)",
+                 state, sab_nzo_id, category, error, release_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 'pending', ?6, ?7, NULL, ?8)",
             params![
                 path,
                 member.nzb_blob,
@@ -127,6 +129,7 @@ impl Catalog {
                 member.mtime,
                 member.sab_nzo_id,
                 member.category,
+                member.release_name,
             ],
         );
         match inserted {
@@ -315,8 +318,8 @@ impl Catalog {
             tx.execute(
                 "INSERT INTO members
                     (path, nzb_blob, member_index, size, mtime, layout_json,
-                     state, sab_nzo_id, category, error)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ready', ?7, ?8, NULL)",
+                     state, sab_nzo_id, category, error, release_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'ready', ?7, ?8, NULL, ?9)",
                 params![
                     path,
                     origin.nzb_blob,
@@ -326,6 +329,7 @@ impl Catalog {
                     json,
                     origin.nzo_id,
                     origin.category,
+                    origin.release_name,
                 ],
             )
             .map_err(|error| {
@@ -822,6 +826,7 @@ type RawMember = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 fn raw_member(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMember> {
@@ -837,6 +842,7 @@ fn raw_member(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMember> {
         row.get(8)?,
         row.get(9)?,
         row.get(10)?,
+        row.get(11)?,
     ))
 }
 
@@ -853,6 +859,7 @@ fn build_member(raw: RawMember) -> Result<Member> {
         sab_nzo_id,
         category,
         error,
+        release_name,
     ) = raw;
     let member_index = u32::try_from(member_index)
         .map_err(|_| CatalogError::Corrupt("negative member index".into()))?;
@@ -870,6 +877,7 @@ fn build_member(raw: RawMember) -> Result<Member> {
         sab_nzo_id,
         category,
         error,
+        release_name,
     })
 }
 

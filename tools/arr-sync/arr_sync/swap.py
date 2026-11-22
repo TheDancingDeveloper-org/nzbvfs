@@ -136,7 +136,7 @@ class SwapCycle:
             self.log.info("unplayable title has no nzb episode, skipped path=%s", member.path)
             return False
         key = series_key(located.series)
-        release = release_of(member.path)
+        release = member.release or release_of(member.path)
         season, number = _season_episode(located.episode)
         existing = self.store.get(key, season, number)
         if existing is not None and existing.state == ACTIVE:

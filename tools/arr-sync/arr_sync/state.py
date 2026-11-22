@@ -124,9 +124,11 @@ def day_of(now: float) -> str:
 
 
 def release_of(path: str) -> str:
-    """The release a title belongs to: the directory its file sits in.
+    """The release a title belongs to, from its path alone.
 
-    This is the `release=` name nzbvfs logs for the same title.
+    Only the fallback: nzbvfs publishes the stored release name (WI-4486), and
+    that is what the `release=` key uses. A season pack's file sits under a
+    folder such as `Season 1`, so this guess is the directory above the file.
     """
     parts = [part for part in path.split("/") if part]
     return parts[-2] if len(parts) >= 2 else "download"
