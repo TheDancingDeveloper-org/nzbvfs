@@ -310,12 +310,14 @@ async fn run() -> io::Result<()> {
     } else {
         0
     };
+    let prefetch_window_mib = u64::from(env_u32("NZBVFS_PREFETCH_MAX_WINDOW_MIB", 64)?.max(1));
     let source = Arc::new(source);
     let engine = Arc::new(
         Engine::with_repair(source.clone(), nzbvfs_engine::DEFAULT_MAX_OPEN, repair)
-            .with_prefetch(prefetch),
+            .with_prefetch(prefetch)
+            .with_prefetch_window(prefetch_window_mib * 1024 * 1024),
     );
-    log::info!("nzbvfs: prefetch concurrency {prefetch}");
+    log::info!("nzbvfs: prefetch concurrency {prefetch}, max window {prefetch_window_mib} MiB");
 
     // Off unless NZBVFS_AUDIT=1. Its checks never use the prefetch budget.
     if env::var("NZBVFS_AUDIT").as_deref() == Ok("1") {

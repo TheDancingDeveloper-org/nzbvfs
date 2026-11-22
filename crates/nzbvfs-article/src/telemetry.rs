@@ -76,6 +76,9 @@ pub struct TelemetrySnapshot {
     pub inflight: i64,
     pub readahead_plans: u64,
     pub readahead_segments: u64,
+    pub prefetch_useful: u64,
+    pub prefetch_wasted: u64,
+    pub read_wait_count: u64,
 }
 
 pub struct Telemetry {
@@ -95,6 +98,10 @@ pub struct Telemetry {
     phase_micros: [AtomicU64; Phase::COUNT],
     phase_count: [AtomicU64; Phase::COUNT],
     locate_fetches: AtomicU64,
+    prefetch_useful: AtomicU64,
+    prefetch_wasted: AtomicU64,
+    read_wait_micros: AtomicU64,
+    read_wait_count: AtomicU64,
     providers: Mutex<BTreeMap<(String, ProviderOutcome), u64>>,
 }
 
@@ -133,6 +140,10 @@ impl Telemetry {
             phase_micros: std::array::from_fn(|_| AtomicU64::new(0)),
             phase_count: std::array::from_fn(|_| AtomicU64::new(0)),
             locate_fetches: AtomicU64::new(0),
+            prefetch_useful: AtomicU64::new(0),
+            prefetch_wasted: AtomicU64::new(0),
+            read_wait_micros: AtomicU64::new(0),
+            read_wait_count: AtomicU64::new(0),
             providers: Mutex::new(BTreeMap::new()),
         }
     }
@@ -152,6 +163,26 @@ impl Telemetry {
     /// fetch the read waited for.
     pub fn locate_fetch(&self) {
         self.locate_fetches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A read waited `elapsed` for its articles (locate, including any fetch).
+    pub fn read_wait(&self, elapsed: Duration) {
+        self.read_wait_count.fetch_add(1, Ordering::Relaxed);
+        self.read_wait_micros.fetch_add(
+            u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// A prefetched article was later read by a reader.
+    pub fn prefetch_useful(&self) {
+        self.prefetch_useful.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `n` prefetched articles were dropped or abandoned unread (a seek, a
+    /// closed volume).
+    pub fn prefetch_wasted(&self, n: u64) {
+        self.prefetch_wasted.fetch_add(n, Ordering::Relaxed);
     }
 
     /// An article fetch began. Hold the guard until it ends.
@@ -229,6 +260,9 @@ impl Telemetry {
             inflight: self.inflight.load(Ordering::Relaxed),
             readahead_plans: self.readahead_plans.load(Ordering::Relaxed),
             readahead_segments: self.readahead_segments.load(Ordering::Relaxed),
+            prefetch_useful: self.prefetch_useful.load(Ordering::Relaxed),
+            prefetch_wasted: self.prefetch_wasted.load(Ordering::Relaxed),
+            read_wait_count: self.read_wait_count.load(Ordering::Relaxed),
         }
     }
 
@@ -299,6 +333,25 @@ impl Telemetry {
             "nzbvfs_read_locate_fetches_total",
             "Articles fetched while locating read offsets; above the locate count, the surplus is serial walking.",
             self.locate_fetches.load(Ordering::Relaxed),
+        );
+        counter(
+            "nzbvfs_prefetch_useful_total",
+            "Prefetched articles a reader went on to read.",
+            s.prefetch_useful,
+        );
+        counter(
+            "nzbvfs_prefetch_wasted_total",
+            "Prefetched articles abandoned unread (seek, closed volume).",
+            s.prefetch_wasted,
+        );
+        let _ = write!(
+            out,
+            "# HELP nzbvfs_read_wait_seconds Time each read waited for its articles (sum and count).\n\
+             # TYPE nzbvfs_read_wait_seconds summary\n\
+             nzbvfs_read_wait_seconds_sum {}\n\
+             nzbvfs_read_wait_seconds_count {}\n",
+            self.read_wait_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            s.read_wait_count,
         );
         out.push_str(
             "# HELP nzbvfs_read_phase_seconds Time spent per read phase (sum and count).\n\

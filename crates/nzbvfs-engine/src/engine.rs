@@ -125,6 +125,13 @@ impl<S: ByteSource> Engine<S> {
         self
     }
 
+    /// Cap each stream's readahead window at `bytes` (default 64 MiB). Call
+    /// after [`Self::with_prefetch`]; without prefetch it does nothing.
+    pub fn with_prefetch_window(mut self, bytes: u64) -> Self {
+        self.prefetch = self.prefetch.map(|pool| pool.with_max_window(bytes));
+        self
+    }
+
     /// The readahead budget's queue depth and use, or `None` when prefetch
     /// is off.
     pub fn prefetch_stats(&self) -> Option<PrefetchStats> {

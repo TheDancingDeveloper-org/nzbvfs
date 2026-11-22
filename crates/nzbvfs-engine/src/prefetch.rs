@@ -11,11 +11,11 @@
 //! so a stream whose window had grown to 64 MiB queued about a hundred fetches
 //! ahead of a stream that started a moment later.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
 use crate::source::{ByteSource, MessageId, SizeHint};
@@ -53,6 +53,33 @@ pub(crate) struct PrefetchPool {
     permits: Arc<Semaphore>,
     capacity: usize,
     counters: Arc<Counters>,
+    /// The furthest readahead window a run may grow to, in bytes.
+    max_window: u64,
+    /// Reads waiting on an article no prefetch has started (WI-4485).
+    readers: Arc<ReadPriority>,
+}
+
+/// Default ceiling on a run's readahead window.
+pub const DEFAULT_MAX_WINDOW: u64 = 64 * 1024 * 1024;
+/// While a read waits on an article of its own, no new prefetch starts once
+/// this many are in flight: the read's fetch queues behind at most this many.
+pub const READ_PRIORITY_BOUND: u64 = 4;
+
+#[derive(Default)]
+struct ReadPriority {
+    waiting: AtomicUsize,
+    changed: Notify,
+}
+
+/// Held by a read while it fetches an article of its own. New prefetches
+/// stand back (above [`READ_PRIORITY_BOUND`] in flight) until it is dropped.
+pub(crate) struct ReadWait(Arc<ReadPriority>);
+
+impl Drop for ReadWait {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::SeqCst);
+        self.0.changed.notify_waiters();
+    }
 }
 
 impl PrefetchPool {
@@ -63,7 +90,26 @@ impl PrefetchPool {
             permits: Arc::new(Semaphore::new(capacity)),
             capacity,
             counters: Arc::new(Counters::default()),
+            max_window: DEFAULT_MAX_WINDOW,
+            readers: Arc::new(ReadPriority::default()),
         }
+    }
+
+    /// Set the readahead window ceiling, in bytes (at least one MiB).
+    pub fn with_max_window(mut self, bytes: u64) -> Self {
+        self.max_window = bytes.max(1024 * 1024);
+        self
+    }
+
+    pub fn max_window(&self) -> u64 {
+        self.max_window
+    }
+
+    /// A read is about to fetch an article no prefetch has started: give it
+    /// priority over new prefetches until the guard drops.
+    pub fn read_wait(&self) -> ReadWait {
+        self.readers.waiting.fetch_add(1, Ordering::SeqCst);
+        ReadWait(self.readers.clone())
     }
 
     pub fn stats(&self) -> PrefetchStats {
@@ -89,7 +135,9 @@ impl PrefetchPool {
 
 #[derive(Default)]
 struct LaneState {
-    jobs: VecDeque<(MessageId, SizeHint)>,
+    /// Planned fetches by article index; the lowest index, the one nearest
+    /// the reader, starts first.
+    jobs: BTreeMap<usize, (MessageId, SizeHint)>,
     /// A feeder task is running for this lane.
     feeding: bool,
     /// Fetches this lane has started and may still be running. A seek aborts
@@ -128,13 +176,15 @@ impl Lane {
     /// Queue `job`, starting the lane's feeder on `runtime` if it is idle.
     pub fn push<S: ByteSource>(
         &self,
+        index: usize,
         job: (MessageId, SizeHint),
         source: &Arc<S>,
         runtime: &tokio::runtime::Handle,
     ) {
         let mut state = lock(&self.state);
-        state.jobs.push_back(job);
-        self.pool.counters.queued.fetch_add(1, Ordering::Relaxed);
+        if state.jobs.insert(index, job).is_none() {
+            self.pool.counters.queued.fetch_add(1, Ordering::Relaxed);
+        }
         if !state.feeding {
             state.feeding = true;
             self.pool.counters.streams.fetch_add(1, Ordering::Relaxed);
@@ -190,12 +240,25 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
         // cleared the lane meanwhile spends nothing. The semaphore is never
         // closed; if it were, the lane would simply stop.
         let permit = pool.permits.clone().acquire_owned().await.ok();
+        // A read waiting on an article of its own goes first: stand back
+        // while it waits and the budget already has the bound in flight.
+        loop {
+            let changed = pool.readers.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if pool.readers.waiting.load(Ordering::SeqCst) == 0
+                || counters.in_flight.load(Ordering::Relaxed) < READ_PRIORITY_BOUND
+            {
+                break;
+            }
+            changed.await;
+        }
         // Take the job and start its fetch under one lock: a seek that clears
         // the lane either sees this fetch in `running` and aborts it, or runs
         // before the job is taken and the job is never started.
         let mut state = lock(&state);
         let job = match permit {
-            Some(permit) => state.jobs.pop_front().map(|job| (job, permit)),
+            Some(permit) => state.jobs.pop_first().map(|(_, job)| (job, permit)),
             None => None,
         };
         let Some(((id, hint), permit)) = job else {
@@ -253,10 +316,13 @@ mod tests {
         }
     }
 
-    fn job(n: usize) -> (MessageId, SizeHint) {
+    fn job(n: usize) -> (usize, (MessageId, SizeHint)) {
         (
-            MessageId::new(format!("p{n}@prefetch.test")),
-            SizeHint::default(),
+            n,
+            (
+                MessageId::new(format!("p{n}@prefetch.test")),
+                SizeHint::default(),
+            ),
         )
     }
 
@@ -283,7 +349,10 @@ mod tests {
         let runtime = tokio::runtime::Handle::current();
         // Three planned fetches against two permits: two start, one waits.
         for n in 0..3 {
-            lane.push(job(n), &source, &runtime);
+            {
+                let (i, j) = job(n);
+                lane.push(i, j, &source, &runtime);
+            }
         }
         settle(|| pool.stats().in_flight == CAPACITY as u64).await;
         assert_eq!(pool.permits.available_permits(), 0);
@@ -312,7 +381,10 @@ mod tests {
         let lane = pool.lane();
         let runtime = tokio::runtime::Handle::current();
         for n in 0..CAPACITY {
-            lane.push(job(n), &source, &runtime);
+            {
+                let (i, j) = job(n);
+                lane.push(i, j, &source, &runtime);
+            }
         }
         settle(|| pool.stats().in_flight == CAPACITY as u64).await;
 
@@ -325,5 +397,81 @@ mod tests {
         let stats = pool.stats();
         assert_eq!(pool.permits.available_permits(), CAPACITY, "{stats:?}");
         assert_eq!(stats.cancelled, CAPACITY as u64, "{stats:?}");
+    }
+
+    /// A source that answers after a fixed delay, noting the order of starts.
+    #[derive(Default)]
+    struct Timed {
+        started: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ArticleSource for Timed {
+        async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            self.started.lock().unwrap().push(id.as_str().to_string());
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            Ok(Decoded {
+                begin: 0,
+                end: 1,
+                data: bytes::Bytes::from_static(b"x"),
+                crc_ok: Some(true),
+                meta: Default::default(),
+            })
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
+        }
+    }
+
+    /// WI-4485 item 2: the lowest article index, the one nearest the reader,
+    /// starts first whatever order the plans arrive in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_nearest_article_starts_first() {
+        let source = Arc::new(Timed::default());
+        let pool = PrefetchPool::new(1);
+        let lane = pool.lane();
+        let runtime = tokio::runtime::Handle::current();
+        // Hold the only permit so the pushes queue up before any starts.
+        let held = pool.permits.clone().acquire_owned().await.unwrap();
+        for n in [9, 3, 5, 1] {
+            let (i, j) = job(n);
+            lane.push(i, j, &source, &runtime);
+        }
+        drop(held);
+        settle(|| source.started.lock().unwrap().len() == 4).await;
+        let order = source.started.lock().unwrap().clone();
+        assert_eq!(
+            order,
+            [
+                "<p1@prefetch.test>",
+                "<p3@prefetch.test>",
+                "<p5@prefetch.test>",
+                "<p9@prefetch.test>"
+            ]
+        );
+    }
+
+    /// WI-4485 item 2: while a read waits on an article of its own, no new
+    /// prefetch starts once `READ_PRIORITY_BOUND` are in flight, so the read
+    /// queues behind a bounded number. They resume when the read is done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_read_bounds_the_prefetches_ahead_of_it() {
+        let source = Arc::new(Timed::default());
+        let pool = PrefetchPool::new(32);
+        let lane = pool.lane();
+        let runtime = tokio::runtime::Handle::current();
+        let guard = pool.read_wait();
+        for n in 0..40 {
+            let (i, j) = job(n);
+            lane.push(i, j, &source, &runtime);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = source.started.lock().unwrap().len() as u64;
+        assert!(
+            started <= READ_PRIORITY_BOUND,
+            "{started} prefetches started while a read waited"
+        );
+        drop(guard);
+        settle(|| source.started.lock().unwrap().len() == 40).await;
     }
 }
