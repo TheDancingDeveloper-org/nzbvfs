@@ -166,7 +166,7 @@ impl AuditStore for Catalog {
     fn due(&self, now: i64, limit: usize) -> std::result::Result<Vec<Due>, String> {
         let connection = self.lock().map_err(text)?;
         let sql = format!(
-            "SELECT m.id, m.member_index, m.layout_json, {HEALTH_COLUMNS}
+            "SELECT m.id, m.member_index, m.layout_json, m.path, {HEALTH_COLUMNS}
              FROM members m
              LEFT JOIN member_health h ON h.member_id = m.id
              WHERE m.state = 'ready'
@@ -180,14 +180,23 @@ impl AuditStore for Catalog {
                 let member_id: i64 = row.get(0)?;
                 let member_index: i64 = row.get(1)?;
                 let layout_json: Option<String> = row.get(2)?;
-                let health = read_health(row, 3)?.unwrap_or_else(Health::unchecked);
-                Ok((member_id, member_index, layout_json, health))
+                let path: String = row.get(3)?;
+                let health = read_health(row, 4)?.unwrap_or_else(Health::unchecked);
+                Ok((member_id, member_index, layout_json, path, health))
             })
             .map_err(|e| e.to_string())?;
 
         let mut due = Vec::new();
         for row in rows {
-            let (member_id, member_index, layout_json, health) = row.map_err(|e| e.to_string())?;
+            let (member_id, member_index, layout_json, path, health) =
+                row.map_err(|e| e.to_string())?;
+            // The release is the directory the member file sits in.
+            let release = std::path::Path::new(&path)
+                .parent()
+                .and_then(|dir| dir.file_name())
+                .and_then(|name| name.to_str())
+                .unwrap_or("download")
+                .to_string();
             let Some(json) = layout_json else { continue };
             let layout = Layout::from_json(&json).map_err(|e| e.to_string())?;
             let Ok(member_index) = usize::try_from(member_index) else {
@@ -202,6 +211,7 @@ impl AuditStore for Catalog {
                 member_id,
                 job,
                 health,
+                release,
             });
         }
         Ok(due)

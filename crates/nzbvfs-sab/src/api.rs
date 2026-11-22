@@ -744,6 +744,7 @@ impl<S: ByteSource + 'static> SabService<S> {
             .catalog
             .insert(&row)
             .map_err(|error| error.to_string())?;
+        log::info!("nzbvfs: intake title_id={row_id} release={release}");
 
         // `ByteSource::fetch` is an `async fn` in a trait, so the engine's
         // open future is not guaranteed `Send`; drive it on a blocking thread
@@ -779,7 +780,13 @@ impl<S: ByteSource + 'static> SabService<S> {
                 return;
             }
         };
-        match self.inner.engine.open(&nzo_id, &nzb).await {
+        let release_name = name_of(&release_dir).unwrap_or("download");
+        match self
+            .inner
+            .engine
+            .open_named(&nzo_id, release_name, &nzb)
+            .await
+        {
             Ok(release) => {
                 let layout = release.layout().clone();
                 if let Err(error) = self.publish(

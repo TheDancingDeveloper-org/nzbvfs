@@ -2401,6 +2401,7 @@ dependencies = [
  "cbc",
  "futures-util",
  "hmac 0.12.1",
+ "log",
  "nzbvfs-article",
  "nzbvfs-cache",
  "nzbvfs-fixture",
@@ -2465,6 +2466,7 @@ name = "nzbvfs-sab"
 version = "0.1.0"
 dependencies = [
  "atlas",
+ "log",
  "nzbvfs-article",
  "nzbvfs-catalog",
  "nzbvfs-engine",
