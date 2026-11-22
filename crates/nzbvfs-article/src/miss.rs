@@ -1,8 +1,26 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nzbvfs_nzb::MessageId;
+
+/// Where the miss cache reads "now" from. The default is the wall clock; a
+/// test injects a clock it can advance, so a TTL cannot expire early under
+/// CI load.
+pub trait Clock: Send + Sync + fmt::Debug {
+    fn now(&self) -> Instant;
+}
+
+/// The wall clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
 
 /// Bounded, expiring memory of `(message-id, server)` pairs the server said
 /// it did not have (or served corrupt). Atlas's pool is not asked again for
@@ -10,13 +28,19 @@ use nzbvfs_nzb::MessageId;
 #[derive(Debug)]
 pub struct MissCache {
     ttl: Duration,
+    clock: Arc<dyn Clock>,
     entries: Mutex<HashMap<(MessageId, String), Instant>>,
 }
 
 impl MissCache {
     pub fn new(ttl: Duration) -> Self {
+        Self::with_clock(ttl, Arc::new(SystemClock))
+    }
+
+    pub fn with_clock(ttl: Duration, clock: Arc<dyn Clock>) -> Self {
         MissCache {
             ttl,
+            clock,
             entries: Mutex::new(HashMap::new()),
         }
     }
@@ -25,7 +49,7 @@ impl MissCache {
         if self.ttl.is_zero() {
             return false;
         }
-        let now = Instant::now();
+        let now = self.clock.now();
         let mut entries = self.entries.lock().expect("miss cache poisoned");
         match entries.get(&(id.clone(), server.to_string())) {
             Some(&until) if until > now => true,
@@ -41,7 +65,7 @@ impl MissCache {
         if self.ttl.is_zero() {
             return;
         }
-        let now = Instant::now();
+        let now = self.clock.now();
         let mut entries = self.entries.lock().expect("miss cache poisoned");
         if entries.len() >= 4096 {
             entries.retain(|_, until| *until > now);

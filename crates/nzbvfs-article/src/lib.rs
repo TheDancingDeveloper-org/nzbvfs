@@ -20,7 +20,7 @@ pub use a4f::A4fArticleSource;
 pub use atlas::{AtlasArticleSource, SizeHint, SourceConfig};
 pub use error::ArticleError;
 pub use metrics::{ArticleMetrics, Metrics};
-pub use miss::MissCache;
+pub use miss::{Clock, MissCache, SystemClock};
 pub use nzbvfs_nzb::MessageId;
 pub use repair::{
     RepairBudget, RepairCounters, RepairError, RepairMetrics, RepairSink, repair_blocks,
