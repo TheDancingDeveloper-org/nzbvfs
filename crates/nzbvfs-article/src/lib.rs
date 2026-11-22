@@ -7,6 +7,7 @@
 //! `Protocol` error rather than an allocation. A CRC mismatch is a miss, not
 //! data.
 
+mod a4f;
 mod atlas;
 mod error;
 mod metrics;
@@ -15,6 +16,7 @@ mod repair;
 pub mod telemetry;
 mod yenc;
 
+pub use a4f::A4fArticleSource;
 pub use atlas::{AtlasArticleSource, SizeHint, SourceConfig};
 pub use error::ArticleError;
 pub use metrics::{ArticleMetrics, Metrics};

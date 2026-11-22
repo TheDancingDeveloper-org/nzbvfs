@@ -30,6 +30,10 @@ atlas = { git = "https://github.com/Appz4Fun/Atlas", rev = "d162ce184642d026015a
 # Private repository: CI fetches it with the read-only Appz4Fun token that the
 # git credential rule in .github/workflows (ci.yml, image.yml) provides.
 par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "13fba5deb6ffba8bd06930ae4d5ed25dcb821373", default-features = false }
+# RustyGet's NNTP client (WI-4493): the alternative article source behind
+# NZBVFS_NNTP_CLIENT=a4f. Private; GPL-2.0-or-later, compatible with this
+# workspace's GPL-3.0. CI reads it with the same Appz4Fun token as par-rs.
+a4f-nntp = { git = "https://github.com/Appz4Fun/a4f-nntp", rev = "69f818cbe4ae26d071b7728236aa868f1a9553a5" }
 # yEnc, at the revision Atlas pins it to.
 nntmux-yenc = { git = "https://github.com/xbmc4lyfe/newznab-tmux", rev = "8dade08ca0372e046af2bd9d3040e23a47379bd4" }
 
