@@ -181,6 +181,7 @@ def _build_swap_cycle(
         max_swaps_per_day=config.max_swaps_per_day,
         disk_root_folder=config.disk_root_folder,
         disk_quality_profile_id=config.disk_quality_profile_id,
+        allow_disk_writes=config.allow_disk_writes,
         logger=LOGGER,
     )
 

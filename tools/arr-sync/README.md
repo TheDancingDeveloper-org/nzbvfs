@@ -108,6 +108,13 @@ the cycle and is recorded on the swap as `last_error`.
 Dry-run (the default) reads everything and writes nothing: no Sonarr write, and
 no state file is created.
 
+With `ARR_SYNC_ALLOW_DISK_WRITES` off (the default), step 3 never runs against
+sonarr-disk. Once the 48-hour window has passed, the cycle logs the disk move it
+would make (`would move to disk: ...`) and leaves the nzb entry monitored. The
+re-grab in step 1 still happens, since it acts only on sonarr-nzb. No disk
+request is sent, reads included, and the daily cap is not spent. Turning the
+flag on lets the waiting swap continue from the recorded step.
+
 Once a disk swap has started, the daily cap (`ARR_SYNC_MAX_SWAPS_PER_DAY`) is
 checked; over the cap, the swap waits and is retried next cycle.
 

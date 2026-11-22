@@ -12,6 +12,11 @@ restart resumes at the recorded step. A step that writes to Sonarr can crash
 after the write and before the record. The next run repeats it, so each step
 checks the Sonarr state first and does nothing it already did.
 
+With ``ARR_SYNC_ALLOW_DISK_WRITES`` off the disk steps never run. Once the
+re-grab window has passed, the cycle logs the disk move it would make and
+leaves the nzb entry monitored: only sonarr-nzb acts, and sonarr-disk gets no
+request at all.
+
 A Sonarr or health error stops the rest of the cycle. Dry-run reads everything
 and writes nothing, not to Sonarr and not to the state store.
 """
@@ -41,6 +46,8 @@ SEARCH_RETRY_SECONDS = 24 * 3600
 
 _GRABBED = {"grabbed", "1"}
 _FAILED = {"downloadfailed", "4"}
+# Steps that touch sonarr-disk. With disk writes off they are logged, never run.
+_DISK_STEPS = frozenset({"disk_series", "disk_monitor", "disk_search", "disk_wait"})
 
 
 @dataclass(frozen=True)
@@ -73,6 +80,7 @@ class SwapCycle:
         max_swaps_per_day: int,
         disk_root_folder: str | None = None,
         disk_quality_profile_id: int | None = None,
+        allow_disk_writes: bool = False,
         logger: logging.Logger | None = None,
         now: Callable[[], float] = time.time,
     ) -> None:
@@ -85,6 +93,8 @@ class SwapCycle:
         self.max_swaps_per_day = max_swaps_per_day
         self.disk_root_folder = disk_root_folder
         self.disk_quality_profile_id = disk_quality_profile_id
+        # ARR_SYNC_ALLOW_DISK_WRITES. Off by default; the disk client is gated the same way.
+        self.allow_disk_writes = allow_disk_writes
         self.log = logger or LOGGER
         self.now = now
         self._outcomes: dict[str, int] = {}
@@ -122,6 +132,14 @@ class SwapCycle:
     def _outcome(self, name: str) -> None:
         self._outcomes[name] = self._outcomes.get(name, 0) + 1
         self.metrics.increment("swaps_total", outcome=name)
+
+    def _log_disk_plan(self, row: SwapRow) -> None:
+        self.log.info(
+            "disk writes off (ARR_SYNC_ALLOW_DISK_WRITES=false); would move to disk: "
+            "add series to sonarr-disk unmonitored if absent, monitor the episode there, "
+            "unmonitor it on sonarr-nzb, search; nzb entry stays %s",
+            log_fields(row.key, row.season, row.episode, row.release),
+        )
 
     # ---- start -----------------------------------------------------------
 
@@ -203,6 +221,10 @@ class SwapCycle:
 
     def _step(self, row: SwapRow, snapshot: HealthSnapshot) -> SwapRow | None:
         """Run one step. Returns the row at its next step, or None to wait."""
+        if row.step in _DISK_STEPS and not self.allow_disk_writes:
+            # Also covers a flag turned off mid-swap: the row waits where it is.
+            self._log_disk_plan(row)
+            return None
         if row.step == "regrab":
             return self._regrab(row)
         if row.step == "regrab_wait":
@@ -272,6 +294,11 @@ class SwapCycle:
                 return self._set(row, state=DONE, outcome="healed", step="done")
 
         if row.deadline is None or self.now() < row.deadline:
+            return None
+
+        if not self.allow_disk_writes:
+            # Checked before the daily cap is spent: no disk move starts, so none is counted.
+            self._log_disk_plan(row)
             return None
 
         now = self.now()
