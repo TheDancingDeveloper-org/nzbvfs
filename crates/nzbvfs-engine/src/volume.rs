@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use nzbvfs_article::telemetry::Phase;
+
 use crate::error::{OpenError, ReadError, invalid};
 use crate::layout::{SegmentRef, VolumeLayout};
 use crate::prefetch::{Lane, PrefetchPool};
@@ -72,6 +74,15 @@ impl Run {
         let high = self.expected.saturating_add(self.window);
         low <= offset && offset <= high
     }
+}
+
+/// The articles one read's readahead covers, from `plan_readahead`.
+struct Readahead {
+    first: usize,
+    last: usize,
+    /// The read began a new run. Its article is fetched before the window,
+    /// so the window does not compete with the read for connections.
+    seek: bool,
 }
 
 /// Readahead for one volume (#32). Articles are fetched one at a time by the
@@ -167,33 +178,35 @@ impl<S: ByteSource> Volume<S> {
         }
     }
 
-    /// Start background fetches for `[offset, end)` and the readahead window
-    /// past it. Never waits: the fetches queue in this stream's lane.
+    /// Plan the background fetches for `[offset, end)` and the readahead
+    /// window past it. Never waits.
     ///
     /// A read inside a live run continues it, in whatever order concurrent
     /// reads arrive; one that advances the run grows its window. A read
     /// outside every run starts a new one: a seek, or another reader. That
-    /// drops what the lane still holds, and the runs that remain re-plan
-    /// their windows on their next read.
-    fn start_prefetch(&self, offset: u64, end: u64) {
-        let Some(prefetch) = self.prefetch.get() else {
-            return;
-        };
+    /// drops what the lane still holds and aborts what it has running; the
+    /// runs that remain re-plan their windows on their next read. The plan
+    /// is queued by [`Self::queue_readahead`], at once for a continuing read
+    /// and after the read's own article for a seek (WI-4457).
+    fn plan_readahead(&self, offset: u64, end: u64) -> Option<Readahead> {
+        let prefetch = self.prefetch.get()?;
         let Ok(mut prefetch) = prefetch.lock() else {
-            return;
+            return None;
         };
         prefetch.tick += 1;
         let tick = prefetch.tick;
-        let plan_end = match prefetch.runs.iter_mut().find(|run| run.covers(offset)) {
+        let (plan_end, seek) = match prefetch.runs.iter_mut().find(|run| run.covers(offset)) {
             Some(run) => {
                 if end > run.expected {
                     run.window = run.window.saturating_mul(2).min(PREFETCH_MAX_BYTES);
                     run.expected = end;
                 }
                 run.used = tick;
-                run.expected.saturating_add(run.window)
+                (run.expected.saturating_add(run.window), false)
             }
             None => {
+                // A seek. Abort what the old position still has running, so
+                // the read at this one is not queued behind it.
                 prefetch.started.clear();
                 prefetch.lane.clear();
                 if prefetch.runs.len() >= PREFETCH_RUNS
@@ -212,22 +225,33 @@ impl<S: ByteSource> Volume<S> {
                     window: PREFETCH_MIN_BYTES,
                     used: tick,
                 });
-                end.saturating_add(PREFETCH_MIN_BYTES)
+                (end.saturating_add(PREFETCH_MIN_BYTES), true)
             }
         };
         let length = self.length().unwrap_or(0);
         let last_byte = plan_end.min(length).saturating_sub(1);
         let (Ok(first), Ok(last)) = (self.index_for(offset), self.index_for(last_byte)) else {
-            return;
+            return None;
         };
         // An estimate can land one article off either way; widen by one.
         let first = first.saturating_sub(1);
         let last = (last + 1).min(self.segments.len().saturating_sub(1));
+        Some(Readahead { first, last, seek })
+    }
+
+    /// Queue the planned articles this volume has not started yet.
+    fn queue_readahead(&self, plan: Readahead) {
+        let Some(prefetch) = self.prefetch.get() else {
+            return;
+        };
+        let Ok(mut prefetch) = prefetch.lock() else {
+            return;
+        };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
         nzbvfs_article::telemetry::global().readahead_plan();
-        for index in first..=last {
+        for index in plan.first..=plan.last {
             if !prefetch.started.insert(index) {
                 continue;
             }
@@ -346,10 +370,25 @@ impl<S: ByteSource> Volume<S> {
                 len: buf.len() as u64,
                 size: length,
             })?;
-        self.start_prefetch(offset, end);
+        // A continuing read queues its readahead now. A seek queues it once
+        // its own article is in hand: the window must not take connections
+        // from the article the reader is waiting for.
+        let mut deferred = match self.plan_readahead(offset, end) {
+            Some(plan) if plan.seek => Some(plan),
+            Some(plan) => {
+                self.queue_readahead(plan);
+                None
+            }
+            None => None,
+        };
         let mut filled = 0usize;
         while offset < end {
+            let located = std::time::Instant::now();
             let (index, span, decoded) = self.locate(offset).await?;
+            nzbvfs_article::telemetry::global().phase(Phase::Locate, located.elapsed());
+            if let Some(plan) = deferred.take() {
+                self.queue_readahead(plan);
+            }
             let from = offset.max(span.begin);
             let to = end.min(span.end);
             if to <= from {
@@ -592,6 +631,7 @@ impl<S: ByteSource> Volume<S> {
         let mut index = known.unwrap_or(self.estimate_index(offset)?);
         let mut last_error = None;
         for _ in 0..self.segments.len().saturating_add(2) {
+            nzbvfs_article::telemetry::global().locate_fetch();
             let (span, decoded) = self.fetch_with_repair(index).await?;
             if span.begin <= offset && offset < span.end {
                 return Ok((index, span, decoded));
@@ -836,6 +876,88 @@ mod prefetch_tests {
         settle(&source, ARTICLES).await;
         let peak = source.peak.load(Ordering::SeqCst);
         assert!(peak >= 4, "peak in flight = {peak}");
+    }
+
+    /// How long a stale article holds its connection in [`Stalling`].
+    const STALE_HOLD: Duration = Duration::from_secs(3);
+
+    /// A source with two connections, as a provider pool has. Articles
+    /// `1..100` are stale: they hold a connection for [`STALE_HOLD`] before
+    /// they answer. The rest answer at once.
+    struct Stalling {
+        connections: tokio::sync::Semaphore,
+    }
+
+    impl ArticleSource for Stalling {
+        async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            let n: u64 = id
+                .as_str()
+                .trim_start_matches(|c: char| !c.is_ascii_digit())
+                .split('@')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let _connection = self.connections.acquire().await.unwrap();
+            if (1..100).contains(&n) {
+                tokio::time::sleep(STALE_HOLD).await;
+            }
+            Ok(Decoded {
+                begin: n * ARTICLE,
+                end: (n + 1) * ARTICLE,
+                data: Bytes::from(vec![n as u8; ARTICLE as usize]),
+                crc_ok: Some(true),
+                meta: Default::default(),
+            })
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
+        }
+    }
+
+    /// WI-4457: after a seek, the read at the new position must not queue
+    /// behind the old position's readahead. Here the window of article 0
+    /// holds both connections for three seconds each. The seek to article
+    /// 150 aborts that window and reads at once; before this, it waited in
+    /// the connection queue behind every stale fetch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_seek_aborts_the_stale_window_and_reads_at_once() {
+        let segments = (0..ARTICLES * 10)
+            .map(|n| SegmentRef {
+                message_id: format!("<a{n}@prefetch.test>"),
+                number: n as u32 + 1,
+                encoded_bytes: ARTICLE,
+            })
+            .collect();
+        let source = Arc::new(Stalling {
+            connections: tokio::sync::Semaphore::new(2),
+        });
+        let volume = Volume::new("v".into(), segments, source).unwrap();
+        volume.set_length(ARTICLES as u64 * 10 * ARTICLE).unwrap();
+        let pool = PrefetchPool::new(4);
+        volume.attach_prefetch(&pool);
+
+        let mut buf = [0u8; 16];
+        volume.read_at(0, &mut buf).await.unwrap();
+        // Let the window's first fetches take the connections.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut target = [0u8; 16];
+        let seek = volume.read_at(150 * ARTICLE, &mut target);
+        tokio::time::timeout(Duration::from_secs(1), seek)
+            .await
+            .expect("the seek read waited behind the stale readahead")
+            .unwrap();
+        assert_eq!(target[0], 150);
+        let stats = pool.stats();
+        assert!(stats.cancelled > 0, "stale fetches were not aborted: {stats:?}");
+        let stats = idle(&pool).await;
+        assert_eq!(
+            (stats.queued, stats.in_flight, stats.streams),
+            (0, 0, 0),
+            "{stats:?}"
+        );
     }
 
     fn runs(volume: &Volume<SlowSource>) -> Vec<Run> {

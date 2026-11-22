@@ -7,7 +7,7 @@ use crate::Presence;
 use crate::error::ArticleError;
 use crate::metrics::{ArticleMetrics, Metrics};
 use crate::miss::MissCache;
-use crate::telemetry::ProviderOutcome;
+use crate::telemetry::{Phase, ProviderOutcome};
 use crate::yenc::{Decoded, decode_article};
 
 /// An advisory description of the article the caller expects. The NZB's
@@ -150,7 +150,10 @@ impl AtlasArticleSource {
             .await;
         match read {
             Ok(BackgroundBody::Body(raw)) => {
-                match decode_article(article_body(&raw), self.config.max_article_bytes) {
+                let decode = std::time::Instant::now();
+                let decoded = decode_article(article_body(&raw), self.config.max_article_bytes);
+                crate::telemetry::global().phase(Phase::Decode, decode.elapsed());
+                match decoded {
                     Ok(decoded) => Attempt::Decoded(decoded),
                     Err(error) => Attempt::Failed(error),
                 }

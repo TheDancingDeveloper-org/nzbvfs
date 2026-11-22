@@ -1463,6 +1463,12 @@ fn prefetch_metrics(stats: Option<nzbvfs_engine::PrefetchStats>) -> String {
             "Planned readahead fetches dropped because their stream seeked away.",
             stats.dropped,
         ),
+        (
+            "nzbvfs_prefetch_cancelled_total",
+            "counter",
+            "Readahead fetches already running when their stream seeked away, aborted (WI-4457).",
+            stats.cancelled,
+        ),
     ] {
         out.push_str(&format!(
             "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
