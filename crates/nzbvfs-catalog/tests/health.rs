@@ -120,3 +120,102 @@ fn window_counts_follow_check_and_bad_times() {
     assert_eq!(catalog.newly_bad_since(0).unwrap(), 1);
     assert_eq!(catalog.newly_bad_since(501).unwrap(), 0);
 }
+
+#[test]
+fn published_health_lists_audited_members_by_path_with_filters() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let healthy = insert_ready(&catalog, "/tv/a/ep1.mkv", 10, 1);
+    let bad = insert_ready(&catalog, "/tv/b/ep1.mkv", 10, 1);
+    let _unchecked = insert_ready(&catalog, "/tv/c/ep1.mkv", 10, 1);
+    catalog
+        .save(healthy, &checked(HealthState::Healthy, 1_000))
+        .unwrap();
+    catalog
+        .save(bad, &checked(HealthState::Unplayable, 2_000))
+        .unwrap();
+
+    let all = catalog.published_health(None, None).unwrap();
+    let paths: Vec<&str> = all.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, ["/tv/a/ep1.mkv", "/tv/b/ep1.mkv"]);
+
+    let unplayable = catalog.published_health(Some("unplayable"), None).unwrap();
+    assert_eq!(unplayable.len(), 1);
+    assert_eq!(unplayable[0].0, "/tv/b/ep1.mkv");
+
+    let recent = catalog.published_health(None, Some(1_500)).unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].0, "/tv/b/ep1.mkv");
+}
+
+#[test]
+fn state_counts_are_complete_and_the_breaker_reads_back() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let id = insert_ready(&catalog, "/tv/a/ep1.mkv", 10, 1);
+    insert_ready(&catalog, "/tv/b/ep1.mkv", 10, 1);
+    catalog
+        .save(id, &checked(HealthState::Degraded, 1_000))
+        .unwrap();
+
+    let counts = catalog.health_state_counts().unwrap();
+    assert_eq!(counts.len(), 5);
+    assert!(counts.contains(&("degraded", 1)));
+    assert!(counts.contains(&("unplayable", 0)));
+
+    assert!(!catalog.audit_tripped().unwrap());
+    catalog.trip_breaker(5).unwrap();
+    assert!(catalog.audit_tripped().unwrap());
+    catalog.reset_audit_breaker().unwrap();
+    assert!(!catalog.audit_tripped().unwrap());
+}
+
+#[test]
+fn a_playback_miss_marks_the_member_suspect_and_due_now() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let id = insert_ready(&catalog, "/tv/a/ep1.mkv", 10, 1);
+    catalog
+        .save(id, &checked(HealthState::Healthy, 1_000))
+        .unwrap();
+
+    assert!(
+        catalog
+            .mark_suspect(id, 5_000, "playback read: article missing")
+            .unwrap()
+    );
+    let health = catalog.member_health(id).unwrap().expect("row");
+    assert_eq!(health.state, HealthState::Suspect);
+    assert_eq!(health.next_due_at, 5_000);
+    assert_eq!(health.next_full_at, 5_000);
+    assert_eq!(
+        health.reason.as_deref(),
+        Some("playback read: article missing")
+    );
+    // The last full audit's facts are kept: only the schedule and verdict move.
+    assert_eq!(health.checked_at, Some(1_000));
+
+    let due = catalog.due(5_000, 10).unwrap();
+    assert!(due.iter().any(|item| item.member_id == id));
+}
+
+#[test]
+fn a_playback_miss_leaves_an_unplayable_verdict_for_the_audits_to_settle() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let id = insert_ready(&catalog, "/tv/a/ep1.mkv", 10, 1);
+    catalog
+        .save(id, &checked(HealthState::Unplayable, 1_000))
+        .unwrap();
+    catalog
+        .mark_suspect(id, 5_000, "playback read: article missing")
+        .unwrap();
+    let health = catalog.member_health(id).unwrap().expect("row");
+    assert_eq!(health.state, HealthState::Unplayable);
+    assert_eq!(health.next_full_at, 5_000);
+}
+
+#[test]
+fn a_playback_miss_for_an_unlinked_member_writes_nothing() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let id = insert_ready(&catalog, "/tv/a/ep1.mkv", 10, 1);
+    catalog.unlink("/tv/a/ep1.mkv").unwrap();
+    assert!(!catalog.mark_suspect(id, 5_000, "gone").unwrap());
+    assert!(catalog.member_health(id).unwrap().is_none());
+}

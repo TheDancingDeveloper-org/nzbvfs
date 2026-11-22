@@ -185,6 +185,69 @@ concurrently, up to 64 at once, and do not use this budget.
 | Plex shows an empty `nzbvfs/` | Plex started before the mount | restart Plex |
 | `arr-sync: SONARR_…_API_KEY is required` | the stack environment has no key for that Sonarr | copy the key from the instance's `config.xml` into the stack environment |
 
+## Playability audit
+
+The auditor (WI-4449) checks every ready member for article presence and
+publishes the verdicts for arr-sync (WI-4450). It is off until enabled.
+
+Environment (read by the `nzbvfs` process):
+
+| Name | Default | Meaning |
+|---|---|---|
+| `NZBVFS_AUDIT` | off | `1` starts the auditor. Anything else leaves it off. |
+| `NZBVFS_AUDIT_CONCURRENCY` | `4` | STAT checks in flight. |
+| `NZBVFS_AUDIT_RATE` | `200` | STAT checks per second. |
+
+The auditor pauses while any stream has read in the last 30 s, and never
+uses the prefetch budget. A playback read that ends in a missing article
+marks its member `suspect` and due for a full audit at once, whether or
+not the auditor is enabled.
+
+States (per member, as `/api/health/members` and `nzbvfs_audit_members`
+report them):
+
+- `unchecked`: never audited.
+- `healthy`: a full audit found nothing missing.
+- `degraded`: damaged, but the PAR2 recovery still present covers it. A
+  degraded member gets a full audit every 7 days.
+- `suspect`: one bad audit, or a playback miss. Not yet published as bad.
+- `unplayable`: confirmed by two full audits at least 6 hours apart, or
+  more damage than PAR2 can repair, or a missing article in a release with
+  no PAR2. Only this state is `confirmed: true`.
+
+Unknown answers (timeouts, auth or protocol errors) are never counted as
+missing. An audit where more than 2% of answers are unknown is inconclusive
+and changes nothing.
+
+Circuit breaker: when more than 5% of members (and at least 20) turn bad
+within 24 hours, the auditor stops publishing new `unplayable` verdicts,
+sets `nzbvfs_audit_tripped` to `1`, and waits. Arr-sync acts on nothing
+while it is tripped.
+
+Resetting the breaker, once someone has looked at why it tripped:
+
+    NZBVFS_CATALOGUE=/path/to/catalogue.sqlite nzbvfs --reset-audit-breaker
+
+(or `NZBVFS_CONFIG` to find `catalogue.sqlite` beside the config file). The
+running process reads the latch on every pass, so no restart is needed.
+
+Endpoint, for arr-sync:
+
+    GET /api/health/members?state=unplayable&since=1795219200
+    X-Api-Key: <NZBVFS_API_KEY>
+
+`state` is one of the five states above; `since` is unix seconds and keeps
+rows checked at or after it. The response is
+`{"tripped": bool, "members": [...]}`. Each member has `path` (absolute on
+the mount, as Sonarr sees it), `state`, `confirmed`, `checked_at`,
+`full_checked_at`, `clean_full_audits`, `first_clean_at`,
+`segments_missing` and `reason`. Times are RFC 3339 UTC. A missing or wrong
+key is HTTP 401; a bad filter is HTTP 400.
+
+Metrics (on `/metrics`): `nzbvfs_audit_members{state}`,
+`nzbvfs_audit_checks_total{outcome="present|missing|unknown"}`,
+`nzbvfs_audit_tripped` and `nzbvfs_audit_paused`.
+
 ## Password-protected releases
 
 nzbvfs serves stored RAR5 releases protected with `rar -p` (member data

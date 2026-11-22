@@ -20,12 +20,15 @@ def _client(members: list[dict], *, tripped: bool = False) -> NzbvfsHealthClient
     return NzbvfsHealthClient(config, transport=transport, timeout=5)
 
 
+SEVERANCE = "/mnt/nzbvfs/library/Severance/Season 01/Severance - S01E01.mkv"
+
+
 def test_snapshot_reads_members_and_tripped_flag() -> None:
     snapshot = _client(load_health_members(), tripped=False).snapshot()
     assert snapshot.tripped is False
-    assert snapshot.get("/tv/Severance/Season 01/Severance - S01E01.mkv") is not None
+    assert snapshot.get(SEVERANCE) is not None
     unplayable = [member.path for member in snapshot.confirmed_unplayable()]
-    assert unplayable == ["/tv/Severance/Season 01/Severance - S01E01.mkv"]
+    assert unplayable == [SEVERANCE]
 
 
 def test_unconfirmed_unplayable_is_not_acted_on() -> None:

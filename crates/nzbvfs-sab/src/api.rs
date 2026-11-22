@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nzbvfs_catalog::{Catalog, Member, NewMember, State};
+use nzbvfs_engine::audit::{self, HealthState};
 use nzbvfs_engine::{ByteSource, Engine, RepairState};
 use nzbvfs_nzb::Nzb;
 use serde_json::{Value, json};
@@ -31,6 +32,9 @@ const MSG_NO_VALUE: &str = "expects one parameter";
 const MSG_NOT_IMPLEMENTED: &str = "not implemented";
 const MSG_APIKEY_INCORRECT: &str = "API Key Incorrect";
 const MSG_APIKEY_REQUIRED: &str = "API Key Required";
+/// The playability auditor's publication (WI-4450).
+const HEALTH_MEMBERS_PATH: &str = "/api/health/members";
+const HEALTH_STATES: [&str; 5] = ["unchecked", "healthy", "degraded", "suspect", "unplayable"];
 
 /// One SAB category. `dir` is relative to `complete_dir`; empty means the
 /// release directory sits directly under `complete_dir`.
@@ -219,6 +223,8 @@ impl<S: ByteSource + 'static> SabService<S> {
             self.health().await
         } else if request.path == "/metrics" {
             self.metrics()
+        } else if request.path == HEALTH_MEMBERS_PATH {
+            self.health_members(request)
         } else {
             self.api(request).await
         };
@@ -948,6 +954,108 @@ impl<S: ByteSource + 'static> SabService<S> {
         Response::json(if mounted { 200 } else { 503 }, &body)
     }
 
+    /// `GET /api/health/members?state=&since=` (WI-4450, design §3.3): the
+    /// playability auditor's publication for arr-sync. It needs the API key,
+    /// sent as the `X-Api-Key` header (or `apikey`). `state` keeps one health
+    /// state; `since` (unix seconds) keeps rows checked at or after it. Paths
+    /// are absolute on the mount, the form Sonarr knows.
+    fn health_members(&self, request: &Request) -> Response {
+        let key = request
+            .header("x-api-key")
+            .or_else(|| request.param("apikey"));
+        match key {
+            Some(key) if !key.is_empty() && constant_eq(key, &self.inner.config.api_key) => {}
+            _ => return Response::json(401, &json!({"error": MSG_APIKEY_INCORRECT})),
+        }
+        let state = match request.param("state") {
+            None | Some("") => None,
+            Some(state) if HEALTH_STATES.contains(&state) => Some(state),
+            Some(_) => {
+                return Response::json(
+                    400,
+                    &json!({"error": format!("state must be one of {}", HEALTH_STATES.join(", "))}),
+                );
+            }
+        };
+        let since = match request.param("since") {
+            None | Some("") => None,
+            Some(value) => match value.parse::<i64>() {
+                Ok(seconds) => Some(seconds),
+                Err(_) => {
+                    return Response::json(400, &json!({"error": "since must be unix seconds"}));
+                }
+            },
+        };
+        let (rows, tripped) = match (
+            self.inner.catalog.published_health(state, since),
+            self.inner.catalog.audit_tripped(),
+        ) {
+            (Ok(rows), Ok(tripped)) => (rows, tripped),
+            (Err(error), _) | (_, Err(error)) => {
+                return Response::json(500, &json!({"error": error.to_string()}));
+            }
+        };
+        let mount = self.inner.config.mount_path.display().to_string();
+        let members: Vec<Value> = rows
+            .iter()
+            .map(|(path, health)| {
+                json!({
+                    "path": join_path(&mount, &[path.trim_start_matches('/')]),
+                    "state": health.state.as_str(),
+                    "confirmed": health.state == HealthState::Unplayable,
+                    "checked_at": health.checked_at.map(iso8601),
+                    "full_checked_at": health.full_checked_at.map(iso8601),
+                    "clean_full_audits": health.clean_full_audits,
+                    "first_clean_at": health.first_clean_at.map(iso8601),
+                    "segments_missing": health.segments_missing,
+                    "reason": health.reason,
+                })
+            })
+            .collect();
+        Response::json(200, &json!({"tripped": tripped, "members": members}))
+    }
+
+    /// The playability auditor's gauges and counters (WI-4450).
+    fn audit_metrics(&self) -> String {
+        let checks = audit::check_totals();
+        let counts = self.inner.catalog.health_state_counts().unwrap_or_default();
+        let tripped = self.inner.catalog.audit_tripped().unwrap_or(false);
+        let paused = audit::paused(audit::now_millis(), audit::READ_ACTIVITY.last_ms());
+        let mut out = String::from(
+            "# HELP nzbvfs_audit_members Audited members by health state.\n\
+             # TYPE nzbvfs_audit_members gauge\n",
+        );
+        for (state, count) in counts {
+            out.push_str(&format!(
+                "nzbvfs_audit_members{{state=\"{state}\"}} {count}\n"
+            ));
+        }
+        out.push_str(
+            "# HELP nzbvfs_audit_checks_total STAT checks made by the auditor, by outcome.\n\
+             # TYPE nzbvfs_audit_checks_total counter\n",
+        );
+        for (outcome, value) in [
+            ("present", checks.present),
+            ("missing", checks.missing),
+            ("unknown", checks.unknown),
+        ] {
+            out.push_str(&format!(
+                "nzbvfs_audit_checks_total{{outcome=\"{outcome}\"}} {value}\n"
+            ));
+        }
+        out.push_str(&format!(
+            "# HELP nzbvfs_audit_tripped 1 while the circuit breaker is latched.\n\
+             # TYPE nzbvfs_audit_tripped gauge\n\
+             nzbvfs_audit_tripped {}\n\
+             # HELP nzbvfs_audit_paused 1 while the auditor waits for playback to go quiet.\n\
+             # TYPE nzbvfs_audit_paused gauge\n\
+             nzbvfs_audit_paused {}\n",
+            u8::from(tripped),
+            u8::from(paused),
+        ));
+        out
+    }
+
     fn metrics(&self) -> Response {
         let counters = &self.inner.counters;
         let repair = self
@@ -1006,6 +1114,7 @@ impl<S: ByteSource + 'static> SabService<S> {
             repair.deadline_exceeded,
             repair.too_large,
         );
+        let body = body + &self.audit_metrics();
         let body = body + &prefetch_metrics(self.inner.engine.prefetch_stats());
         let body = body + &nzbvfs_article::telemetry::render();
         Response::new(200, "text/plain; version=0.0.4", body)
@@ -1193,6 +1302,38 @@ fn size_label(bytes: u64) -> String {
 
 /// Join a stored absolute path with relative components, dropping empty and
 /// leading components and never emitting a duplicate slash.
+/// `unix` seconds as an RFC 3339 UTC timestamp, the form arr-sync parses.
+fn iso8601(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let seconds = unix.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds / 3_600,
+        seconds % 3_600 / 60,
+        seconds % 60
+    )
+}
+
+/// Days since 1970-01-01 as a proleptic Gregorian (year, month, day).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
 fn join_path(base: &str, parts: &[&str]) -> String {
     let mut out = String::from(base.trim_end_matches('/'));
     if out.is_empty() {
@@ -1358,6 +1499,13 @@ mod tests {
     fn release_names_lose_the_nzb_suffix_and_separators() {
         assert_eq!(sanitise_release("Some.Release.nzb"), "Some.Release");
         assert_eq!(sanitise_release("a/b"), "a_b");
+    }
+
+    #[test]
+    fn timestamps_are_rfc3339_utc() {
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(iso8601(951_782_400), "2000-02-29T00:00:00Z");
     }
 
     #[test]

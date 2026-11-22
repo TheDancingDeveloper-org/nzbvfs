@@ -58,8 +58,17 @@ enum Handle<S: ByteSource> {
 struct OpenHandle<S: ByteSource> {
     member: Arc<EngineMember<S>>,
     release_id: String,
+    /// The catalogue row, so a read that finds an article missing can mark it
+    /// suspect for the auditor (WI-4450).
+    member_id: i64,
     size: u64,
     mtime: i64,
+}
+
+/// Whether a read ended because an article is gone from every server. Such a
+/// read marks the member suspect for the auditor (WI-4450).
+fn is_missing_article(error: &ReadError) -> bool {
+    matches!(error, ReadError::Article(ArticleError::Missing { .. }))
 }
 
 /// Read-error mapping and the one-shot `EAGAIN` for a timed-out release/offset.
@@ -388,6 +397,7 @@ impl<S: ByteSource> FuseFs<S> {
         let handle = OpenHandle {
             member,
             release_id,
+            member_id: row.id,
             size: row.size,
             mtime: row.mtime,
         };
@@ -570,6 +580,8 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         };
         let member = handle.member.clone();
         let release_id = handle.release_id.clone();
+        let member_id = handle.member_id;
+        let catalog = self.catalog.clone();
         let offset = match u64::try_from(offset) {
             Ok(offset) => offset,
             Err(_) => {
@@ -606,6 +618,16 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
                         log::debug!(
                             "nzbvfs: read release={release_id} offset={offset} len={size} failed: {error}"
                         );
+                        if is_missing_article(&error) {
+                            // A playback read found an article gone: the title
+                            // is suspect and due for a full audit now (WI-4450).
+                            let now = nzbvfs_engine::audit::now_secs();
+                            if let Err(mark) =
+                                catalog.mark_suspect(member_id, now, "playback read: article missing")
+                            {
+                                log::warn!("nzbvfs: cannot mark member {member_id} suspect: {mark}");
+                            }
+                        }
                         let errno = match timeouts.lock() {
                             Ok(mut gate) => gate.errno(&release_id, offset, &error),
                             Err(_) => libc::EIO,
@@ -1073,6 +1095,15 @@ mod tests {
         inodes.remap_subtree("/complete/tv/Show", "/complete/tv/Other");
         assert_eq!(inodes.path(first), Some("/complete/tv/Other/ep.mkv"));
         assert_eq!(inodes.ino("/complete/tv/Other/ep.mkv"), first);
+    }
+
+    #[test]
+    fn only_a_missing_article_marks_a_member_suspect() {
+        let missing = ReadError::Article(ArticleError::Missing { tried: Vec::new() });
+        assert!(is_missing_article(&missing));
+        assert!(!is_missing_article(&ReadError::Article(
+            ArticleError::Timeout
+        )));
     }
 
     #[test]
