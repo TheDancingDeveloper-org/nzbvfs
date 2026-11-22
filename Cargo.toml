@@ -29,7 +29,7 @@ atlas = { git = "https://github.com/Appz4Fun/Atlas", rev = "d162ce184642d026015a
 # PAR2 repair, at the revision Atlas uses. Atlas's `parity` door only wraps it.
 # Private repository: CI fetches it with the read-only Appz4Fun token that the
 # git credential rule in .github/workflows (ci.yml, image.yml) provides.
-par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "4e91c872882a2e39bb95a96b7dcfc14a6c8959fc", default-features = false }
+par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "13fba5deb6ffba8bd06930ae4d5ed25dcb821373", default-features = false }
 # yEnc, at the revision Atlas pins it to.
 nntmux-yenc = { git = "https://github.com/xbmc4lyfe/newznab-tmux", rev = "8dade08ca0372e046af2bd9d3040e23a47379bd4" }
 
@@ -52,7 +52,7 @@ tiny_http = { path = "vendor/tiny_http" }
 # that at the Appz4Fun repository, so Atlas and this workspace share one
 # par-rs source and the old, moved URL is never fetched.
 [patch."https://github.com/xbmc4lyfe/par-rs"]
-par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "4e91c872882a2e39bb95a96b7dcfc14a6c8959fc" }
+par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "13fba5deb6ffba8bd06930ae4d5ed25dcb821373" }
 
 # zipfast and zipview (Atlas `zip` feature) moved from xbmc4lyfe/zipfast to the
 # private Appz4Fun/zipfast. Atlas still names the old URL, so redirect it to the
