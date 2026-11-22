@@ -173,3 +173,62 @@ cycled several times.
   which appear only at 12 streams (0–14 at ≤8 streams, 216–303 at 12).
 - Not tested: backward seeks. `--seek back` (≈30 s rewind, cache path) was not
   run; a cold rewind beyond the cache is WI-4444.
+
+### Cold seek reads hang playback (WI-4457)
+
+Operator report, 2026-11-22 ~00:38Z: a skip forward in Plex hung the stream.
+The log shows one cold 128 KiB read at offset 470220800 taking 6.71 s (and the
+next block also 6.71 s), with no errors and no later reads of that release.
+Other cold reads in the same window took 5.1–6.0 s. Bench: 10/12 pass with
+seeks against 11/12 without.
+
+**Cause (not yet confirmed by a measurement).** Read in the code:
+
+- A seek starts a new run. It cleared the lane's *queued* fetches, but not the
+  fetches already *running* for the old position. Up to
+  `NZBVFS_PREFETCH_CONCURRENCY` (64 in prod) of those can be in flight, each
+  holding a provider connection for its whole BODY.
+- The seek read goes straight to the article source, not through the lane, so it
+  waits in the provider connection queue behind them. The new window was also
+  queued in the same instant, so it competed for the same connections.
+- `Volume::locate` walks serially when the estimated article is one off. Each
+  step is a full article fetch the read waits for.
+
+Whether connection contention, single-article latency or the serial walk
+accounts for the 5–7 s is not settled: the provider pool has 100 connections
+against 64 prefetches, so contention may not be the whole story. The telemetry
+below is there to settle it.
+
+**Change.**
+
+- `prefetch.rs`: a lane records its started fetches. `Lane::clear` aborts them
+  (a seek, or a closed volume). An abort drops the fetch's budget permit and its
+  in-flight count through a guard, and `PrefetchStats::cancelled` counts them.
+- `volume.rs`: a seek's readahead is queued after the seek's own article has
+  arrived, so the window does not take connections from it. Continuing reads
+  queue as before.
+- Telemetry (`nzbvfs-article`): `nzbvfs_read_phase_seconds{phase=decode|cache_insert|locate}`
+  (sum and count), and `nzbvfs_read_locate_fetches_total`. Locate fetches above
+  the locate count are serial walking.
+- `nzbvfs_prefetch_cancelled_total` on `/metrics`.
+
+Not separable here: connection checkout against the wire time. Atlas's
+`background_read` does both inside one call, so
+`nzbvfs_fetch_latency_seconds` still covers both.
+
+**Tests.** `volume::prefetch_tests::a_seek_aborts_the_stale_window_and_reads_at_once`
+uses a two-connection source where stale articles hold a connection for three
+seconds. A seek must complete within one second and must report cancellations.
+`prefetch.rs` has two lane tests (abort returns permits; dropping a lane aborts)
+that were run against the real file in an isolated harness.
+
+**Bench, before and after.** Not measured in this change. The seek scenario
+needs a live mount and provider, and the build needs the vendored par-rs
+(WI-4458). Record on the next prod run:
+
+- `nzbvfs_prefetch_cancelled_total` rate during a seek;
+- `nzbvfs_read_phase_seconds` sum/count for `locate` and `decode`;
+- `nzbvfs_read_locate_fetches_total` minus the locate count;
+- `python -m nzbvfs_bench run --seek scrub` cold-seek p95, before and after.
+
+Target: cold seek read p95 under 2 s.

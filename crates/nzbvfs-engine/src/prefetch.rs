@@ -15,7 +15,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::AbortHandle;
 
 use crate::source::{ByteSource, MessageId, SizeHint};
 
@@ -32,6 +33,9 @@ pub struct PrefetchStats {
     pub streams: u64,
     /// Planned fetches dropped because their stream seeked away first.
     pub dropped: u64,
+    /// Background fetches already running when their stream seeked away, and
+    /// aborted there so the connection and the budget permit come back.
+    pub cancelled: u64,
 }
 
 #[derive(Default)]
@@ -40,6 +44,7 @@ struct Counters {
     in_flight: AtomicU64,
     streams: AtomicU64,
     dropped: AtomicU64,
+    cancelled: AtomicU64,
 }
 
 /// The shared budget. Cheap to clone; every clone is the same budget.
@@ -69,6 +74,7 @@ impl PrefetchPool {
             in_flight: c.in_flight.load(Ordering::Relaxed),
             streams: c.streams.load(Ordering::Relaxed),
             dropped: c.dropped.load(Ordering::Relaxed),
+            cancelled: c.cancelled.load(Ordering::Relaxed),
         }
     }
 
@@ -86,6 +92,22 @@ struct LaneState {
     jobs: VecDeque<(MessageId, SizeHint)>,
     /// A feeder task is running for this lane.
     feeding: bool,
+    /// Fetches this lane has started and may still be running. A seek aborts
+    /// them: their articles belong to the position the reader left.
+    running: Vec<AbortHandle>,
+}
+
+/// One started background fetch. Dropping it, whether the fetch finished or
+/// its task was aborted, returns the in-flight count and the budget permit.
+struct Flight {
+    counters: Arc<Counters>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.counters.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// One stream's queue of planned fetches.
@@ -120,7 +142,10 @@ impl Lane {
         }
     }
 
-    /// Drop every planned fetch not yet started: the stream has moved on.
+    /// The stream has moved on: drop every planned fetch not yet started, and
+    /// abort the ones already running. Those were for the old position; left
+    /// running, they hold connections the read at the new position is queued
+    /// behind (a cold seek read took 5-7 s on the bench, WI-4457).
     pub fn clear(&self) {
         let mut state = lock(&self.state);
         let dropped = state.jobs.len() as u64;
@@ -128,6 +153,14 @@ impl Lane {
         let counters = &self.pool.counters;
         counters.queued.fetch_sub(dropped, Ordering::Relaxed);
         counters.dropped.fetch_add(dropped, Ordering::Relaxed);
+        let mut cancelled = 0u64;
+        for handle in state.running.drain(..) {
+            if !handle.is_finished() {
+                handle.abort();
+                cancelled += 1;
+            }
+        }
+        counters.cancelled.fetch_add(cancelled, Ordering::Relaxed);
     }
 }
 
@@ -157,32 +190,38 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
         // cleared the lane meanwhile spends nothing. The semaphore is never
         // closed; if it were, the lane would simply stop.
         let permit = pool.permits.clone().acquire_owned().await.ok();
-        let job = {
-            let mut state = lock(&state);
-            let job = permit.as_ref().and_then(|_| state.jobs.pop_front());
-            if job.is_none() {
-                let left = state.jobs.len() as u64;
-                state.jobs.clear();
-                state.feeding = false;
-                counters.queued.fetch_sub(left, Ordering::Relaxed);
-                counters.streams.fetch_sub(1, Ordering::Relaxed);
-            }
-            job
+        // Take the job and start its fetch under one lock: a seek that clears
+        // the lane either sees this fetch in `running` and aborts it, or runs
+        // before the job is taken and the job is never started.
+        let mut state = lock(&state);
+        let job = match permit {
+            Some(permit) => state.jobs.pop_front().map(|job| (job, permit)),
+            None => None,
         };
-        let (Some((id, hint)), Some(permit)) = (job, permit) else {
+        let Some(((id, hint), permit)) = job else {
+            let left = state.jobs.len() as u64;
+            state.jobs.clear();
+            state.feeding = false;
+            counters.queued.fetch_sub(left, Ordering::Relaxed);
+            counters.streams.fetch_sub(1, Ordering::Relaxed);
             return;
         };
         counters.queued.fetch_sub(1, Ordering::Relaxed);
         counters.in_flight.fetch_add(1, Ordering::Relaxed);
         nzbvfs_article::telemetry::global().readahead_segment_consumed();
+        let flight = Flight {
+            counters: counters.clone(),
+            _permit: permit,
+        };
         let source = source.clone();
-        let counters = counters.clone();
-        tokio::spawn(async move {
-            // The result lands in the cache; a failure is retried, with
-            // repair, by the read that needs the article.
+        let handle = tokio::spawn(async move {
+            // The flight lives in the task, so an abort drops it as well as a
+            // finished fetch does. The result lands in the cache; a failure is
+            // retried, with repair, by the read that needs the article.
+            let _flight = flight;
             let _ = source.fetch(&id, hint).await;
-            counters.in_flight.fetch_sub(1, Ordering::Relaxed);
-            drop(permit);
         });
+        state.running.retain(|running| !running.is_finished());
+        state.running.push(handle.abort_handle());
     }
 }

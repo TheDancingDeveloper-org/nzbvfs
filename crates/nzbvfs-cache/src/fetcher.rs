@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use nzbvfs_article::telemetry::Phase;
 use nzbvfs_article::{ArticleError, ArticleSource, Decoded, MessageId, SizeHint};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -100,9 +101,11 @@ impl<S: ArticleSource> Fetcher<S> {
 
         self.source_fetches.fetch_add(1, Ordering::Relaxed);
         let decoded = self.source.fetch(id, hint).await?;
+        let insert = std::time::Instant::now();
         if self.cache.put(id, &decoded).is_err() {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
         }
+        nzbvfs_article::telemetry::global().phase(Phase::CacheInsert, insert.elapsed());
         self.hot_put(id, &decoded);
         Ok(decoded)
     }

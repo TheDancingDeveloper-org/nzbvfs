@@ -14,6 +14,35 @@ use std::time::Duration;
 /// Upper bounds, in seconds, of the fetch-latency histogram buckets.
 pub const LATENCY_BUCKETS: [f64; 10] = [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0, 60.0];
 
+/// A timed stage of one read. Each is summed and counted, so a Prometheus
+/// rate over `_sum` divided by `_count` gives the mean per stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// yEnc decode of one article's raw ARTICLE reply.
+    Decode,
+    /// Writing one decoded article through to the segment cache.
+    CacheInsert,
+    /// Finding the article that covers a read's offset, including any
+    /// neighbouring articles fetched because the estimate was one off.
+    Locate,
+}
+
+impl Phase {
+    const COUNT: usize = 3;
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Phase::Decode => "decode",
+            Phase::CacheInsert => "cache_insert",
+            Phase::Locate => "locate",
+        }
+    }
+}
+
 /// How one attempt against one provider ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProviderOutcome {
@@ -63,6 +92,9 @@ pub struct Telemetry {
     inflight: AtomicI64,
     readahead_plans: AtomicU64,
     readahead_segments: AtomicU64,
+    phase_micros: [AtomicU64; Phase::COUNT],
+    phase_count: [AtomicU64; Phase::COUNT],
+    locate_fetches: AtomicU64,
     providers: Mutex<BTreeMap<(String, ProviderOutcome), u64>>,
 }
 
@@ -98,8 +130,28 @@ impl Telemetry {
             inflight: AtomicI64::new(0),
             readahead_plans: AtomicU64::new(0),
             readahead_segments: AtomicU64::new(0),
+            phase_micros: std::array::from_fn(|_| AtomicU64::new(0)),
+            phase_count: std::array::from_fn(|_| AtomicU64::new(0)),
+            locate_fetches: AtomicU64::new(0),
             providers: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// One pass through `phase` took `elapsed`.
+    pub fn phase(&self, phase: Phase, elapsed: Duration) {
+        let i = phase.index();
+        self.phase_count[i].fetch_add(1, Ordering::Relaxed);
+        self.phase_micros[i].fetch_add(
+            u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// One article was fetched while locating a read's offset. A read that
+    /// lands on its estimated article costs one; each extra step is a serial
+    /// fetch the read waited for.
+    pub fn locate_fetch(&self) {
+        self.locate_fetches.fetch_add(1, Ordering::Relaxed);
     }
 
     /// An article fetch began. Hold the guard until it ends.
@@ -243,6 +295,27 @@ impl Telemetry {
             "Planned readahead segments taken up and fetched in the background.",
             s.readahead_segments,
         );
+        counter(
+            "nzbvfs_read_locate_fetches_total",
+            "Articles fetched while locating read offsets; above the locate count, the surplus is serial walking.",
+            self.locate_fetches.load(Ordering::Relaxed),
+        );
+        out.push_str(
+            "# HELP nzbvfs_read_phase_seconds Time spent per read phase (sum and count).\n\
+             # TYPE nzbvfs_read_phase_seconds summary\n",
+        );
+        for phase in [Phase::Decode, Phase::CacheInsert, Phase::Locate] {
+            let i = phase.index();
+            let _ = write!(
+                out,
+                "nzbvfs_read_phase_seconds_sum{{phase=\"{}\"}} {}\n\
+                 nzbvfs_read_phase_seconds_count{{phase=\"{}\"}} {}\n",
+                phase.label(),
+                self.phase_micros[i].load(Ordering::Relaxed) as f64 / 1_000_000.0,
+                phase.label(),
+                self.phase_count[i].load(Ordering::Relaxed),
+            );
+        }
         let _ = write!(
             out,
             "# HELP nzbvfs_fetches_in_flight Article fetches running now.\n\
