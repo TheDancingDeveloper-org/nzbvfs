@@ -20,7 +20,7 @@ concurrency:
 jobs:
   mirror:
     name: mirror
-    if: github.repository == 'TheDancingDeveloper-org/nzbvfs'
+    if: github.repository == 'TheDancingDeveloper-org/nzbvfs' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     runs-on: [self-hosted]
     timeout-minutes: 10
     steps:
@@ -31,8 +31,9 @@ jobs:
           persist-credentials: false
 
       # The token is only ever read from the environment. It reaches git as a
-      # basic-auth header through `git -c`, never through the remote URL, and
-      # no step echoes it (set +x keeps shell tracing off).
+      # basic-auth header through GIT_CONFIG_* variables set on the push command
+      # alone, never through argv or the remote URL. The base64 credential is
+      # masked before use, and no step echoes it (set +x keeps tracing off).
       - name: Push main and tags to the mirror
         env:
           MIRROR_TOKEN: ${{ secrets.APPZ4FUN_CI_WRITE_TOKEN }}
@@ -46,13 +47,20 @@ jobs:
           fi
           auth=$(printf 'x-access-token:%s' "$MIRROR_TOKEN" | base64 -w0)
           unset MIRROR_TOKEN
+          echo "::add-mask::$auth"
 
+          # The header is passed only through the environment of each push.
           git_mirror() {
-            git -c "http.https://github.com/Appz4Fun/nzbvfs.git.extraheader=AUTHORIZATION: basic ${auth}" "$@"
+            env GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/Appz4Fun/nzbvfs.git.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git "$@"
           }
 
-          # main is forced: the mirror must track canonical exactly.
-          git_mirror push --force "$MIRROR_URL" "HEAD:refs/heads/main"
+          # The mirror's main is set to canonical main exactly. Pushing the
+          # remote-tracking ref (not HEAD) means a run from another ref cannot
+          # move main; the job-level `if:` also limits workflow_dispatch to main.
+          git_mirror push --force "$MIRROR_URL" "refs/remotes/origin/main:refs/heads/main"
 
           # Tags are never rewritten; a plain push adds new v* tags only.
           mapfile -t tags < <(git for-each-ref --format='%(refname)' 'refs/tags/v*')
