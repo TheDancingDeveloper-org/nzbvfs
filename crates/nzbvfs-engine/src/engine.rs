@@ -158,6 +158,17 @@ impl<S: ByteSource> Engine<S> {
 
     /// Open a release, or return the cached one. No NNTP happens on a hit.
     pub async fn open(&self, release_id: &str, nzb: &Nzb) -> Result<Arc<Release<S>>, OpenError> {
+        self.open_named(release_id, release_id, nzb).await
+    }
+
+    /// [`Engine::open`] with the release's name, the `release=` key on the
+    /// repair log lines. The id stays the cache key.
+    pub async fn open_named(
+        &self,
+        release_id: &str,
+        release_name: &str,
+        nzb: &Nzb,
+    ) -> Result<Arc<Release<S>>, OpenError> {
         if let Some(release) = self.cached(release_id)? {
             return Ok(release);
         }
@@ -165,6 +176,7 @@ impl<S: ByteSource> Engine<S> {
         let context = self.repair.as_ref().map(|policy| RepairContext {
             policy,
             status: &status,
+            release: release_name,
         });
         let (layout, members) = open::build(self.source.clone(), nzb, context).await?;
         let release = Arc::new(Release {
@@ -196,6 +208,17 @@ impl<S: ByteSource> Engine<S> {
     pub fn reopen(
         &self,
         release_id: &str,
+        layout: Layout,
+        password: Option<&str>,
+    ) -> Result<Arc<Release<S>>, OpenError> {
+        self.reopen_named(release_id, release_id, layout, password)
+    }
+
+    /// [`Engine::reopen`] with the release's name (see [`Engine::open_named`]).
+    pub fn reopen_named(
+        &self,
+        release_id: &str,
+        release_name: &str,
         mut layout: Layout,
         password: Option<&str>,
     ) -> Result<Arc<Release<S>>, OpenError> {
@@ -215,8 +238,13 @@ impl<S: ByteSource> Engine<S> {
             volumes.push(Arc::new(volume));
         }
         if let (Some(policy), Some(parity)) = (self.repair.as_ref(), layout.parity.as_ref()) {
-            let session =
-                policy.session(self.source.clone(), parity, &layout.volumes, status.clone());
+            let session = policy.session(
+                self.source.clone(),
+                parity,
+                &layout.volumes,
+                status.clone(),
+                release_name,
+            );
             for volume in &volumes {
                 volume.attach_repair(session.clone());
             }

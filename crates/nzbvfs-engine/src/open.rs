@@ -647,6 +647,7 @@ async fn finish<S: ByteSource>(
             parity,
             &layout.volumes,
             context.status.clone(),
+            context.release,
         );
         for volume in &volumes {
             volume.attach_repair(session.clone());

@@ -179,6 +179,8 @@ pub struct RepairSession<S: ByteSource> {
     sink: Arc<dyn RepairSink>,
     deadline: Duration,
     busy: AtomicBool,
+    /// The release's name, the `release=` key on the repair log lines.
+    release: String,
 }
 
 impl<S: ByteSource> RepairSession<S> {
@@ -413,7 +415,25 @@ impl<S: ByteSource> RepairSession<S> {
         let _busy = Busy(&self.busy);
         self.status.set(RepairState::Repairing);
         self.counters.attempt();
+        log::info!(
+            "nzbvfs: repair attempt release={} volume={} segment={seg_index}",
+            self.release,
+            volume
+        );
         let outcome = self.repair_locked(&volume, seg_index).await;
+        match &outcome {
+            Ok(done) => log::info!(
+                "nzbvfs: repair outcome release={} volume={} segment={seg_index} outcome=repaired blocks={}",
+                self.release,
+                volume,
+                done.blocks
+            ),
+            Err(error) => log::info!(
+                "nzbvfs: repair outcome release={} volume={} segment={seg_index} outcome=failed reason={error:?}",
+                self.release,
+                volume
+            ),
+        }
         match &outcome {
             Ok(outcome) => {
                 self.counters
@@ -768,6 +788,7 @@ impl RepairPolicy {
         parity: &ParityLayout,
         volumes: &[VolumeLayout],
         status: Arc<RepairStatus>,
+        release: &str,
     ) -> Arc<RepairSession<S>> {
         // No article is fetched here: recovery volumes stay lazy until a
         // repair needs them.
@@ -789,6 +810,7 @@ impl RepairPolicy {
             sink: self.sink.clone(),
             deadline: self.deadline,
             busy: AtomicBool::new(false),
+            release: release.to_string(),
         })
     }
 }
@@ -798,6 +820,7 @@ impl RepairPolicy {
 pub struct RepairContext<'a> {
     pub policy: &'a RepairPolicy,
     pub status: &'a Arc<RepairStatus>,
+    pub release: &'a str,
 }
 
 /// The sink used when there is no segment cache: the repaired bytes serve the

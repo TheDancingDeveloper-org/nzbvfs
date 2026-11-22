@@ -569,6 +569,8 @@ pub struct Due {
     pub member_id: i64,
     pub job: Job,
     pub health: Health,
+    /// The release's name, the `release=` key on the verdict log line.
+    pub release: String,
 }
 
 /// The catalogue side of the auditor. The catalogue implements it; the
@@ -641,6 +643,7 @@ where
         member_id,
         job,
         health,
+        release,
     } = due;
     match health.due(now) {
         None => Ok(()),
@@ -653,13 +656,26 @@ where
                 false
             };
             let next = apply_full(&health, verdict, &tally, now, tripped);
+            log_verdict(member_id, &release, &health, &next);
             store.save(member_id, &next)
         }
         Some(Kind::Sample) => {
             let outcome = sample_check(source, gate, cfg, &job).await;
             let next = apply_sample(&health, outcome, now);
+            log_verdict(member_id, &release, &health, &next);
             store.save(member_id, &next)
         }
+    }
+}
+
+/// One info line when an audit changes a title's verdict. A check that leaves
+/// the state as it was logs nothing, so the log stays quiet on a healthy title.
+fn log_verdict(member_id: i64, release: &str, before: &Health, after: &Health) {
+    if before.state != after.state {
+        log::info!(
+            "nzbvfs: audit verdict title_id={member_id} release={release} state={}",
+            after.state.as_str()
+        );
     }
 }
 

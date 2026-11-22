@@ -30,7 +30,7 @@ from .health import STATE_HEALTHY, HealthSnapshot, Member, NzbvfsHealthClient
 from .metrics import Metrics
 from .ownership import series_key
 from .sonarr import SonarrClient
-from .state import ACTIVE, CANCELLED, DONE, SwapRow, SwapStore
+from .state import ACTIVE, CANCELLED, DONE, SwapRow, SwapStore, log_fields, release_of
 
 LOGGER = logging.getLogger(__name__)
 
@@ -102,10 +102,8 @@ class SwapCycle:
         for row in self.store.active(DIRECTION):
             if not self.apply:
                 self.log.info(
-                    "dry-run would resume swap key=%s S%02dE%02d step=%s",
-                    row.key,
-                    row.season,
-                    row.episode,
+                    "dry-run would resume swap %s step=%s",
+                    log_fields(row.key, row.season, row.episode, row.release),
                     row.step,
                 )
                 continue
@@ -138,15 +136,21 @@ class SwapCycle:
             self.log.info("unplayable title has no nzb episode, skipped path=%s", member.path)
             return False
         key = series_key(located.series)
+        release = release_of(member.path)
         season, number = _season_episode(located.episode)
         existing = self.store.get(key, season, number)
         if existing is not None and existing.state == ACTIVE:
             return False
         if self.store.locked(key, season, number, self.now()):
-            self.log.info("swap locked after a recent swap key=%s S%02dE%02d", key, season, number)
+            self.log.info(
+                "swap locked after a recent swap %s",
+                log_fields(key, season, number, release),
+            )
             return False
         if not self.apply:
-            self.log.info("dry-run would start swap key=%s S%02dE%02d", key, season, number)
+            self.log.info(
+                "dry-run would start swap %s", log_fields(key, season, number, release)
+            )
             return False
 
         grab = _newest(_grab_records(self.nzb.list_episode_history(int(located.episode["id"]))))
@@ -172,10 +176,11 @@ class SwapCycle:
                 "last_error": None,
                 "started_at": now,
                 "updated_at": now,
+                "release": release,
             }
         )
         self.metrics.increment("swaps_total", outcome="started")
-        self.log.info("swap started key=%s S%02dE%02d", key, season, number)
+        self.log.info("swap started %s", log_fields(key, season, number, release))
         row = self.store.get(key, season, number)
         if row is not None:
             self._run_row(row, snapshot)
@@ -232,7 +237,9 @@ class SwapCycle:
         elif not _failed_since(history, grab):
             self.nzb.mark_grab_failed(int(grab["id"]))
         now = self.now()
-        self.log.info("regrab requested key=%s S%02dE%02d", row.key, row.season, row.episode)
+        self.log.info(
+            "regrab requested %s", log_fields(row.key, row.season, row.episode, row.release)
+        )
         return self._set(
             row,
             step="regrab_wait",
@@ -244,7 +251,10 @@ class SwapCycle:
     def _regrab_wait(self, row: SwapRow, snapshot: HealthSnapshot) -> SwapRow | None:
         episode = _find_by_id(self.nzb.list_episodes(row.nzb_series_id), row.nzb_episode_id)
         if episode is None:
-            self.log.warning("nzb episode gone; swap cancelled key=%s", row.key)
+            self.log.warning(
+                "nzb episode gone; swap cancelled %s",
+                log_fields(row.key, row.season, row.episode, row.release),
+            )
             self._outcome("cancelled")
             return self._set(row, state=CANCELLED, outcome="episode_gone")
 
@@ -258,7 +268,8 @@ class SwapCycle:
             ):
                 self._outcome("healed")
                 self.log.info(
-                    "swap healed by re-grab key=%s S%02dE%02d", row.key, row.season, row.episode
+                    "swap healed by re-grab %s",
+                    log_fields(row.key, row.season, row.episode, row.release),
                 )
                 return self._set(row, state=DONE, outcome="healed", step="done")
 
@@ -268,14 +279,15 @@ class SwapCycle:
         now = self.now()
         if self.store.starts_today(DIRECTION, now) >= self.max_swaps_per_day:
             self.log.warning(
-                "daily swap cap reached; swap deferred key=%s S%02dE%02d",
-                row.key,
-                row.season,
-                row.episode,
+                "daily swap cap reached; swap deferred %s",
+                log_fields(row.key, row.season, row.episode, row.release),
             )
             return None
         self.store.count_start(DIRECTION, now)
-        self.log.info("re-grab window expired; moving to disk key=%s", row.key)
+        self.log.info(
+            "re-grab window expired; moving to disk %s",
+            log_fields(row.key, row.season, row.episode, row.release),
+        )
         return self._set(row, step="disk_series")
 
     def _disk_series(self, row: SwapRow) -> SwapRow:
@@ -324,7 +336,9 @@ class SwapCycle:
 
     def _disk_search(self, row: SwapRow) -> SwapRow:
         self.disk.search_episodes([int(row.disk_episode_id or 0)])
-        self.log.info("disk search started key=%s S%02dE%02d", row.key, row.season, row.episode)
+        self.log.info(
+            "disk search started %s", log_fields(row.key, row.season, row.episode, row.release)
+        )
         return self._set(row, step="disk_wait", searched_at=self.now())
 
     def _disk_wait(self, row: SwapRow) -> SwapRow | None:
@@ -339,10 +353,8 @@ class SwapCycle:
                 self.disk.search_episodes([int(row.disk_episode_id or 0)])
                 self._set(row, searched_at=now)
             self.log.info(
-                "unplayable, no replacement yet key=%s S%02dE%02d; nzb entry stays",
-                row.key,
-                row.season,
-                row.episode,
+                "unplayable, no replacement yet %s; nzb entry stays",
+                log_fields(row.key, row.season, row.episode, row.release),
             )
             return None
 
@@ -357,7 +369,9 @@ class SwapCycle:
         now = self.now()
         self.store.lock(row.key, row.season, row.episode, now + LOCK_SECONDS)
         self._outcome("swapped")
-        self.log.info("swap complete key=%s S%02dE%02d", row.key, row.season, row.episode)
+        self.log.info(
+            "swap complete %s", log_fields(row.key, row.season, row.episode, row.release)
+        )
         return self._set(row, state=DONE, outcome="swapped", step="done")
 
     # ---- lookups ----------------------------------------------------------

@@ -77,6 +77,7 @@ impl Store {
             member_id,
             job,
             health: Health::unchecked(),
+            release: format!("release-{member_id}"),
         });
     }
 

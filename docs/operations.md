@@ -288,6 +288,45 @@ is `0600`, so treat a catalogue backup as secret. Layouts written by older
 builds still load: a version 1 layout describes a plain release, and a version
 2 layout has the key it stored ignored and re-derived the same way.
 
+## Log lines for promtail
+
+Per-title lines are `key=value`, one line each. Nothing logs per article. The
+keys are for following one title across layers: promtail should lift them as
+structured metadata or extracted fields, never as stream labels (a title or
+release name in a label multiplies the series count).
+
+nzbvfs (`nzbvfs-sab`, `nzbvfs-engine`, `nzbvfs-fuse`):
+
+| Line | Level | Keys |
+|---|---|---|
+| `nzbvfs: intake title_id=<n> release=<name>` | info | one per NZB accepted |
+| `nzbvfs: audit verdict title_id=<n> release=<name> state=<state>` | info | only when the audited state changes |
+| `nzbvfs: repair attempt release=<name> volume=<par2 volume> segment=<n>` | info | one per repair started |
+| `nzbvfs: repair outcome release=<name> volume=<par2 volume> segment=<n> outcome=repaired blocks=<n>` | info | one per repair that succeeds |
+| `nzbvfs: repair outcome ... outcome=failed reason=<debug>` | info | one per repair that fails |
+| `nzbvfs: open title_id=<n> release=<name>: ...` and `nzbvfs: read title_id=<n> release=<name> offset=... len=...` | debug/warn | FUSE open, read, slow read and failed read |
+
+`state` is one of `unchecked`, `healthy`, `degraded`, `suspect`, `unplayable`.
+Repair lines carry `release` but no `title_id`: a repair session belongs to a
+release, not to one title.
+
+A release name is free text and may contain spaces, so a promtail `regex` stage
+for it must stop at the next key. This pattern is written against the lines
+above but is not yet tested against promtail (Go RE2, no lookahead):
+
+```yaml
+- regex:
+    expression: 'release=(?P<release>.*?)(?: (?:offset|len|volume|segment|outcome|state|blocks|reason)=|$)'
+```
+
+arr-sync (`tools/arr-sync`): the swap and probe lines carry
+`series=<series key> episode=S<ss>E<ee> release=<name>`, where `series` is the
+Sonarr key (`tvdb:<id>`) and `release` is the directory nzbvfs reports for the
+title. A probe line logged before its NZB file is found says `release=-`.
+Ownership lines keep their existing format and carry no release. arr-sync has
+no `title_id`: nzbvfs does not publish one in its health API, so correlate
+arr-sync with nzbvfs on `release`.
+
 ## Secrets
 
 The stack environment is the only place credentials live: `NZBVFS_USENET_SERVERS`

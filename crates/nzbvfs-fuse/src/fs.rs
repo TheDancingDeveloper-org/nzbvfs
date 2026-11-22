@@ -397,7 +397,12 @@ impl<S: ByteSource> FuseFs<S> {
         };
         let release = self
             .engine
-            .reopen(&release_id, layout, password.as_deref())
+            .reopen_named(
+                &release_id,
+                &release_name_of(&row.path),
+                layout,
+                password.as_deref(),
+            )
             .map_err(|error| {
                 log::debug!(
                     "nzbvfs: open title_id={} release={}: reopen failed: {error}",

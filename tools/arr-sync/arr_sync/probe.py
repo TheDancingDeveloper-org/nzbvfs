@@ -42,7 +42,7 @@ from .health import (
 from .metrics import Metrics
 from .ownership import series_key
 from .sonarr import SonarrClient
-from .state import ACTIVE, CANCELLED, DONE, SwapRow, SwapStore
+from .state import ACTIVE, CANCELLED, DONE, SwapRow, SwapStore, log_fields, release_of
 from .swap import (
     LOCK_SECONDS,
     SEARCH_RETRY_SECONDS,
@@ -116,10 +116,8 @@ class ProbeCycle:
         for row in self.store.active(DIRECTION):
             if not self.apply:
                 self.log.info(
-                    "dry-run would resume probe key=%s S%02dE%02d step=%s",
-                    row.key,
-                    row.season,
-                    row.episode,
+                    "dry-run would resume probe %s step=%s",
+                    log_fields(row.key, row.season, row.episode, row.release),
                     row.step,
                 )
                 continue
@@ -136,7 +134,8 @@ class ProbeCycle:
                 season, number = _season_episode(episode)
                 if not self.apply:
                     self.log.info(
-                        "dry-run would start probe key=%s S%02dE%02d", key, season, number
+                        "dry-run would start probe %s",
+                        log_fields(key, season, number, None),
                     )
                     started += 1
                     continue
@@ -208,7 +207,7 @@ class ProbeCycle:
         )
         self.store.count_start(PROBE_COUNT, now)
         self._outcome("probed")
-        self.log.info("probe started key=%s S%02dE%02d", key, season, number)
+        self.log.info("probe started %s", log_fields(key, season, number, None))
 
     # ---- advance -----------------------------------------------------------
 
@@ -285,7 +284,8 @@ class ProbeCycle:
         if row.searched_at is None:
             self.nzb.search_episodes([int(row.nzb_episode_id or 0)])
             self.log.info(
-                "probe search started key=%s S%02dE%02d", row.key, row.season, row.episode
+                "probe search started %s",
+                log_fields(row.key, row.season, row.episode, row.release),
             )
             return self._set(row, step="probe_wait", searched_at=self.now())
         return self._set(row, step="probe_wait")
@@ -295,13 +295,18 @@ class ProbeCycle:
         if verdict == "fail":
             return self._drop(row, reason)
         if verdict == "pass":
-            self.log.info("probe gates passed key=%s S%02dE%02d", row.key, row.season, row.episode)
+            self.log.info(
+                "probe gates passed %s",
+                log_fields(row.key, row.season, row.episode, row.release),
+            )
             return self._set(row, step="await_audit", gates_at=self.now())
         if self.now() >= float(row.deadline or 0):
             return self._drop(row, f"gates not passed within 30 days: {reason}")
         self._research_if_missing(row)
         self.log.info(
-            "probe waiting key=%s S%02dE%02d: %s", row.key, row.season, row.episode, reason
+            "probe waiting %s: %s",
+            log_fields(row.key, row.season, row.episode, row.release),
+            reason,
         )
         return None
 
@@ -319,7 +324,10 @@ class ProbeCycle:
         nzb_file = self._nzb_file(row)
         if nzb_file is None:
             return self._drop(row, "nzb file gone before the swap")
-        member = snapshot.get(str(nzb_file.get("path") or ""))
+        path = str(nzb_file.get("path") or "")
+        if row.release is None and path:
+            row = self._set(row, release=release_of(path))
+        member = snapshot.get(path)
         if member is None or not _checked_since(member, row.gates_at):
             return None
         if member.state != STATE_HEALTHY:
@@ -329,11 +337,9 @@ class ProbeCycle:
     def _recycle_check(self, row: SwapRow) -> SwapRow | None:
         if self.require_recycle_bin and not self.disk.recycle_bin_configured():
             self.log.warning(
-                "swap refused: sonarr-disk has no recycle bin key=%s S%02dE%02d; "
+                "swap refused: sonarr-disk has no recycle bin %s; "
                 "set ARR_SYNC_REQUIRE_RECYCLE_BIN=0 to allow deletes without one",
-                row.key,
-                row.season,
-                row.episode,
+                log_fields(row.key, row.season, row.episode, row.release),
             )
             self.metrics.increment("swap_refused_total", reason="recycle_bin_missing")
             self._outcome("refused")
@@ -341,10 +347,8 @@ class ProbeCycle:
         now = self.now()
         if self.store.starts_today(DIRECTION, now) >= self.max_swaps_per_day:
             self.log.warning(
-                "daily swap cap reached; swap to nzb deferred key=%s S%02dE%02d",
-                row.key,
-                row.season,
-                row.episode,
+                "daily swap cap reached; swap to nzb deferred %s",
+                log_fields(row.key, row.season, row.episode, row.release),
             )
             return None
         self.store.count_start(DIRECTION, now)
@@ -405,7 +409,9 @@ class ProbeCycle:
             self.disk.delete_episode_file(file_id)
         self.store.lock(row.key, row.season, row.episode, self.now() + LOCK_SECONDS)
         self._outcome("swapped")
-        self.log.info("swap to nzb complete key=%s S%02dE%02d", row.key, row.season, row.episode)
+        self.log.info(
+            "swap to nzb complete %s", log_fields(row.key, row.season, row.episode, row.release)
+        )
         return self._set(row, state=DONE, outcome="swapped", step="done")
 
     # ---- cancel and drop ----------------------------------------------------
@@ -437,7 +443,9 @@ class ProbeCycle:
         self.store.update(row, now, state=CANCELLED, outcome="dropped", last_error=reason)
         self._outcome("dropped")
         self.log.warning(
-            "probe dropped key=%s S%02dE%02d: %s", row.key, row.season, row.episode, reason
+            "probe dropped %s: %s",
+            log_fields(row.key, row.season, row.episode, row.release),
+            reason,
         )
         return None
 

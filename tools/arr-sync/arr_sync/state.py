@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS swaps (
     last_error TEXT,
     started_at REAL NOT NULL,
     updated_at REAL NOT NULL,
+    release TEXT,
     PRIMARY KEY (key, season, episode)
 );
 CREATE TABLE IF NOT EXISTS locks (
@@ -60,7 +61,7 @@ DONE = "done"
 CANCELLED = "cancelled"
 
 # Columns added after the first release. An existing database gets them with ALTER TABLE.
-_ADDED_COLUMNS = {"gates_at": "REAL", "swap_at": "REAL"}
+_ADDED_COLUMNS = {"gates_at": "REAL", "swap_at": "REAL", "release": "TEXT"}
 
 _SWAP_COLUMNS = (
     "key",
@@ -84,6 +85,7 @@ _SWAP_COLUMNS = (
     "updated_at",
     "gates_at",
     "swap_at",
+    "release",
 )
 
 
@@ -113,10 +115,26 @@ class SwapRow:
     # Probe only (WI-4453): when the swap was let through by the recycle and cap check.
     # The delete waits for a healthy audit checked at or after this time.
     swap_at: float | None = None
+    # The release the title belongs to: the directory nzbvfs reports. None until known.
+    release: str | None = None
 
 
 def day_of(now: float) -> str:
     return datetime.fromtimestamp(now, UTC).date().isoformat()
+
+
+def release_of(path: str) -> str:
+    """The release a title belongs to: the directory its file sits in.
+
+    This is the `release=` name nzbvfs logs for the same title.
+    """
+    parts = [part for part in path.split("/") if part]
+    return parts[-2] if len(parts) >= 2 else "download"
+
+
+def log_fields(key: str, season: int, episode: int, release: str | None) -> str:
+    """The `series= episode= release=` fields on a swap or probe log line."""
+    return f"series={key} episode=S{season:02d}E{episode:02d} release={release or '-'}"
 
 
 class SwapStore:

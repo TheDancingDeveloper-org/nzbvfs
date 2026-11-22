@@ -11,6 +11,7 @@ nzbvfs-nzb.workspace = true
 nzbvfs-article.workspace = true
 nzbvfs-engine.workspace = true
 nzbvfs-catalog.workspace = true
+log = "0.4"
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync"] }
 # Same source and the same features Atlas gives it; `addurl` only needs plain
