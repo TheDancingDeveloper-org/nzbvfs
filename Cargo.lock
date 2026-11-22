@@ -2486,6 +2486,7 @@ dependencies = [
  "nzbvfs-catalog",
  "nzbvfs-engine",
  "nzbvfs-fuse",
+ "nzbvfs-http",
  "nzbvfs-sab",
  "serde",
  "serde_json",
@@ -2588,6 +2589,21 @@ dependencies = [
  "atlas",
  "fuser",
  "libc",
+ "log",
+ "nzbvfs-article",
+ "nzbvfs-catalog",
+ "nzbvfs-engine",
+ "nzbvfs-fixture",
+ "nzbvfs-nzb",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "nzbvfs-http"
+version = "0.1.0"
+dependencies = [
+ "atlas",
  "log",
  "nzbvfs-article",
  "nzbvfs-catalog",
