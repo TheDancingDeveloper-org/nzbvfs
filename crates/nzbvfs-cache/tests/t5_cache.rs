@@ -294,7 +294,6 @@ fn reads_never_evict() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "flaky wall-clock assert on CI (2.1 s vs 1 s), tracked in Vogt; see the latest nzbvfs bug titled 'Flaky: nzbvfs-cache t5_cache'"]
 async fn fetcher_get_returns_before_background_eviction() {
     const SEGMENT: usize = 1000;
     const SEEDED: u64 = 128;
@@ -348,22 +347,17 @@ async fn fetcher_get_returns_before_background_eviction() {
         .expect("source signalled");
     assert!(cache.used_bytes() > cache.budget_bytes());
 
-    // Release it. If `put` evicted inline, `get` could not return until the
-    // whole 400-row backlog was gone; instead it returns while the store is
-    // still over budget and the evictor is still working.
-    let started = Instant::now();
+    // Release it. If `put` evicted inline, `get` would have to clear the whole
+    // over-budget backlog before returning. The evictor is held, so `get`
+    // must complete while the store is still over budget. The timeout is only
+    // a hang guard, not a timing bound.
     release.notify_one();
     let decoded = tokio::time::timeout(Duration::from_secs(10), get)
         .await
-        .expect("get did not wait for eviction")
+        .expect("get hung while eviction was held")
         .expect("get task")
         .expect("get result");
-    let elapsed = started.elapsed();
     assert_eq!(decoded.data.len(), SEGMENT);
-    assert!(
-        elapsed < Duration::from_secs(1),
-        "get returned promptly, in {elapsed:?}"
-    );
     assert!(
         cache.used_bytes() > cache.budget_bytes(),
         "get returned while the store was still over budget"
