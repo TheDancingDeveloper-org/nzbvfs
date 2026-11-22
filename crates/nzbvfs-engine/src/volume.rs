@@ -951,7 +951,10 @@ mod prefetch_tests {
             .unwrap();
         assert_eq!(target[0], 150);
         let stats = pool.stats();
-        assert!(stats.cancelled > 0, "stale fetches were not aborted: {stats:?}");
+        assert!(
+            stats.cancelled > 0,
+            "stale fetches were not aborted: {stats:?}"
+        );
         let stats = idle(&pool).await;
         assert_eq!(
             (stats.queued, stats.in_flight, stats.streams),
