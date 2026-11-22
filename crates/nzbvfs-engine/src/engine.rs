@@ -132,6 +132,32 @@ impl<S: ByteSource> Engine<S> {
         self
     }
 
+    /// Tune streaming: the most articles one stream keeps in flight, the floor
+    /// of a sequential run's window, and the open-time head and tail bursts,
+    /// all in bytes. Call after [`Self::with_prefetch`].
+    pub fn with_streaming(
+        mut self,
+        stream_inflight: usize,
+        window_floor: u64,
+        burst_head: u64,
+        burst_tail: u64,
+    ) -> Self {
+        self.prefetch = self.prefetch.map(|pool| {
+            pool.with_stream_inflight(stream_inflight)
+                .with_window_floor(window_floor)
+                .with_burst(burst_head, burst_tail)
+        });
+        self
+    }
+
+    /// Attribute fetched bytes to the current in-flight level; call about
+    /// once a second (the scaling table of `/metrics`).
+    pub fn sample_scaling(&self) {
+        if let Some(pool) = &self.prefetch {
+            pool.sample_scaling(nzbvfs_article::telemetry::global().snapshot().fetch_bytes);
+        }
+    }
+
     /// The readahead budget's queue depth and use, or `None` when prefetch
     /// is off.
     pub fn prefetch_stats(&self) -> Option<PrefetchStats> {

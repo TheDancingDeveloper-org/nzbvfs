@@ -1510,9 +1510,61 @@ fn prefetch_metrics(stats: Option<nzbvfs_engine::PrefetchStats>) -> String {
             "Readahead fetches already running when their stream seeked away, aborted (WI-4457).",
             stats.cancelled,
         ),
+        (
+            "nzbvfs_prefetch_wasted_bytes_total",
+            "counter",
+            "Encoded bytes fetched ahead and never read (WI-4490).",
+            stats.wasted_bytes,
+        ),
+        (
+            "nzbvfs_article_latency_microseconds",
+            "gauge",
+            "Smoothed article fetch latency measured on readahead.",
+            stats.latency_us,
+        ),
     ] {
         out.push_str(&format!(
             "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+        ));
+    }
+    out.push_str(
+        "# HELP nzbvfs_open_to_first_byte_seconds Time from a volume's first read to its first bytes.\n\
+         # TYPE nzbvfs_open_to_first_byte_seconds histogram\n",
+    );
+    for (i, bound) in nzbvfs_engine::TTFB_BUCKETS_S.iter().enumerate() {
+        out.push_str(&format!(
+            "nzbvfs_open_to_first_byte_seconds_bucket{{le=\"{bound}\"}} {}\n",
+            stats.ttfb_buckets[i]
+        ));
+    }
+    let total = stats.ttfb_buckets[nzbvfs_engine::TTFB_BUCKETS_S.len()];
+    out.push_str(&format!(
+        "nzbvfs_open_to_first_byte_seconds_bucket{{le=\"+Inf\"}} {total}\nnzbvfs_open_to_first_byte_seconds_sum {}\nnzbvfs_open_to_first_byte_seconds_count {total}\n",
+        stats.ttfb_sum_us as f64 / 1e6
+    ));
+    out.push_str(
+        "# HELP nzbvfs_stream_in_flight Articles in flight for one stream (busiest first).\n\
+         # TYPE nzbvfs_stream_in_flight gauge\n\
+         # HELP nzbvfs_stream_delivered_bytes_per_second Bytes per second the reader takes from the stream.\n\
+         # TYPE nzbvfs_stream_delivered_bytes_per_second gauge\n",
+    );
+    for (rank, s) in stats.stream_detail.iter().enumerate() {
+        out.push_str(&format!(
+            "nzbvfs_stream_in_flight{{rank=\"{rank}\"}} {}\nnzbvfs_stream_delivered_bytes_per_second{{rank=\"{rank}\"}} {}\n",
+            s.in_flight, s.delivered_bps
+        ));
+    }
+    out.push_str(
+        "# HELP nzbvfs_scaling_bytes_total Bytes fetched while the in-flight count was in the bucket.\n\
+         # TYPE nzbvfs_scaling_bytes_total counter\n\
+         # HELP nzbvfs_scaling_seconds_total Seconds spent with the in-flight count in the bucket; bytes over seconds is the rate, and where it stops rising is the knee.\n\
+         # TYPE nzbvfs_scaling_seconds_total counter\n",
+    );
+    for (i, (bytes, us)) in stats.scaling.iter().enumerate() {
+        let lo = i as u64 * nzbvfs_engine::SCALING_BUCKET;
+        out.push_str(&format!(
+            "nzbvfs_scaling_bytes_total{{inflight_from=\"{lo}\"}} {bytes}\nnzbvfs_scaling_seconds_total{{inflight_from=\"{lo}\"}} {}\n",
+            *us as f64 / 1e6
         ));
     }
     out

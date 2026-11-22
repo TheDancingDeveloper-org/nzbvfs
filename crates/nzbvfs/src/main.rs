@@ -44,7 +44,7 @@ use tokio::net::TcpListener;
 /// Default cap on one stream's readahead window, in MiB (`NZBVFS_PREFETCH_MAX_WINDOW_MIB`).
 /// 64 MiB held too many articles per stream for the provider pool to feed
 /// several streams at once; 16 MiB keeps each stream ahead without starving the rest.
-const DEFAULT_PREFETCH_MAX_WINDOW_MIB: u32 = 16;
+const DEFAULT_PREFETCH_MAX_WINDOW_MIB: u32 = 256;
 
 /// Default decoded-segment cache budget, matching the fixture's config.
 const DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
@@ -353,7 +353,7 @@ async fn run() -> io::Result<()> {
     );
     // Readahead only pays when fetched articles are kept (#32).
     let prefetch = if cache.is_some() {
-        env_u32("NZBVFS_PREFETCH_CONCURRENCY", 16)? as usize
+        env_u32("NZBVFS_PREFETCH_CONCURRENCY", 192)? as usize
     } else {
         0
     };
@@ -368,8 +368,24 @@ async fn run() -> io::Result<()> {
     let engine = Arc::new(
         Engine::with_repair(source.clone(), nzbvfs_engine::DEFAULT_MAX_OPEN, repair)
             .with_prefetch(prefetch)
-            .with_prefetch_window(prefetch_window_mib * 1024 * 1024),
+            .with_prefetch_window(prefetch_window_mib * 1024 * 1024)
+            .with_streaming(
+                env_u32("NZBVFS_STREAM_INFLIGHT", 128)?.max(1) as usize,
+                u64::from(env_u32("NZBVFS_STREAM_WINDOW_FLOOR_MIB", 64)?) * 1024 * 1024,
+                u64::from(env_u32("NZBVFS_BURST_HEAD_MIB", 32)?) * 1024 * 1024,
+                u64::from(env_u32("NZBVFS_BURST_TAIL_MIB", 4)?) * 1024 * 1024,
+            ),
     );
+    {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                engine.sample_scaling();
+            }
+        });
+    }
     log::info!("nzbvfs: prefetch concurrency {prefetch}, max window {prefetch_window_mib} MiB");
 
     // Off unless NZBVFS_AUDIT=1. Its checks never use the prefetch budget.

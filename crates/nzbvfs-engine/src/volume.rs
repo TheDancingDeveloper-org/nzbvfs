@@ -63,7 +63,16 @@ struct Run {
     used: u64,
     /// Bytes the reader has consumed in the run; the window grows with them.
     consumed: u64,
+    /// Start of the current rate sample, and the bytes consumed at its start.
+    mark_at: tokio::time::Instant,
+    mark_consumed: u64,
+    /// Smoothed recent read rate of the run, bytes per second.
+    rate: u64,
 }
+
+/// A run that has consumed this much is clearly sequential, and gets the
+/// rate-sized window (WI-4490).
+const SEQUENTIAL_BYTES: u64 = 1024 * 1024;
 
 impl Run {
     /// A read at `offset` continues this run: it lands between the run's
@@ -85,6 +94,9 @@ struct Readahead {
     /// The read began a new run. Its article is fetched before the window,
     /// so the window does not compete with the read for connections.
     seek: bool,
+    /// Head and tail article ranges of the open-time burst, if this read is
+    /// the volume's first.
+    burst: Option<[(usize, usize); 2]>,
 }
 
 /// Readahead for one volume (#32). Articles are fetched one at a time by the
@@ -103,7 +115,9 @@ struct Prefetch {
     started: HashSet<usize>,
     /// Queued or started articles no reader has read yet: each is either
     /// counted useful when read or wasted when the run is abandoned.
-    pending: HashSet<usize>,
+    pending: HashMap<usize, u64>,
+    /// The open-time burst has been queued for this volume.
+    burst_done: bool,
     /// The window ceiling, in bytes.
     max_window: u64,
     /// The pool, for the read-priority gate.
@@ -113,18 +127,23 @@ struct Prefetch {
 impl Prefetch {
     /// Drop the queue and forget every run: the readers have gone.
     fn stop(&mut self) {
-        self.lane.clear();
+        self.lane.clear_all();
         self.runs.clear();
         self.started.clear();
+        self.burst_done = false;
         self.abandon_pending();
     }
 
     /// Articles prefetched and never read, when their run is abandoned.
     fn abandon_pending(&mut self) {
         let wasted = self.pending.len() as u64;
+        let bytes: u64 = self.pending.values().sum();
         self.pending.clear();
         if wasted > 0 {
             nzbvfs_article::telemetry::global().prefetch_wasted(wasted);
+            if let Some(pool) = &self.read_pool {
+                pool.record_wasted_bytes(bytes);
+            }
         }
     }
 }
@@ -204,7 +223,8 @@ impl<S: ByteSource> Volume<S> {
             runs: Vec::new(),
             tick: 0,
             started: HashSet::new(),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
+            burst_done: false,
             max_window: pool.max_window(),
             read_pool: Some(pool.clone()),
         }));
@@ -233,18 +253,44 @@ impl<S: ByteSource> Volume<S> {
     /// and after the read's own article for a seek (WI-4457).
     fn plan_readahead(&self, offset: u64, end: u64) -> Option<Readahead> {
         let prefetch = self.prefetch.get()?;
-        let Ok(mut prefetch) = prefetch.lock() else {
+        let Ok(mut guard) = prefetch.lock() else {
             return None;
         };
+        let prefetch = &mut *guard;
         prefetch.tick += 1;
         let tick = prefetch.tick;
         let max_window = prefetch.max_window;
+        let first_run = prefetch.runs.is_empty() && !prefetch.burst_done;
         let (plan_end, seek) = match prefetch.runs.iter_mut().find(|run| run.covers(offset)) {
             Some(run) => {
                 if end > run.expected {
                     // Grow with the bytes taken, not with the reads made.
                     run.consumed = run.consumed.saturating_add(end - run.expected);
-                    run.window = window_for(run.consumed, max_window);
+                    prefetch.lane.delivered(end - run.expected);
+                    if run.consumed >= SEQUENTIAL_BYTES {
+                        crate::audit::STREAM_ACTIVITY.touch(crate::audit::now_millis());
+                    }
+                    run.window = match &prefetch.read_pool {
+                        Some(pool) if run.consumed >= SEQUENTIAL_BYTES => {
+                            let secs = run.mark_at.elapsed().as_secs_f64();
+                            if secs >= 0.5 {
+                                let sample =
+                                    ((run.consumed - run.mark_consumed) as f64 / secs) as u64;
+                                run.rate = if run.rate == 0 {
+                                    sample
+                                } else {
+                                    (run.rate + sample) / 2
+                                };
+                                run.mark_at = tokio::time::Instant::now();
+                                run.mark_consumed = run.consumed;
+                            }
+                            // Never shrink a window already granted.
+                            pool.window_for_rate(run.rate)
+                                .max(window_for(run.consumed, max_window))
+                                .max(run.window.min(pool.window_floor()))
+                        }
+                        _ => window_for(run.consumed, max_window),
+                    };
                     run.expected = end;
                 }
                 run.used = tick;
@@ -272,11 +318,36 @@ impl<S: ByteSource> Volume<S> {
                     window: PREFETCH_MIN_BYTES.min(max_window),
                     used: tick,
                     consumed: 0,
+                    mark_at: tokio::time::Instant::now(),
+                    mark_consumed: 0,
+                    rate: 0,
                 });
                 (end.saturating_add(PREFETCH_MIN_BYTES.min(max_window)), true)
             }
         };
         let length = self.length().unwrap_or(0);
+        // The volume's first read also bursts its head and tail, in parallel
+        // and ahead of any window: players probe both ends at open.
+        let burst = match (first_run, &prefetch.read_pool) {
+            (true, Some(pool)) => {
+                prefetch.burst_done = true;
+                let (head, tail) = pool.burst();
+                let last_seg = self.segments.len().saturating_sub(1);
+                let head_range = (head > 0 && length > 0)
+                    .then(|| self.index_for(head.min(length) - 1).ok())
+                    .flatten()
+                    .map(|last| (0, (last + 1).min(last_seg)));
+                let tail_range = (tail > 0 && length > 0)
+                    .then(|| self.index_for(length.saturating_sub(tail)).ok())
+                    .flatten()
+                    .map(|first| (first, last_seg));
+                match (head_range, tail_range) {
+                    (None, None) => None,
+                    (h, t) => Some([h.unwrap_or((1, 0)), t.unwrap_or((1, 0))]),
+                }
+            }
+            _ => None,
+        };
         let last_byte = plan_end.min(length).saturating_sub(1);
         let (Ok(first), Ok(last)) = (self.index_for(offset), self.index_for(last_byte)) else {
             return None;
@@ -284,7 +355,12 @@ impl<S: ByteSource> Volume<S> {
         // The read's own article is fetched by the read; an estimate can land
         // one article short at the far end, so widen by one there only.
         let last = (last + 1).min(self.segments.len().saturating_sub(1));
-        Some(Readahead { first, last, seek })
+        Some(Readahead {
+            first,
+            last,
+            seek,
+            burst,
+        })
     }
 
     /// Queue the planned articles this volume has not started yet.
@@ -299,6 +375,31 @@ impl<S: ByteSource> Volume<S> {
             return;
         };
         nzbvfs_article::telemetry::global().readahead_plan();
+        // The burst first, at top priority: tail then head, so the cues or
+        // moov are in flight with the head rather than behind it.
+        if let Some(ranges) = plan.burst {
+            for (class, (first, last)) in [
+                (crate::prefetch::CLASS_BURST, ranges[1]),
+                (crate::prefetch::CLASS_HEAD, ranges[0]),
+            ] {
+                for index in first..=last {
+                    if !prefetch.started.insert(index) {
+                        continue;
+                    }
+                    let Some(segment) = self.segments.get(index) else {
+                        continue;
+                    };
+                    let Ok(id) = MessageId::parse(&segment.message_id) else {
+                        continue;
+                    };
+                    let hint = SizeHint::encoded(segment.encoded_bytes);
+                    prefetch.pending.insert(index, segment.encoded_bytes);
+                    prefetch
+                        .lane
+                        .push_class(class, index, (id, hint), &self.source, &handle);
+                }
+            }
+        }
         for index in plan.first..=plan.last {
             if !prefetch.started.insert(index) {
                 continue;
@@ -310,7 +411,7 @@ impl<S: ByteSource> Volume<S> {
                 continue;
             };
             let hint = SizeHint::encoded(segment.encoded_bytes);
-            prefetch.pending.insert(index);
+            prefetch.pending.insert(index, segment.encoded_bytes);
             prefetch.lane.push(index, (id, hint), &self.source, &handle);
         }
         // A long sequential run must not grow the set without bound; losing
@@ -422,7 +523,22 @@ impl<S: ByteSource> Volume<S> {
         // A continuing read queues its readahead now. A seek queues it once
         // its own article is in hand: the window must not take connections
         // from the article the reader is waiting for.
-        let mut deferred = match self.plan_readahead(offset, end) {
+        let opened = tokio::time::Instant::now();
+        let plan = self.plan_readahead(offset, end);
+        let first_read = plan.as_ref().is_some_and(|plan| plan.burst.is_some());
+        // The open burst starts at once, beside the read's own article.
+        let plan = plan.map(|mut plan| {
+            if let Some(burst) = plan.burst.take() {
+                self.queue_readahead(Readahead {
+                    first: 1,
+                    last: 0,
+                    seek: false,
+                    burst: Some(burst),
+                });
+            }
+            plan
+        });
+        let mut deferred = match plan {
             Some(plan) if plan.seek => Some(plan),
             Some(plan) => {
                 self.queue_readahead(plan);
@@ -432,7 +548,7 @@ impl<S: ByteSource> Volume<S> {
         };
         let mut filled = 0usize;
         while offset < end {
-            let located = std::time::Instant::now();
+            let located = tokio::time::Instant::now();
             let (index, span, decoded) = self.locate(offset).await?;
             nzbvfs_article::telemetry::global().phase(Phase::Locate, located.elapsed());
             nzbvfs_article::telemetry::global().read_wait(located.elapsed());
@@ -485,6 +601,13 @@ impl<S: ByteSource> Volume<S> {
             room.copy_from_slice(bytes);
             filled = room_end;
             offset = to;
+        }
+        if first_read
+            && let Some(prefetch) = self.prefetch.get()
+            && let Ok(prefetch) = prefetch.lock()
+            && let Some(pool) = &prefetch.read_pool
+        {
+            pool.record_ttfb(opened.elapsed());
         }
         Ok(())
     }
@@ -736,7 +859,7 @@ impl<S: ByteSource> Volume<S> {
     fn note_read(&self, index: usize) {
         if let Some(prefetch) = self.prefetch.get()
             && let Ok(mut prefetch) = prefetch.lock()
-            && prefetch.pending.remove(&index)
+            && prefetch.pending.remove(&index).is_some()
         {
             nzbvfs_article::telemetry::global().prefetch_useful();
         }
@@ -858,6 +981,8 @@ mod prefetch_tests {
     use super::*;
     use crate::source::{ArticleError, ArticleSource};
     use nzbvfs_article::Presence;
+    use tokio::time::Instant;
+    const TTFB_COUNT: usize = crate::prefetch::TTFB_BUCKETS_S.len();
 
     const ARTICLE: u64 = 64 * 1024;
     const ARTICLES: usize = 20;
@@ -1099,7 +1224,7 @@ mod prefetch_tests {
         });
         let volume = Volume::new("v".into(), segments, source).unwrap();
         volume.set_length(ARTICLES as u64 * 10 * ARTICLE).unwrap();
-        let pool = PrefetchPool::new(4);
+        let pool = PrefetchPool::new(4).with_burst(0, 0);
         volume.attach_prefetch(&pool);
 
         let mut buf = [0u8; 16];
@@ -1207,7 +1332,7 @@ mod prefetch_tests {
     async fn a_read_outside_every_run_starts_a_new_one() {
         let source = Arc::new(SlowSource::default());
         let volume = sized_volume(source, 'a', 200);
-        let pool = PrefetchPool::new(1);
+        let pool = PrefetchPool::new(1).with_burst(0, 0);
         volume.attach_prefetch(&pool);
         let mut buf = [0u8; 16];
         volume.read_at(0, &mut buf).await.unwrap();
@@ -1378,7 +1503,11 @@ mod prefetch_tests {
     async fn readahead_stays_bounded_by_the_bytes_consumed() {
         let source = Arc::new(SlowSource::default());
         let volume = sized_volume(source.clone(), 'a', 1_000);
-        volume.attach_prefetch(&PrefetchPool::new(8));
+        volume.attach_prefetch(
+            &PrefetchPool::new(8)
+                .with_window_floor(PREFETCH_MIN_BYTES)
+                .with_burst(0, 0),
+        );
         let mut buf = vec![0u8; 128 * 1024];
         for n in 0..16u64 {
             volume.read_at(n * 128 * 1024, &mut buf).await.unwrap();
@@ -1406,8 +1535,8 @@ mod prefetch_tests {
         }
         {
             let prefetch = volume.prefetch.get().unwrap().lock().unwrap();
-            assert!((0..4).all(|n| !prefetch.pending.contains(&n)));
-            assert!(prefetch.pending.contains(&10));
+            assert!((0..4).all(|n| !prefetch.pending.contains_key(&n)));
+            assert!(prefetch.pending.contains_key(&10));
         }
         volume.stop_prefetch();
         assert!(
@@ -1420,5 +1549,193 @@ mod prefetch_tests {
                 .pending
                 .is_empty()
         );
+    }
+
+    /// A latency-and-bandwidth fake: every article takes `LATENCY` to first
+    /// byte, then crosses one shared 100 MB/s link. Single-flight and kept,
+    /// as the caching source is in production.
+    struct Link {
+        cells: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Decoded>>>>,
+        wire: tokio::sync::Mutex<()>,
+        size: u64,
+    }
+
+    const LATENCY: Duration = Duration::from_millis(1500);
+    const LINK_BPS: u64 = 100_000_000;
+
+    impl Link {
+        fn new(size: u64) -> Arc<Self> {
+            Arc::new(Link {
+                cells: Mutex::new(HashMap::new()),
+                wire: tokio::sync::Mutex::new(()),
+                size,
+            })
+        }
+    }
+
+    impl ArticleSource for Link {
+        async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            let cell = self
+                .cells
+                .lock()
+                .unwrap()
+                .entry(id.as_str().to_string())
+                .or_default()
+                .clone();
+            let n: u64 = id
+                .as_str()
+                .trim_matches(|c| c == '<' || c == '>')
+                .split('@')
+                .next()
+                .and_then(|s| {
+                    s.trim_start_matches(|c: char| !c.is_ascii_digit())
+                        .parse()
+                        .ok()
+                })
+                .unwrap();
+            let size = self.size;
+            let decoded = cell
+                .get_or_init(|| async move {
+                    tokio::time::sleep(LATENCY).await;
+                    {
+                        let _wire = self.wire.lock().await;
+                        tokio::time::sleep(Duration::from_micros(size * 1_000_000 / LINK_BPS))
+                            .await;
+                    }
+                    Decoded {
+                        begin: n * size,
+                        end: (n + 1) * size,
+                        data: Bytes::from(vec![0u8; size as usize]),
+                        crc_ok: Some(true),
+                        meta: Default::default(),
+                    }
+                })
+                .await;
+            Ok(decoded.clone())
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
+        }
+    }
+
+    fn link_volume(source: Arc<Link>, tag: char, articles: usize, size: u64) -> Volume<Link> {
+        let segments = (0..articles)
+            .map(|n| SegmentRef {
+                message_id: format!("<{tag}{n}@link.test>"),
+                number: n as u32 + 1,
+                encoded_bytes: size,
+            })
+            .collect();
+        let volume = Volume::new("v".into(), segments, source).unwrap();
+        volume.set_length(articles as u64 * size).unwrap();
+        volume
+    }
+
+    /// WI-4490: one sequential reader, 1.5 s per article on a 100 MB/s link,
+    /// sustains at least 30 MB/s.
+    #[tokio::test(start_paused = true)]
+    async fn one_sequential_reader_sustains_30_mb_per_second() {
+        const SIZE: u64 = 750_000;
+        let source = Link::new(SIZE);
+        let volume = link_volume(source, 'a', 600, SIZE);
+        volume.attach_prefetch(&PrefetchPool::new(192).with_burst(0, 0));
+        let mut buf = vec![0u8; 1024 * 1024];
+        let total = 400 * 1024 * 1024u64;
+        let started = tokio::time::Instant::now();
+        let mut at = 0;
+        while at + buf.len() as u64 <= total {
+            volume.read_at(at, &mut buf).await.unwrap();
+            at += buf.len() as u64;
+        }
+        let rate = at as f64 / started.elapsed().as_secs_f64();
+        assert!(rate >= 30e6, "sustained only {:.1} MB/s", rate / 1e6);
+    }
+
+    /// WI-4490: the open burst makes the head read's first byte about one
+    /// article's latency, and starts the tail beside the head.
+    #[tokio::test(start_paused = true)]
+    async fn the_open_burst_makes_head_ttfb_one_article() {
+        const SIZE: u64 = 750_000;
+        let source = Link::new(SIZE);
+        let volume = link_volume(source.clone(), 'a', 100, SIZE);
+        let pool = PrefetchPool::new(192);
+        volume.attach_prefetch(&pool);
+        let mut buf = vec![0u8; 4096];
+        let started = tokio::time::Instant::now();
+        volume.read_at(0, &mut buf).await.unwrap();
+        let ttfb = started.elapsed();
+        assert!(ttfb < LATENCY * 2, "head TTFB {ttfb:?}");
+        // The tail's articles were started with the head: a read of the
+        // volume's last 4 MiB now costs no further round trip.
+        let tail = Instant::now();
+        let at = 100 * SIZE - 8192;
+        volume.read_at(at, &mut buf).await.unwrap();
+        assert!(
+            tail.elapsed() < LATENCY / 2,
+            "tail read took {:?}, head {ttfb:?}",
+            tail.elapsed()
+        );
+        let stats = pool.stats();
+        assert_eq!(stats.ttfb_buckets[TTFB_COUNT], 1, "{stats:?}");
+    }
+
+    /// WI-4490: two sequential streams split the in-flight budget fairly.
+    #[tokio::test(start_paused = true)]
+    async fn two_streams_split_the_budget_fairly() {
+        const SIZE: u64 = 750_000;
+        let source = Link::new(SIZE);
+        let pool = PrefetchPool::new(128).with_burst(0, 0);
+        let a = link_volume(source.clone(), 'a', 400, SIZE);
+        let b = link_volume(source.clone(), 'b', 400, SIZE);
+        a.attach_prefetch(&pool);
+        b.attach_prefetch(&pool);
+        let read = |volume: Volume<Link>| async move {
+            let mut buf = vec![0u8; 1024 * 1024];
+            let mut at = 0;
+            while at + (buf.len() as u64) <= 150 * 1024 * 1024 {
+                volume.read_at(at, &mut buf).await.unwrap();
+                at += buf.len() as u64;
+            }
+            at
+        };
+        let started = tokio::time::Instant::now();
+        let (ta, tb) = tokio::join!(
+            async {
+                let n = read(a).await;
+                (n, started.elapsed())
+            },
+            async {
+                let n = read(b).await;
+                (n, started.elapsed())
+            }
+        );
+        let ra = ta.0 as f64 / ta.1.as_secs_f64();
+        let rb = tb.0 as f64 / tb.1.as_secs_f64();
+        let ratio = ra.max(rb) / ra.min(rb);
+        assert!(ratio < 1.5, "unfair split: {ra:.0} vs {rb:.0} B/s");
+        assert!(ra + rb >= 30e6, "{ra:.0} + {rb:.0}");
+    }
+
+    /// WI-4490: a stream never holds more than its in-flight cap.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_is_capped_at_its_inflight_limit() {
+        const SIZE: u64 = 750_000;
+        let source = Link::new(SIZE);
+        let pool = PrefetchPool::new(192)
+            .with_burst(0, 0)
+            .with_stream_inflight(10);
+        let volume = link_volume(source, 'a', 400, SIZE);
+        volume.attach_prefetch(&pool);
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut peak = 0;
+        let mut at = 0;
+        for _ in 0..40 {
+            volume.read_at(at, &mut buf).await.unwrap();
+            at += buf.len() as u64;
+            peak = peak.max(pool.stats().in_flight);
+        }
+        assert!(peak <= 10, "peak {peak} in flight over the cap of 10");
+        assert!(peak > 1);
     }
 }
