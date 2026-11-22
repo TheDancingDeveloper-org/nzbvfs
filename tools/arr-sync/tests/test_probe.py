@@ -8,6 +8,7 @@ the same sqlite file, so every cycle is a restart.
 from __future__ import annotations
 
 import os
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -21,7 +22,7 @@ from arr_sync.metrics import Metrics
 from arr_sync.ownership import plan_cycle
 from arr_sync.probe import PROBE_WINDOW_SECONDS, ProbeCycle, ProbeResult
 from arr_sync.sonarr import SonarrClient
-from arr_sync.state import ACTIVE, CANCELLED, DONE, SwapRow, SwapStore
+from arr_sync.state import ACTIVE, CANCELLED, DONE, SCHEMA, SwapRow, SwapStore
 from arr_sync.swap import LOCK_SECONDS
 from fakes import Call, FakeArr, FakeHealth, RoutingTransport
 
@@ -431,6 +432,104 @@ def test_restart_at_each_recorded_step_is_safe(tmp_path: Any, crash_at: str) -> 
     assert len(sent(world, "sonarr-nzb.test", "POST", "/series")) == 1
     assert len(sent(world, "sonarr-disk.test", "DELETE", f"/episodefile/{DISK_FILE}")) == 1
     assert_swapped(world)
+
+
+def _gates_pass_and_hold_at_recycle_check(world: World) -> None:
+    """Gates pass and a healthy audit lands, but the daily cap (max_per_day=0) holds the swap."""
+    run_probe(world)
+    import_nzb(world)
+    world.clock.t = T0 + HOUR
+    world.health.members = [member(T0 - DAY)]
+    run_probe(world)
+    world.clock.t = T0 + 2 * HOUR
+    world.health.members = [member(T0 + 2 * HOUR)]
+    run_probe(world)
+    row = row_of(world)
+    assert row is not None
+    assert (row.state, row.step) == (ACTIVE, "recycle_check")
+
+
+def test_cap_held_swap_never_deletes_on_an_audit_from_before_the_hold(tmp_path: Any) -> None:
+    world = make_world(tmp_path)
+    world.max_per_day = 0
+    _gates_pass_and_hold_at_recycle_check(world)
+
+    # A day later the cap lets the swap through. The newest audit is still the pre-hold one.
+    world.max_per_day = 20
+    world.clock.t = T0 + DAY + 2 * HOUR
+    run_probe(world)
+
+    row = row_of(world)
+    assert row is not None
+    assert (row.state, row.step) == (ACTIVE, "swap_delete")
+    assert row.swap_at == T0 + DAY + 2 * HOUR
+    assert sent(world, "sonarr-disk.test", "DELETE") == []
+    assert any(item["id"] == DISK_FILE for item in world.disk.episode_files)
+
+    # More cycles on that same stale audit still delete nothing.
+    world.clock.t = T0 + DAY + 5 * HOUR
+    run_probe(world)
+    assert sent(world, "sonarr-disk.test", "DELETE") == []
+    assert any(item["id"] == DISK_FILE for item in world.disk.episode_files)
+
+    # Only a healthy audit checked after swap_at lets the delete go ahead.
+    world.clock.t = T0 + DAY + 6 * HOUR
+    world.health.members = [member(T0 + DAY + 6 * HOUR)]
+    run_probe(world)
+    assert_swapped(world)
+
+
+def test_delete_refuses_a_disk_file_that_is_not_the_probed_one(tmp_path: Any) -> None:
+    world = make_world(tmp_path)
+    world.max_per_day = 0
+    _gates_pass_and_hold_at_recycle_check(world)
+
+    # While the swap is held, the disk episode gets a different file the gates never judged.
+    replacement = 702
+    world.disk.episode_files.append(
+        {
+            "id": replacement,
+            "seriesId": DISK_SERIES,
+            "seasonNumber": 1,
+            "path": "/tv/Severance/Season 01/Severance - S01E01 (2).mkv",
+            "quality": {"quality": {"id": Q_BLURAY, "name": "Bluray-1080p"}},
+        }
+    )
+    disk_episode = next(item for item in world.disk.episodes if item["id"] == DISK_EPISODE)
+    disk_episode["episodeFileId"] = replacement
+
+    world.max_per_day = 20
+    world.clock.t = T0 + DAY + 2 * HOUR
+    world.health.members = [member(T0 + DAY + 2 * HOUR)]
+    run_probe(world)
+
+    assert_dropped(world)
+    assert sent(world, "sonarr-disk.test", "DELETE") == []
+    assert any(item["id"] == replacement for item in world.disk.episode_files)
+
+
+def test_swap_at_backfill_covers_probes_already_past_recycle_check(tmp_path: Any) -> None:
+    path = str(tmp_path / "old-state.sqlite")
+    db = sqlite3.connect(path)
+    db.executescript(SCHEMA)  # the state schema before swap_at existed
+    past = (KEY, 1, 1, "to_nzb", "swap_delete", ACTIVE, T0, T0 + 5 * HOUR)
+    waiting = ("tvdb:1", 1, 2, "to_nzb", "probe_wait", ACTIVE, T0, T0 + 5 * HOUR)
+    db.executemany(
+        "INSERT INTO swaps (key, season, episode, direction, step, state, started_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [past, waiting],
+    )
+    db.commit()
+    db.close()
+
+    store = SwapStore(path)
+    try:
+        migrated = store.get(KEY, 1, 1)
+        assert migrated is not None and migrated.swap_at == T0 + 5 * HOUR
+        untouched = store.get("tvdb:1", 1, 2)
+        assert untouched is not None and untouched.swap_at is None
+    finally:
+        store.close()
 
 
 # ---- T15: guards ---------------------------------------------------------------------
