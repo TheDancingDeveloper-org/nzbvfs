@@ -217,12 +217,12 @@ async fn open_rar<S: ByteSource>(
     let declared = first.head.member_size;
     if encrypted {
         unpad(&mut lens, declared)?;
-    } else if let Some(declared) = declared
-        && declared != sum
-    {
-        // The probe-and-assume-uniform guess disagrees with the header's own
-        // whole-member size. Walk every volume's head: this is the fallback
-        // the design requires, not a silent acceptance.
+    } else if declared.map_or(count > 2, |declared| declared != sum) {
+        // Either the probe-and-assume-uniform guess disagrees with the
+        // header's own whole-member size, or the header declares none (a
+        // RAR4/RAR5 unknown-size flag) so nothing checks the guess for the
+        // unprobed middle volumes. Walk every volume's head: a member size
+        // is exact or the open fails, never a guess.
         starts.clear();
         lens.clear();
         for (index, volume) in volumes.iter().enumerate() {
@@ -233,7 +233,9 @@ async fn open_rar<S: ByteSource>(
             probes.insert(index, probe);
         }
         let walked = sum_u64(&lens)?;
-        if walked != declared {
+        if let Some(declared) = declared
+            && walked != declared
+        {
             return Err(mismatch(
                 declared,
                 walked,

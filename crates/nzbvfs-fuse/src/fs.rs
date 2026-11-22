@@ -522,6 +522,19 @@ impl<S: ByteSource> Inner<S> {
             })?;
         let index = usize::try_from(row.member_index).map_err(|_| libc::EIO)?;
         let member = release.member(index).cloned().ok_or(libc::EIO)?;
+        // The size a reader sees is the decoded length the layout resolved at
+        // open. A catalogue row that disagrees is stale: refuse it rather
+        // than report a size the reads cannot match (a clipped or hung
+        // client).
+        if member.size() != row.size {
+            log::error!(
+                "nzbvfs: open title_id={}: catalogue size {} differs from the layout's {}",
+                row.id,
+                row.size,
+                member.size()
+            );
+            return Err(libc::EIO);
+        }
         let handle = OpenHandle {
             member,
             release_id,
@@ -1633,6 +1646,116 @@ mod tests {
         );
         let handle = fs.inner.open_member(path).unwrap();
         assert_eq!(handle.release_name, "Show.S01.Pack");
+    }
+
+    /// WI-4499: the size getattr reports, the size an open handle reports and
+    /// the bytes a reader gets to EOF are one number: the layout's exact
+    /// decoded length, for plain, multi-part RAR and season-pack members.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wi4499_getattr_and_open_sizes_equal_bytes_read_to_eof() {
+        use nzbvfs_article::{AtlasArticleSource, SourceConfig};
+        use nzbvfs_fixture::fixture::{FixtureKind, FixtureOptions, generate};
+        use nzbvfs_fixture::nntp::{MockNntpServer, MockServerConfig};
+        use nzbvfs_fixture::yenc::PostOptions;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = Catalog::open_in_memory().unwrap();
+        catalog.mkdir("/complete", 1_700_000_000).unwrap();
+        let store = nzbvfs_fixture::article::ArticleStore::new();
+        let mut expected: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut nzbs = Vec::new();
+        for (episode, kind) in [FixtureKind::Plain, FixtureKind::Rar4, FixtureKind::Rar5]
+            .into_iter()
+            .enumerate()
+        {
+            let data: Vec<u8> = (0..(120 * 1024 + episode * 4099 + 13))
+                .map(|n| (n.wrapping_mul(2_654_435_761).rotate_left(11) >> 7) as u8)
+                .collect();
+            let name = format!("S01E0{}.mkv", episode + 1);
+            let dir = tmp.path().join(format!("e{episode}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let media = dir.join(&name);
+            std::fs::write(&media, &data).unwrap();
+            let fixture = generate(
+                &media,
+                &dir.join("fixture"),
+                &FixtureOptions {
+                    kinds: vec![kind],
+                    post: PostOptions {
+                        article_size: 40 * 1024,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            nzbs.push(nzbvfs_nzb::Nzb::open(&fixture.release(kind).unwrap().nzb).unwrap());
+            // One server holds every episode's articles.
+            for id in fixture.store.ids() {
+                store.insert(fixture.store.get(&id).unwrap());
+            }
+            expected.push((name, data));
+        }
+        let server = MockNntpServer::start(store, MockServerConfig::default())
+            .await
+            .unwrap();
+        let mut config =
+            atlas::config::UsenetServer::new("127.0.0.1", "fixture", "fixture", server.port());
+        config.ssl = Some(false);
+        config.compress = Some(false);
+        config.connections = Some(2);
+        config.priority = 1;
+        let source = Arc::new(AtlasArticleSource::with_config(
+            &[config],
+            SourceConfig::default(),
+        ));
+        let engine = Arc::new(Engine::with_default_capacity(source));
+        for (episode, ((name, _), nzb)) in expected.iter().zip(&nzbs).enumerate() {
+            let release = engine.open(&format!("ep{episode}"), nzb).await.unwrap();
+            let id = catalog
+                .insert(&nzbvfs_catalog::NewMember::new(
+                    format!("/complete/Show.S01/Season 1/{name}"),
+                    b"<nzb/>".to_vec(),
+                    0,
+                    1,
+                    1_700_000_001,
+                ))
+                .unwrap();
+            catalog
+                .mark_ready(id, release.layout(), 1_700_000_001)
+                .unwrap();
+        }
+
+        let mount_dir = tempfile::tempdir().unwrap();
+        let fs = FuseFs::new(
+            catalog.clone(),
+            engine,
+            MountConfig::new(mount_dir.path()),
+            tokio::runtime::Handle::current(),
+        );
+        for (name, data) in &expected {
+            let path = format!("/complete/Show.S01/Season 1/{name}");
+            let (attr, _) = fs.inner.attr_for_path(&path).unwrap();
+            assert_eq!(attr.size, data.len() as u64, "{name}: getattr size");
+            let handle = fs.inner.open_member(&path).unwrap();
+            assert_eq!(handle.size, data.len() as u64, "{name}: handle size");
+            assert_eq!(handle.member.size(), handle.size, "{name}: layout size");
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 6007];
+            loop {
+                let read = handle
+                    .member
+                    .read_at(got.len() as u64, &mut buf)
+                    .await
+                    .unwrap();
+                if read == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..read]);
+            }
+            assert_eq!(got.len() as u64, attr.size, "{name}: bytes read == getattr");
+            assert_eq!(&got, data, "{name}: bytes");
+        }
     }
 
     #[test]

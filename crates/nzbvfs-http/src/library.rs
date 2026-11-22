@@ -224,11 +224,15 @@ impl<S: ByteSource> Library for CatalogLibrary<S> {
             };
             let (member, release_id) = self.open_member(path, &row)?;
             if member.size() != row.size {
-                log::warn!(
-                    "nzbvfs-http: {path}: catalogue size {} differs from the layout's {}",
-                    row.size,
-                    member.size()
-                );
+                // A stale row would report a size the reads cannot match.
+                return Err(LibraryError::new(
+                    false,
+                    format!(
+                        "{path}: catalogue size {} differs from the layout's {}",
+                        row.size,
+                        member.size()
+                    ),
+                ));
             }
             *self
                 .active

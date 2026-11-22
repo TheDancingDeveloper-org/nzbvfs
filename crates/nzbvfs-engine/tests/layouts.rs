@@ -862,3 +862,146 @@ async fn wi4440_unexplained_trailing_bytes_still_fail_the_invariant() {
     let (opened, _server) = open_posted_volumes(&cut).await;
     assert!(opened.is_err(), "a volume short by one byte must not open");
 }
+
+// ---------------------------------------------------------------- WI-4499
+// A reported member size is the exact decoded length. Reading a member to EOF
+// must return exactly `size()` bytes, whatever the container.
+
+/// Read `member` front to back with an awkward buffer size until EOF.
+async fn read_to_eof<S: nzbvfs_engine::ByteSource>(member: &nzbvfs_engine::Member<S>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 7001];
+    loop {
+        let read = member.read_at(out.len() as u64, &mut buf).await.unwrap();
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..read]);
+    }
+    out
+}
+
+fn assert_exact<S: nzbvfs_engine::ByteSource>(
+    member: &nzbvfs_engine::Member<S>,
+    got: &[u8],
+    want: &[u8],
+    what: &str,
+) {
+    assert_eq!(
+        got.len() as u64,
+        member.size(),
+        "{what}: bytes read until EOF equal the reported size"
+    );
+    assert_eq!(member.size(), want.len() as u64, "{what}: size is decoded");
+    assert_eq!(got, want, "{what}: bytes match");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4499_every_container_reads_to_eof_at_its_reported_size() {
+    for kind in FixtureKind::ALL {
+        // An odd length, so no part boundary lands on a round number.
+        let data = media_bytes(200 * 1024 + 37);
+        let harness = harness(kind, data.clone()).await;
+        let release = Engine::with_default_capacity(harness.source.clone())
+            .open(kind.as_str(), &harness.nzb)
+            .await
+            .unwrap();
+        let member = release.member(0).unwrap();
+        let got = read_to_eof(member).await;
+        assert_exact(member, &got, &data, &format!("{kind:?}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4499_multipart_and_obfuscated_rar_read_to_eof_at_their_size() {
+    for volumes in [2usize, 3, 5, 8] {
+        let data = media_bytes(300 * 1024 + 11);
+        let rar4 = nzbvfs_fixture::rar::rar4_volumes(MEDIA, &data, volumes);
+        let rar5 = nzbvfs_fixture::rar::rar5_volumes(MEDIA, &data, volumes);
+        for (label, set) in [("rar4", rar4), ("rar5", rar5)] {
+            for obfuscated in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let files = set
+                    .iter()
+                    .cloned()
+                    .enumerate()
+                    .map(|(index, bytes)| {
+                        let name = if obfuscated {
+                            // A random stem and no part number; NZB order
+                            // decides the volume order.
+                            format!(
+                                "{:032x}.rar",
+                                0xA5A5_u128 * (index as u128 + 1) * 0x9E37_79B9
+                            )
+                        } else {
+                            format!("Episode.S01E01.part{}.rar", index + 1)
+                        };
+                        (name, bytes)
+                    })
+                    .collect();
+                let (source, server, nzb) = post_set(tmp.path(), files).await;
+                let release = Engine::with_default_capacity(source)
+                    .open("wi4499", &nzb)
+                    .await
+                    .unwrap();
+                let member = release.member(0).unwrap();
+                let got = read_to_eof(member).await;
+                assert_exact(
+                    member,
+                    &got,
+                    &data,
+                    &format!("{label} x{volumes} obfuscated={obfuscated}"),
+                );
+                drop(server);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4499_season_pack_members_each_read_to_eof_at_their_size() {
+    // Each episode is its own release in one engine, as the catalogue holds a
+    // season pack: every member's size is its own decoded length.
+    for kind in [FixtureKind::Plain, FixtureKind::Rar5, FixtureKind::Rar4] {
+        for episode in 0..4usize {
+            let data = media_bytes(90 * 1024 + episode * 4099 + 3);
+            let harness = harness(kind, data.clone()).await;
+            let engine = Engine::with_default_capacity(harness.source.clone());
+            let release = engine
+                .open(&format!("{}-e{episode}", kind.as_str()), &harness.nzb)
+                .await
+                .unwrap();
+            let member = release.member(0).unwrap();
+            let got = read_to_eof(member).await;
+            assert_exact(member, &got, &data, &format!("{kind:?} episode {episode}"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4499_unknown_header_size_never_guesses_uneven_middle_volumes() {
+    // The RAR5 headers declare no whole-member size, and the middle volumes
+    // differ in length. Assuming "middle looks like volume 2" would report a
+    // size that is wrong by the difference; the open must walk every head.
+    let tmp = tempfile::tempdir().unwrap();
+    let data = media_bytes(300 * 1024 + 5);
+    let parts = [90_000usize, 60_000, 40_000, 75_000, data.len() - 265_000];
+    let volumes = nzbvfs_fixture::rar::rar5_volumes_unknown_size_parts(MEDIA, &data, &parts);
+    let files = volumes
+        .into_iter()
+        .enumerate()
+        .map(|(index, bytes)| (format!("Episode.S01E01.part{}.rar", index + 1), bytes))
+        .collect();
+    let (source, server, nzb) = post_set(tmp.path(), files).await;
+
+    let release = Engine::with_default_capacity(source)
+        .open("unknown-size", &nzb)
+        .await
+        .unwrap();
+    let member = release.member(0).unwrap();
+    let lens: Vec<u64> = member.layout().chunks.iter().map(|c| c.len).collect();
+    assert_eq!(lens, parts.map(|part| part as u64));
+    let got = read_to_eof(member).await;
+    assert_exact(member, &got, &data, "unknown-size uneven RAR5");
+    drop(server);
+}

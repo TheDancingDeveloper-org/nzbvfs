@@ -60,11 +60,63 @@ pub fn zero_pad_volumes(volumes: &mut [Vec<u8>], size: usize) {
 pub fn rar5_volumes(member_name: &str, data: &[u8], volumes: usize) -> Vec<Vec<u8>> {
     assert!(volumes > 0, "a RAR5 set needs at least one volume");
     let per = data.len().div_ceil(volumes).max(1);
+    rar5_stored_volumes(
+        member_name,
+        data,
+        &uniform_parts(data.len(), volumes, per),
+        false,
+    )
+}
+
+fn uniform_parts(len: usize, volumes: usize, per: usize) -> Vec<usize> {
+    (0..volumes)
+        .map(|volume| {
+            let begin = (volume * per).min(len);
+            let end = ((volume + 1) * per).min(len);
+            end - begin
+        })
+        .collect()
+}
+
+/// As [`rar5_volumes`], but every header sets the "unpacked size unknown"
+/// flag (`0x08`) and carries 0 for it, as a streaming writer does. The member
+/// size then exists only as the sum of the volumes' data areas.
+pub fn rar5_volumes_unknown_size(member_name: &str, data: &[u8], volumes: usize) -> Vec<Vec<u8>> {
+    let per = data.len().div_ceil(volumes).max(1);
+    rar5_stored_volumes(
+        member_name,
+        data,
+        &uniform_parts(data.len(), volumes, per),
+        true,
+    )
+}
+
+/// As [`rar5_volumes_unknown_size`], with the data area of each volume given
+/// explicitly (the parts must sum to `data.len()`), so middle volumes can
+/// differ in size.
+pub fn rar5_volumes_unknown_size_parts(
+    member_name: &str,
+    data: &[u8],
+    parts: &[usize],
+) -> Vec<Vec<u8>> {
+    assert_eq!(parts.iter().sum::<usize>(), data.len());
+    rar5_stored_volumes(member_name, data, parts, true)
+}
+
+fn rar5_stored_volumes(
+    member_name: &str,
+    data: &[u8],
+    parts: &[usize],
+    unknown_size: bool,
+) -> Vec<Vec<u8>> {
+    let volumes = parts.len();
+    assert!(volumes > 0, "a RAR5 set needs at least one volume");
     let mut out = Vec::with_capacity(volumes);
-    for volume in 0..volumes {
-        let begin = (volume * per).min(data.len());
-        let end = ((volume + 1) * per).min(data.len());
+    let mut begin = 0usize;
+    for (volume, part) in parts.iter().enumerate() {
+        let end = begin + part;
         let chunk = data.get(begin..end).unwrap_or_default();
+        begin = end;
         let split_before = volume > 0;
         let split_after = volume + 1 < volumes;
 
@@ -80,12 +132,16 @@ pub fn rar5_volumes(member_name: &str, data: &[u8], volumes: usize) -> Vec<Vec<u
             block_flags |= 0x10;
         }
         let mut file_flags = 0x02; // mtime present
-        if !split_after {
-            // Only the last volume's header carries the whole member's CRC.
+        if !split_after && !unknown_size {
+            // Only the last volume's header carries the whole member's CRC
+            // (a streaming writer that doesn't know the size has none yet).
             file_flags |= 0x04;
         }
+        if unknown_size {
+            file_flags |= 0x08;
+        }
         let mut body = vint(file_flags);
-        body.extend_from_slice(&vint(data.len() as u64));
+        body.extend_from_slice(&vint(if unknown_size { 0 } else { data.len() as u64 }));
         body.extend_from_slice(&vint(0x20)); // archive attribute
         body.extend_from_slice(&dos_time().to_le_bytes());
         if file_flags & 0x04 != 0 {
