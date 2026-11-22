@@ -486,6 +486,19 @@ impl Default for ReadActivity {
 /// The process-wide read activity. `Member::read_at` touches it.
 pub static READ_ACTIVITY: ReadActivity = ReadActivity::new();
 
+/// Sequential-stream activity, touched by every read of a run that is clearly
+/// sequential (WI-4490). Unlike [`READ_ACTIVITY`] it yields in seconds, and
+/// gates each check rather than whole sweeps.
+pub static STREAM_ACTIVITY: ReadActivity = ReadActivity::new();
+
+/// How long after a stream read the auditor stays out of the way.
+pub const STREAM_PAUSE_MS: u64 = 5_000;
+
+/// Whether a stream read at `last_ms` is still active at `now_ms`.
+pub fn stream_active(now_ms: u64, last_ms: u64) -> bool {
+    last_ms != 0 && now_ms.saturating_sub(last_ms) < STREAM_PAUSE_MS
+}
+
 /// Whether a read at `last_read_ms` pauses checks at `now_ms`. Never-read
 /// (zero) does not pause.
 pub fn paused(now_ms: u64, last_read_ms: u64) -> bool {
@@ -545,6 +558,7 @@ impl Pacer {
 pub struct Gate {
     pacer: Pacer,
     activity: &'static ReadActivity,
+    streams: &'static ReadActivity,
 }
 
 impl Gate {
@@ -552,12 +566,23 @@ impl Gate {
         Gate {
             pacer: Pacer::new(rate_per_sec),
             activity,
+            streams: &STREAM_ACTIVITY,
         }
+    }
+
+    /// Yield to the stream activity `streams` instead of the process-wide one.
+    pub fn with_streams(mut self, streams: &'static ReadActivity) -> Self {
+        self.streams = streams;
+        self
     }
 
     pub async fn admit(&self) {
         while paused(now_millis(), self.activity.last_ms()) {
             tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // A sequential stream is reading: stay out of its connections.
+        while stream_active(now_millis(), self.streams.last_ms()) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         self.pacer.acquire().await;
     }
@@ -1051,5 +1076,25 @@ mod tests {
         let started = std::time::Instant::now();
         gate.admit().await;
         assert!(started.elapsed() >= Duration::from_millis(900));
+    }
+
+    /// WI-4490: the auditor does not start a check while a stream is active,
+    /// and goes ahead once the stream has been quiet.
+    #[tokio::test]
+    async fn checks_yield_to_an_active_stream() {
+        let quiet: &'static ReadActivity = Box::leak(Box::new(ReadActivity::new()));
+        let streams: &'static ReadActivity = Box::leak(Box::new(ReadActivity::new()));
+        streams.touch(now_millis() - STREAM_PAUSE_MS + 600);
+        let gate = Gate::new(200, quiet).with_streams(streams);
+        let started = std::time::Instant::now();
+        gate.admit().await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "the check ran while a stream was active"
+        );
+        let idle = Gate::new(200, quiet).with_streams(Box::leak(Box::new(ReadActivity::new())));
+        let started = std::time::Instant::now();
+        idle.admit().await;
+        assert!(started.elapsed() < Duration::from_millis(400));
     }
 }
