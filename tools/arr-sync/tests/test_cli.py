@@ -22,7 +22,11 @@ def test_run_once_dry_run_returns_zero_and_writes_nothing(
 
 def test_run_once_apply_writes(config: Config, make_pair) -> None:
     _, _, transport = make_pair()
-    code = run(replace(config, dry_run=False), once=True, transport_factory=lambda: transport)
+    code = run(
+        replace(config, dry_run=False, allow_disk_writes=True),
+        once=True,
+        transport_factory=lambda: transport,
+    )
     assert code == 0
     assert transport.writes
 

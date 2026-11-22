@@ -70,6 +70,8 @@ class Config:
     nzbvfs: NzbvfsConfig | None = None
     disk_root_folder: str | None = None
     disk_quality_profile_id: int | None = None
+    # With apply on, sonarr-disk is written only when this is true (ARR_SYNC_ALLOW_DISK_WRITES).
+    allow_disk_writes: bool = False
 
     @classmethod
     def from_env(
@@ -126,6 +128,7 @@ class Config:
             nzbvfs=nzbvfs,
             disk_root_folder=_text(source, "ARR_SYNC_DISK_ROOT_FOLDER", "") or None,
             disk_quality_profile_id=_optional_int(source, "ARR_SYNC_DISK_QUALITY_PROFILE_ID"),
+            allow_disk_writes=_bool(source, "ARR_SYNC_ALLOW_DISK_WRITES", False),
             interval_seconds=_positive_float(source, "ARR_SYNC_INTERVAL_SECONDS", 60.0),
             tag_disk=tag_disk,
             tag_nzb=tag_nzb,

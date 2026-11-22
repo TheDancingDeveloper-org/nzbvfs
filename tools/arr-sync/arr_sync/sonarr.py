@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 from urllib.parse import urlencode
 
 from .config import InstanceConfig
 from .errors import ApiError
 from .http import Response, Transport, UrllibTransport
+from .metrics import Metrics
+
+LOGGER = logging.getLogger("arr_sync")
 
 API_PATH = "/api/v3"
 
@@ -186,6 +190,54 @@ class SonarrClient:
                 response.status,
                 f"invalid JSON: {error.msg}",
             ) from None
+
+
+class GatedSonarrClient(SonarrClient):
+    """The sonarr-disk client. Every disk write passes through one gate.
+
+    With ``allow_writes`` false, any non-GET request is skipped in
+    ``_request``, the single point every mutation goes through. Each skip is
+    logged and counted, and returns a reply shaped like the real one (``id``
+    0 where a caller reads one), so the cycle carries on without a write.
+    """
+
+    def __init__(
+        self,
+        instance: InstanceConfig,
+        *,
+        allow_writes: bool,
+        metrics: Metrics,
+        logger: logging.Logger = LOGGER,
+        transport: Transport | None = None,
+        timeout: float = 30.0,
+    ) -> None:
+        if instance.side != "disk":
+            raise ValueError("GatedSonarrClient guards the disk instance only")
+        super().__init__(instance, transport=transport, timeout=timeout)
+        self.allow_writes = allow_writes
+        self._metrics = metrics
+        self._logger = logger
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: str = "",
+        body: dict[str, Any] | None = None,
+    ) -> Any:
+        if self.allow_writes or method == "GET":
+            return super()._request(method, path, query=query, body=body)
+        resource = path.strip("/").split("/", 1)[0] or "root"
+        self._metrics.increment(
+            "disk_writes_skipped_total", pair="sonarr", method=method, resource=resource
+        )
+        self._logger.info(
+            "skipped disk write (ARR_SYNC_ALLOW_DISK_WRITES=false): %s %s", method, path
+        )
+        reply: dict[str, Any] = dict(body) if body else {}
+        reply.setdefault("id", 0)
+        return reply
 
 
 class RadarrClient(SonarrClient):
