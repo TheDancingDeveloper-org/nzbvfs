@@ -1844,6 +1844,167 @@ mod prefetch_tests {
         assert!(slowest >= 1.0e6, "slowest {:.2} MB/s", slowest / 1e6);
     }
 
+    /// A provider that caps each connection (~0.6 MB/s), not the total: an
+    /// article takes its latency plus its size over that rate, whatever else
+    /// is in flight. Counts the bytes requested.
+    struct PerConn {
+        requested: AtomicUsize,
+        size: u64,
+        latency: Duration,
+        cells: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Decoded>>>>,
+    }
+
+    impl ArticleSource for PerConn {
+        async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            let cell = self
+                .cells
+                .lock()
+                .unwrap()
+                .entry(id.as_str().to_string())
+                .or_default()
+                .clone();
+            let n: u64 = id
+                .as_str()
+                .trim_matches(|c| c == '<' || c == '>')
+                .split('@')
+                .next()
+                .and_then(|s| {
+                    s.trim_start_matches(|c: char| !c.is_ascii_digit())
+                        .parse()
+                        .ok()
+                })
+                .unwrap();
+            let size = self.size;
+            let decoded = cell
+                .get_or_init(|| async move {
+                    self.requested.fetch_add(size as usize, Ordering::SeqCst);
+                    tokio::time::sleep(self.latency).await;
+                    tokio::time::sleep(Duration::from_micros(size * 1_000_000 / 600_000)).await;
+                    Decoded {
+                        begin: n * size,
+                        end: (n + 1) * size,
+                        data: Bytes::from(vec![0u8; size as usize]),
+                        crc_ok: Some(true),
+                        meta: Default::default(),
+                    }
+                })
+                .await;
+            Ok(decoded.clone())
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
+        }
+    }
+
+    /// What twelve cold readers of 64 MiB each got: total delivered rate,
+    /// slowest and mean stream rate, and fetched bytes over delivered.
+    struct Twelve {
+        total: f64,
+        slowest: f64,
+        mean: f64,
+        amp: f64,
+    }
+
+    async fn twelve_per_connection(latency: Duration, fair: bool) -> Twelve {
+        const SIZE: u64 = 750_000;
+        const READERS: usize = 12;
+        const BYTES: u64 = 64 * 1024 * 1024;
+        let source = Arc::new(PerConn {
+            requested: AtomicUsize::new(0),
+            size: SIZE,
+            latency,
+            cells: Mutex::new(HashMap::new()),
+        });
+        let mut pool = PrefetchPool::new(120);
+        if !fair {
+            pool = pool.without_fair_share();
+        }
+        let mut tasks = Vec::new();
+        let begun = tokio::time::Instant::now();
+        for tag in ('a'..='l').take(READERS) {
+            // Longer than the read, so the window can overshoot its end.
+            let segments = (0..400)
+                .map(|n| SegmentRef {
+                    message_id: format!("<{tag}{n}@perconn.test>"),
+                    number: n as u32 + 1,
+                    encoded_bytes: SIZE,
+                })
+                .collect();
+            let volume = Volume::new("v".into(), segments, source.clone()).unwrap();
+            volume.set_length(400 * SIZE).unwrap();
+            volume.attach_prefetch(&pool);
+            tasks.push(tokio::spawn(async move {
+                let mut buf = vec![0u8; 1024 * 1024];
+                let started = tokio::time::Instant::now();
+                let mut at = 0;
+                while at + buf.len() as u64 <= BYTES {
+                    volume.read_at(at, &mut buf).await.unwrap();
+                    at += buf.len() as u64;
+                }
+                let rate = at as f64 / started.elapsed().as_secs_f64();
+                volume.stop_prefetch();
+                (rate, at)
+            }));
+        }
+        let mut rates = Vec::new();
+        let mut delivered = 0u64;
+        for task in tasks {
+            let (rate, at) = task.await.unwrap();
+            rates.push(rate);
+            delivered += at;
+        }
+        let elapsed = begun.elapsed().as_secs_f64();
+        let _ = idle(&pool).await;
+        Twelve {
+            total: delivered as f64 / elapsed,
+            slowest: rates.iter().cloned().fold(f64::MAX, f64::min),
+            mean: rates.iter().sum::<f64>() / rates.len() as f64,
+            amp: source.requested.load(Ordering::SeqCst) as f64 / delivered as f64,
+        }
+    }
+
+    /// WI-4497 rework: against the scheduling before WI-4497 (no per-stream
+    /// cap, a 64 MiB window), the fair-share scheduler delivers at least as
+    /// much in total, no stream falls under 0.7 x the mean, and the engine
+    /// fetches at most 1.5 x what it delivers. The same defaults throughout.
+    async fn per_connection_cap(latency: Duration) {
+        let old = twelve_per_connection(latency, false).await;
+        let new = twelve_per_connection(latency, true).await;
+        let mb = |v: f64| v / 1e6;
+        let line = format!(
+            "old: total {:.1} slowest {:.2} mean {:.2} amp {:.2}; new: total {:.1} slowest {:.2} mean {:.2} amp {:.2}",
+            mb(old.total),
+            mb(old.slowest),
+            mb(old.mean),
+            old.amp,
+            mb(new.total),
+            mb(new.slowest),
+            mb(new.mean),
+            new.amp
+        );
+        eprintln!("{latency:?}: {line}");
+        assert!(new.total >= old.total, "total rate fell: {line}");
+        assert!(new.slowest >= 0.7 * new.mean, "unfair: {line}");
+        assert!(new.slowest >= old.slowest, "slowest fell: {line}");
+        assert!(new.amp <= 1.5, "over-fetch: {line}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_connection_cap_at_50ms() {
+        per_connection_cap(Duration::from_millis(50)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_connection_cap_at_1s() {
+        per_connection_cap(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_connection_cap_at_3s() {
+        per_connection_cap(Duration::from_secs(3)).await;
+    }
+
     /// WI-4490: the open burst makes the head read's first byte about one
     /// article's latency, and starts the tail beside the head.
     #[tokio::test(start_paused = true)]
