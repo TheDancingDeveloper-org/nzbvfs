@@ -7,6 +7,7 @@ file, so every cycle is a restart.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -20,7 +21,7 @@ from arr_sync.config import Config, InstanceConfig, NzbvfsConfig
 from arr_sync.errors import ApiError, ConfigError
 from arr_sync.health import NzbvfsHealthClient
 from arr_sync.metrics import Metrics
-from arr_sync.sonarr import SonarrClient
+from arr_sync.sonarr import GatedSonarrClient, SonarrClient
 from arr_sync.state import ACTIVE, DONE, SwapStore
 from arr_sync.swap import LOCK_SECONDS, REGRAB_WINDOW_SECONDS, SwapCycle, SwapResult
 from fakes import Call, FakeArr, FakeHealth, RoutingTransport
@@ -186,7 +187,8 @@ def _disk_episode(episode_id: int, series_id: int, season: int, number: int) -> 
     }
 
 
-def run_cycle(world: World, *, apply: bool = True) -> SwapResult:
+def run_cycle(world: World, *, apply: bool = True, disk_writes: bool = True) -> SwapResult:
+    """One cycle. The disk side goes through the real write gate, as the CLI builds it."""
     store = SwapStore(world.db, writable=apply)
     if world.crash_at is not None and not world.crashed:
         original = store.update
@@ -199,17 +201,25 @@ def run_cycle(world: World, *, apply: bool = True) -> SwapResult:
             original(row, now, **fields)
 
         store.update = crashing  # type: ignore[method-assign]
+    metrics = Metrics()
     try:
         cycle = SwapCycle(
-            disk=SonarrClient(DISK_CFG, transport=world.transport, timeout=5),
+            disk=GatedSonarrClient(
+                DISK_CFG,
+                allow_writes=disk_writes,
+                metrics=metrics,
+                transport=world.transport,
+                timeout=5,
+            ),
             nzb=SonarrClient(NZB_CFG, transport=world.transport, timeout=5),
             health=NzbvfsHealthClient(HEALTH_CFG, transport=world.transport, timeout=5),
             store=store,
-            metrics=Metrics(),
+            metrics=metrics,
             apply=apply,
             max_swaps_per_day=world.max_per_day,
             disk_root_folder=None,
             disk_quality_profile_id=None,
+            allow_disk_writes=disk_writes,
             now=world.clock,
         )
         return cycle.run_cycle()
@@ -337,6 +347,37 @@ def test_no_replacement_falls_back_to_disk_and_keeps_the_nzb_entry_until_import(
     row = row_of(world)
     assert row is not None
     assert row.step == "disk_wait"
+
+
+def test_flag_off_regrabs_then_logs_the_disk_move_and_touches_no_disk(
+    tmp_path: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """ARR_SYNC_ALLOW_DISK_WRITES off: the nzb side acts, sonarr-disk is never called."""
+    caplog.set_level(logging.INFO, logger="arr_sync.swap")
+    world = make_world(tmp_path)
+    run_cycle(world, disk_writes=False)
+    world.clock.t = T0 + REGRAB_WINDOW_SECONDS + 60
+    for _ in range(3):
+        run_cycle(world, disk_writes=False)
+
+    assert len(sent(world, "sonarr-nzb.test", "POST", f"/history/failed/{GRAB}")) == 1
+    assert [call for call in world.transport.calls if call.host == "sonarr-disk.test"] == []
+    # Nothing is unmonitored or deleted on nzb while the disk side cannot take the episode.
+    nzb_episode = next(item for item in world.nzb.episodes if item["id"] == NZB_EPISODE)
+    assert nzb_episode["monitored"] is True
+    assert any(item["id"] == BAD_FILE for item in world.nzb.episode_files)
+    assert "would move to disk" in caplog.text
+    assert "add series to sonarr-disk" in caplog.text
+    row = row_of(world)
+    assert row is not None
+    assert row.state == ACTIVE
+    assert row.step == "regrab_wait"
+    # The daily cap is spent only when a disk move actually starts.
+    store = SwapStore(world.db, writable=False)
+    try:
+        assert store.starts_today("to_disk", T0 + REGRAB_WINDOW_SECONDS + 60) == 0
+    finally:
+        store.close()
 
 
 def test_disk_series_already_present_is_used_not_added(tmp_path: Any) -> None:
