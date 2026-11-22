@@ -219,8 +219,12 @@ Not separable here: connection checkout against the wire time. Atlas's
 **Tests.** `volume::prefetch_tests::a_seek_aborts_the_stale_window_and_reads_at_once`
 uses a two-connection source where stale articles hold a connection for three
 seconds. A seek must complete within one second and must report cancellations.
-`prefetch.rs` has two lane tests (abort returns permits; dropping a lane aborts)
-that were run against the real file in an isolated harness.
+`prefetch::tests` has two lane tests, run against the same file as the code:
+`abort_returns_the_permits_and_the_in_flight_count` (aborting a lane's running
+fetches returns every pool permit and brings the in-flight count to zero, and
+the planned fetch that never started is dropped) and
+`dropping_a_lane_aborts_its_running_fetches` (dropping a `Lane` aborts its
+running fetches and returns their permits).
 
 **Verified.** On backlog-1 at c94109c4d94a9 with the changes rebased: `cargo check
 --workspace` and `cargo clippy --workspace -- -D warnings` pass;
