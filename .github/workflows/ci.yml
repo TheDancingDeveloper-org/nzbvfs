@@ -101,7 +101,8 @@ jobs:
             cargo install --locked cargo-nextest --version 0.9.103 --force
           fi
       # The FUSE tests skip only when /dev/fuse is absent, so this is a real mount test
-      # on a FUSE-capable runner and an honest skip on one that is not.
+      # on a FUSE-capable runner. The runner has none today: the step after this one
+      # warns about the skip, and WI-4492 adds a capable runner and fails on a skip.
       - name: T11 FUSE mount
         run: cargo nextest run -p nzbvfs-fuse -E 'test(t11) | binary(ttl_and_threads) | binary(mount_entry)' --no-tests=pass
       - name: Report /dev/fuse presence
@@ -110,7 +111,7 @@ jobs:
           if [ -e /dev/fuse ]; then
             echo "/dev/fuse was present on this runner"
           else
-            echo "/dev/fuse was absent on this runner; T11 skipped"
+            echo "::warning title=fuse mount tests skipped::/dev/fuse is absent on this runner, so t11, ttl_and_threads and mount_entry were skipped and this job proves nothing about the mount path (WI-4492)"
           fi
 
   arr-sync:
