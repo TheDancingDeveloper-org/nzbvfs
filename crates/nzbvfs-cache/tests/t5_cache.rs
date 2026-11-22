@@ -294,6 +294,7 @@ fn reads_never_evict() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "flaky wall-clock assert on CI (2.1 s vs 1 s), tracked in Vogt; see the latest nzbvfs bug titled 'Flaky: nzbvfs-cache t5_cache'"]
 async fn fetcher_get_returns_before_background_eviction() {
     const SEGMENT: usize = 1000;
     const SEEDED: u64 = 128;
