@@ -1,9 +1,10 @@
 //! One seekable member: a flat byte space over chunks in one or more volumes.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::ReadError;
 use crate::layout::{Chunk, MemberLayout};
+use crate::probe::ProbeStore;
 use crate::rar5_crypt::{self, BLOCK};
 use crate::source::ByteSource;
 use crate::volume::Volume;
@@ -13,6 +14,8 @@ pub struct Member<S: ByteSource> {
     volumes: Vec<Arc<Volume<S>>>,
     /// The data key for chunks that carry an IV.
     key: Option<[u8; 32]>,
+    /// The probe cache and this member's key in it, once attached.
+    probe: OnceLock<(Arc<ProbeStore>, String)>,
 }
 
 impl<S: ByteSource> Member<S> {
@@ -25,7 +28,13 @@ impl<S: ByteSource> Member<S> {
             layout,
             volumes,
             key,
+            probe: OnceLock::new(),
         }
+    }
+
+    /// Serve reads inside the stored probe ranges from `store` under `key`.
+    pub(crate) fn attach_probe(&self, store: Arc<ProbeStore>, key: String) {
+        let _ = self.probe.set((store, key));
     }
 
     pub fn name(&self) -> &str {
@@ -58,6 +67,26 @@ impl<S: ByteSource> Member<S> {
     /// the caller knowing. Every byte is copied from the article whose
     /// `=ypart` extent covers it.
     pub async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+        if buf.is_empty() || offset >= self.layout.size {
+            return Ok(0);
+        }
+        // A read inside a range a probe pass stored at intake needs no
+        // article at all (WI-4498).
+        if let Some((store, key)) = self.probe.get() {
+            let want = (self.layout.size - offset).min(buf.len() as u64) as usize;
+            if store.read(key, offset, &mut buf[..want]) {
+                return Ok(want);
+            }
+        }
+        self.read_uncached(offset, buf).await
+    }
+
+    /// [`Member::read_at`] without the probe cache: always reads articles.
+    pub(crate) async fn read_uncached(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -190,5 +219,13 @@ impl<S: ByteSource> Member<S> {
             len: remaining as u64,
             size: self.layout.size,
         })
+    }
+}
+
+impl<S: ByteSource> crate::probe::Reader for Member<S> {
+    async fn read(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.read_uncached(offset, buf)
+            .await
+            .map_err(std::io::Error::other)
     }
 }

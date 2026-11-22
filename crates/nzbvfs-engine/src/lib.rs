@@ -20,6 +20,7 @@ mod layout;
 mod member;
 mod open;
 mod prefetch;
+pub mod probe;
 mod rar5_crypt;
 mod rar_layout;
 mod recovery;

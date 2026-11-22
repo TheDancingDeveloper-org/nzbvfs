@@ -17,6 +17,7 @@ use crate::layout::Layout;
 use crate::member::Member;
 use crate::open;
 use crate::prefetch::{PrefetchPool, PrefetchStats};
+use crate::probe::{self, ProbeStore};
 use crate::recovery::{RepairContext, RepairPolicy, RepairState, RepairStatus};
 use crate::source::ByteSource;
 use crate::volume::Volume;
@@ -28,6 +29,7 @@ pub struct Engine<S: ByteSource> {
     max_open: usize,
     repair: Option<RepairPolicy>,
     prefetch: Option<PrefetchPool>,
+    probe: Option<Arc<ProbeStore>>,
     cache: Mutex<Cache<S>>,
 }
 
@@ -95,6 +97,7 @@ impl<S: ByteSource> Engine<S> {
             max_open,
             repair: None,
             prefetch: None,
+            probe: None,
             cache: Mutex::new(Cache::new(max_open)),
         }
     }
@@ -108,6 +111,7 @@ impl<S: ByteSource> Engine<S> {
             max_open,
             repair: Some(repair),
             prefetch: None,
+            probe: None,
             cache: Mutex::new(Cache::new(max_open)),
         }
     }
@@ -147,6 +151,13 @@ impl<S: ByteSource> Engine<S> {
                 .with_window_floor(window_floor)
                 .with_burst(burst_head, burst_tail)
         });
+        self
+    }
+
+    /// Keep the byte ranges a media probe reads, recorded once when a release
+    /// is first opened (intake) and served to later reads without a fetch.
+    pub fn with_probe_store(mut self, store: Arc<ProbeStore>) -> Self {
+        self.probe = Some(store);
         self
     }
 
@@ -212,6 +223,7 @@ impl<S: ByteSource> Engine<S> {
             release: release_name,
         });
         let (layout, members) = open::build(self.source.clone(), nzb, context).await?;
+        self.attach_probe(release_id, &members, true).await;
         let release = Arc::new(Release {
             id: release_id.to_string(),
             layout: layout.clone(),
@@ -288,6 +300,7 @@ impl<S: ByteSource> Engine<S> {
             .iter()
             .map(|member| Arc::new(Member::new(member.clone(), volumes.clone(), key)))
             .collect();
+        self.attach_probe_sync(release_id, &members);
         let release = Arc::new(Release {
             id: release_id.to_string(),
             layout: layout.clone(),
@@ -296,6 +309,44 @@ impl<S: ByteSource> Engine<S> {
         });
         self.store(&release)?;
         Ok(release)
+    }
+
+    fn attach_probe_sync(&self, release_id: &str, members: &[Arc<Member<S>>]) {
+        if let Some(store) = &self.probe {
+            for (index, member) in members.iter().enumerate() {
+                let key = probe::member_key(release_id, index, member.name(), member.size());
+                member.attach_probe(store.clone(), key);
+            }
+        }
+    }
+
+    /// Attach the probe cache to a release's members and, at intake, record
+    /// the ranges of any member that has none. A failed pass is logged and
+    /// leaves the member reading articles as before.
+    async fn attach_probe(&self, release_id: &str, members: &[Arc<Member<S>>], record: bool) {
+        let Some(store) = &self.probe else { return };
+        self.attach_probe_sync(release_id, members);
+        if !record {
+            return;
+        }
+        for (index, member) in members.iter().enumerate() {
+            let key = probe::member_key(release_id, index, member.name(), member.size());
+            if store.has(&key) {
+                continue;
+            }
+            let result = async {
+                let ranges =
+                    probe::plan_ranges(member.as_ref(), member.size(), store.member_cap()).await?;
+                store.put(&key, ranges)
+            }
+            .await;
+            if let Err(error) = result {
+                log::warn!(
+                    "nzbvfs: probe pass for {release_id} member {:?} failed: {error}",
+                    member.name()
+                );
+            }
+        }
     }
 
     fn cached(&self, release_id: &str) -> Result<Option<Arc<Release<S>>>, OpenError> {
