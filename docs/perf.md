@@ -324,9 +324,17 @@ behaviour and metadata latency (readdir+stat about 16 ms per entry).
 - `NZBVFS_PREFETCH_MAX_WINDOW_MIB` default 64 -> 16.
 
 **Verified.** `cargo nextest run -p nzbvfs-fuse -p nzbvfs`, clippy
-`-D warnings` and fmt (see the commit). The mount tests skip where `/dev/fuse`
-is absent, and the build pod has none. The CI `fuse` job runs `t11`,
-`ttl_and_threads` and `mount_entry` on a runner with `/dev/fuse`.
+`-D warnings` and fmt (see the commit). The unit test
+`open_replies_with_keep_cache_and_drops_it_after_a_replace` runs everywhere and
+checks `FOPEN_KEEP_CACHE` through `Inner::open_inner`. The mount tests (`t11`,
+`ttl_and_threads`, `mount_entry`) skip where `/dev/fuse` is absent. The build
+pod has none, and **neither does the CI runner**, so the CI `fuse` job passes
+with them skipped; it emits a `::warning::` annotation saying so. A runner with
+`/dev/fuse` and a job that fails on a skip are tracked in WI-4492. Until then
+oversight verifies the mount path (mount, TTL, threads) on Node B after deploy.
+
+**Moved to WI-4492:** the done-when "N parallel stats with a slow catalogue take
+about one stat's time", and the fuse-capable CI runner.
 
 **Before/after on Node B: not measured.** Record on the next prod run, with
 the same files before and after:
@@ -346,7 +354,7 @@ long TTL is what cuts the call count; making the catalogue read concurrently
 or caching its namespace is separate work.
 
 Honesty note: because of that mutex, "N parallel stats take about one stat's
-time" is **not** claimed or tested for catalogue-bound calls. The pool test
+time" is **not** claimed or tested for catalogue-bound calls (moved to WI-4492). The pool test
 (`dispatch.rs`) shows the worker pool itself runs slow jobs in parallel; the
 FuseFs test (`ttl_and_threads.rs`) shows parallel stats through the catalogue
 all succeed, with no timing claim.

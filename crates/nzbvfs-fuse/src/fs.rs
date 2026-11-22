@@ -68,6 +68,13 @@ impl KeepCacheTracker {
             _ => MEMBER_OPEN_FLAGS,
         }
     }
+
+    /// Forget `path` and everything below it, so `seen` stays bounded by the
+    /// paths that currently exist (called when a path is unlinked, removed or
+    /// renamed away).
+    fn forget_subtree(&mut self, path: &str) {
+        self.seen.retain(|seen, _| !within(seen, path));
+    }
 }
 
 fn fingerprint_of(row: &nzbvfs_catalog::Member) -> u64 {
@@ -838,6 +845,7 @@ impl<S: ByteSource + 'static> Inner<S> {
         match self.catalog.rename(&from, &to) {
             Ok(()) => {
                 self.inodes().remap_subtree(&from, &to);
+                lock(&self.keep_cache).forget_subtree(&from);
                 reply.ok();
             }
             Err(error) => reply.error(catalog_errno(&error)),
@@ -878,6 +886,7 @@ impl<S: ByteSource + 'static> Inner<S> {
         match self.catalog.unlink(&path) {
             Ok(()) => {
                 self.inodes().remove_subtree(&path);
+                lock(&self.keep_cache).forget_subtree(&path);
                 reply.ok();
             }
             Err(error) => reply.error(catalog_errno(&error)),
@@ -892,6 +901,7 @@ impl<S: ByteSource + 'static> Inner<S> {
         match self.catalog.rmdir(&path) {
             Ok(()) => {
                 self.inodes().remove_subtree(&path);
+                lock(&self.keep_cache).forget_subtree(&path);
                 reply.ok();
             }
             Err(error) => reply.error(catalog_errno(&error)),
@@ -1513,6 +1523,97 @@ mod tests {
         assert_eq!(tracker.flags("/a.mkv", 2), 0, "replaced row: no KEEP_CACHE");
         assert_eq!(tracker.flags("/a.mkv", 2), MEMBER_OPEN_FLAGS);
         assert_eq!(tracker.flags("/b.mkv", 9), MEMBER_OPEN_FLAGS);
+    }
+
+    #[test]
+    fn tracker_forgets_a_path_and_what_is_below_it() {
+        let mut tracker = KeepCacheTracker::default();
+        tracker.flags("/d/a.mkv", 1);
+        tracker.flags("/d/b.mkv", 1);
+        tracker.flags("/dx/c.mkv", 1);
+        tracker.forget_subtree("/d");
+        assert_eq!(tracker.seen.len(), 1, "only /dx/c.mkv is left");
+        tracker.forget_subtree("/dx/c.mkv");
+        assert!(tracker.seen.is_empty());
+    }
+
+    fn plain_layout(size: u64) -> nzbvfs_engine::Layout {
+        use nzbvfs_engine::{Chunk, Container, Layout, MemberLayout, SegmentRef, VolumeLayout};
+        let mut layout = Layout::new(Container::Plain);
+        layout.volumes.push(VolumeLayout {
+            name: "a.mkv".into(),
+            length: size,
+            segments: vec![SegmentRef {
+                message_id: "<seg@example>".into(),
+                number: 1,
+                encoded_bytes: size,
+            }],
+        });
+        layout.members.push(MemberLayout {
+            name: "a.mkv".into(),
+            size,
+            chunks: vec![Chunk {
+                volume: 0,
+                data_start: 0,
+                len: size,
+                iv: None,
+            }],
+        });
+        layout
+    }
+
+    fn ready_member(catalog: &Catalog, path: &str, size: u64, mtime: i64) {
+        let id = catalog
+            .insert(&nzbvfs_catalog::NewMember::new(
+                path,
+                b"<nzb/>".to_vec(),
+                0,
+                size,
+                mtime,
+            ))
+            .unwrap();
+        catalog.mark_ready(id, &plain_layout(size), mtime).unwrap();
+    }
+
+    /// The real open path: a member opens with `FOPEN_KEEP_CACHE`, a re-open
+    /// of the same row keeps it, and the first open after the row is replaced
+    /// does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn open_replies_with_keep_cache_and_drops_it_after_a_replace() {
+        use nzbvfs_article::{AtlasArticleSource, SourceConfig};
+        let catalog = Catalog::open_in_memory().unwrap();
+        catalog.mkdir("/complete", 1_700_000_000).unwrap();
+        let path = "/complete/a.mkv";
+        ready_member(&catalog, path, 100, 1_700_000_001);
+        let source = Arc::new(AtlasArticleSource::with_config(
+            &[],
+            SourceConfig::default(),
+        ));
+        let engine = Arc::new(Engine::with_default_capacity(source));
+        let mount_dir = tempfile::tempdir().unwrap();
+        let fs = FuseFs::new(
+            catalog.clone(),
+            engine,
+            MountConfig::new(mount_dir.path()),
+            tokio::runtime::Handle::current(),
+        );
+        let inner = &fs.inner;
+        let ino = inner.ino_of(path);
+        let keep = fuser::consts::FOPEN_KEEP_CACHE;
+
+        let (_, flags) = inner.open_inner(ino, libc::O_RDONLY).unwrap();
+        assert_eq!(flags & keep, keep, "first open sets KEEP_CACHE");
+        let (_, flags) = inner.open_inner(ino, libc::O_RDONLY).unwrap();
+        assert_eq!(flags & keep, keep, "re-open of an unchanged row keeps it");
+
+        // Replace the row the way a re-grab does: same path and size, new mtime.
+        // (SQLite may reuse the rowid, so the id alone cannot be relied on.)
+        catalog.unlink(path).unwrap();
+        ready_member(&catalog, path, 100, 1_700_000_002);
+        let (_, flags) = inner.open_inner(ino, libc::O_RDONLY).unwrap();
+        assert_eq!(flags & keep, 0, "first open after a replace drops it");
+        let (_, flags) = inner.open_inner(ino, libc::O_RDONLY).unwrap();
+        assert_eq!(flags & keep, keep, "and the next open keeps it again");
     }
 
     #[test]
