@@ -170,3 +170,181 @@ async fn catalogue_files_are_served_byte_exact_through_the_engine() {
         404
     );
 }
+
+// WI-4499: every size the HTTP server reports for a member is the exact
+// decoded length — HEAD/GET Content-Length, PROPFIND getcontentlength, the
+// total in a 206's Content-Range — and equals the bytes read to EOF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4499_reported_sizes_equal_bytes_read_to_eof() {
+    use nzbvfs_fixture::rar::{rar4_volumes, rar5_volumes};
+    use nzbvfs_fixture::{article::ArticleStore, nzb::NzbFile, yenc};
+
+    const POSTER: &str = "fixture <fixture@nzbvfs.invalid>";
+    const DATE: &str = "Wed, 18 Nov 2026 00:00:00 +0000";
+
+    // (name, bytes, how it is posted): plain, multi-part RAR4/RAR5 and an
+    // obfuscated RAR5 set, as a small season pack of different-length files.
+    let episodes: Vec<(String, Vec<u8>, &str, bool)> = vec![
+        (
+            "S01E01.mkv".into(),
+            media_bytes(100 * 1024 + 1),
+            "plain",
+            false,
+        ),
+        (
+            "S01E02.mkv".into(),
+            media_bytes(210 * 1024 + 17),
+            "rar4",
+            false,
+        ),
+        (
+            "S01E03.mkv".into(),
+            media_bytes(180 * 1024 + 4099),
+            "rar5",
+            false,
+        ),
+        (
+            "S01E04.mkv".into(),
+            media_bytes(150 * 1024 + 7),
+            "rar5",
+            true,
+        ),
+    ];
+
+    let store = ArticleStore::new();
+    let mut nzbs = Vec::new();
+    for (episode, (name, data, kind, obfuscated)) in episodes.iter().enumerate() {
+        let files: Vec<(String, Vec<u8>)> = match *kind {
+            "plain" => vec![(name.clone(), data.clone())],
+            other => {
+                let volumes = if other == "rar4" {
+                    rar4_volumes(name, data, 4)
+                } else {
+                    rar5_volumes(name, data, 5)
+                };
+                volumes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, bytes)| {
+                        let file = if *obfuscated {
+                            format!(
+                                "{:032x}.rar",
+                                0xC0FFEE_u128 * (episode as u128 + 1) * (index as u128 + 7)
+                            )
+                        } else {
+                            format!("{name}.part{}.rar", index + 1)
+                        };
+                        (file, bytes)
+                    })
+                    .collect()
+            }
+        };
+        let mut nzb_files = Vec::new();
+        for (file, bytes) in files {
+            let posted = yenc::post_file(&file, &bytes, &PostOptions::default(), &mut |a| {
+                store.insert(a)
+            });
+            nzb_files.push(NzbFile::from_posted(POSTER, DATE, &posted));
+        }
+        nzbs.push(Nzb::parse_str(&nzbvfs_fixture::nzb::render(&nzb_files)).unwrap());
+    }
+
+    let nntp = MockNntpServer::start(store, MockServerConfig::default())
+        .await
+        .unwrap();
+    let mut server = UsenetServer::new("127.0.0.1", "fixture", "fixture", nntp.port());
+    server.ssl = Some(false);
+    server.compress = Some(false);
+    server.connections = Some(2);
+    server.priority = 1;
+    let source = Arc::new(AtlasArticleSource::with_config(
+        &[server],
+        SourceConfig::default(),
+    ));
+    let engine = Arc::new(Engine::with_default_capacity(source));
+    let catalog = Catalog::open_in_memory().unwrap();
+    let dir = "/complete/tv/Season 1";
+    for (episode, (name, data, _, _)) in episodes.iter().enumerate() {
+        let opened = engine
+            .open(&format!("ep{episode}"), &nzbs[episode])
+            .await
+            .unwrap();
+        assert_eq!(opened.member(0).unwrap().size(), data.len() as u64);
+        let id = catalog
+            .insert(&NewMember::new(
+                format!("{dir}/{name}"),
+                b"fixture-nzb".to_vec(),
+                0,
+                // The NZB-level total is only a pending placeholder; mark_ready
+                // replaces it with the layout's decoded size.
+                data.len() as u64 + 999,
+                MTIME,
+            ))
+            .unwrap();
+        catalog.mark_ready(id, opened.layout(), MTIME).unwrap();
+    }
+
+    let library = Arc::new(CatalogLibrary::new(
+        catalog,
+        engine,
+        tokio::runtime::Handle::current(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(
+        listener,
+        library,
+        HttpConfig {
+            chunk_bytes: 32 * 1024,
+            ..HttpConfig::default()
+        },
+    ));
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "PROPFIND {} HTTP/1.1\r\nHost: t\r\nDepth: 1\r\nConnection: close\r\n\r\n",
+                dir.replace(' ', "%20")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let xml = String::from_utf8_lossy(&raw).into_owned();
+
+    for (name, data, _, _) in &episodes {
+        let path = format!("{}/{name}", dir.replace(' ', "%20"));
+        let size = data.len();
+        let (status, _, head) = get(addr, "HEAD", &path, None).await;
+        assert_eq!(status, 200, "{name}");
+        assert!(
+            head.contains(&format!("Content-Length: {size}")),
+            "{name}: {head}"
+        );
+        assert!(
+            xml.contains(&format!("<D:getcontentlength>{size}</D:getcontentlength>")),
+            "{name}: PROPFIND size {size} not in {xml}"
+        );
+        // Bytes read to EOF == the reported size, and are the right bytes.
+        let (status, body, _) = get(addr, "GET", &path, None).await;
+        assert_eq!(status, 200, "{name}");
+        assert_eq!(body.len(), size, "{name}: bytes read == Content-Length");
+        assert_eq!(&body, data, "{name}");
+        // A 206's Content-Range total is the same size, and its last byte is
+        // the member's last byte.
+        let (status, body, head) = get(addr, "GET", &path, Some("bytes=-100")).await;
+        assert_eq!(status, 206, "{name}");
+        assert!(
+            head.contains(&format!("bytes {}-{}/{size}", size - 100, size - 1)),
+            "{name}: {head}"
+        );
+        assert_eq!(&body, &data[size - 100..], "{name}");
+        // One byte past the end is out of range; the size in the 416 agrees.
+        let (status, _, head) = get(addr, "GET", &path, Some(&format!("bytes={size}-"))).await;
+        assert_eq!(status, 416, "{name}");
+        assert!(head.contains(&format!("bytes */{size}")), "{name}: {head}");
+    }
+}
