@@ -48,9 +48,22 @@ pub struct Member {
     pub sab_nzo_id: Option<String>,
     pub category: Option<String>,
     pub error: Option<String>,
+    /// The release's SAB name (WI-4486). `None` on rows written before the
+    /// column existed.
+    pub release_name: Option<String>,
 }
 
 impl Member {
+    /// The release this member belongs to, named as SAB names it. Rows that
+    /// carry no stored name fall back to the directory the file sits in: the
+    /// old behaviour, correct only for a member directly under its release.
+    pub fn release(&self) -> String {
+        if let Some(name) = self.release_name.as_deref().filter(|name| !name.is_empty()) {
+            return name.to_string();
+        }
+        parent_dir_name(&self.path)
+    }
+
     /// Parse the stored layout. A ready row always has one; pending and failed
     /// rows do not.
     pub fn layout(&self) -> Result<Option<Layout>> {
@@ -74,6 +87,7 @@ pub struct NewMember {
     pub mtime: i64,
     pub sab_nzo_id: Option<String>,
     pub category: Option<String>,
+    pub release_name: Option<String>,
 }
 
 impl NewMember {
@@ -92,6 +106,7 @@ impl NewMember {
             mtime,
             sab_nzo_id: None,
             category: None,
+            release_name: None,
         }
     }
 
@@ -104,6 +119,22 @@ impl NewMember {
         self.category = Some(category.into());
         self
     }
+
+    pub fn with_release_name(mut self, name: impl Into<String>) -> Self {
+        self.release_name = Some(name.into());
+        self
+    }
+}
+
+/// The name of the directory a path sits in: the last component above the
+/// file. `/` and paths with no parent give `download`, as SAB's default does.
+pub(crate) fn parent_dir_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("download")
+        .to_string()
 }
 
 /// What a path is.

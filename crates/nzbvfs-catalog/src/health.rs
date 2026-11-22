@@ -97,10 +97,10 @@ impl Catalog {
         &self,
         state: Option<&str>,
         since: Option<i64>,
-    ) -> Result<Vec<(String, Health)>> {
+    ) -> Result<Vec<(String, String, Health)>> {
         let connection = self.lock()?;
         let sql = format!(
-            "SELECT m.path, {HEALTH_COLUMNS}
+            "SELECT m.path, m.release_name, {HEALTH_COLUMNS}
              FROM members m
              JOIN member_health h ON h.member_id = m.id
              WHERE (?1 IS NULL OR h.state = ?1)
@@ -110,8 +110,9 @@ impl Catalog {
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(params![state, since], |row| {
             let path: String = row.get(0)?;
-            let health = read_health(row, 1)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            Ok((path, health))
+            let release = release_of_row(&path, row.get(1)?);
+            let health = read_health(row, 2)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            Ok((path, release, health))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(CatalogError::from)
@@ -166,7 +167,7 @@ impl AuditStore for Catalog {
     fn due(&self, now: i64, limit: usize) -> std::result::Result<Vec<Due>, String> {
         let connection = self.lock().map_err(text)?;
         let sql = format!(
-            "SELECT m.id, m.member_index, m.layout_json, m.path, {HEALTH_COLUMNS}
+            "SELECT m.id, m.member_index, m.layout_json, m.path, m.release_name, {HEALTH_COLUMNS}
              FROM members m
              LEFT JOIN member_health h ON h.member_id = m.id
              WHERE m.state = 'ready'
@@ -181,22 +182,16 @@ impl AuditStore for Catalog {
                 let member_index: i64 = row.get(1)?;
                 let layout_json: Option<String> = row.get(2)?;
                 let path: String = row.get(3)?;
-                let health = read_health(row, 4)?.unwrap_or_else(Health::unchecked);
-                Ok((member_id, member_index, layout_json, path, health))
+                let release = release_of_row(&path, row.get(4)?);
+                let health = read_health(row, 5)?.unwrap_or_else(Health::unchecked);
+                Ok((member_id, member_index, layout_json, release, health))
             })
             .map_err(|e| e.to_string())?;
 
         let mut due = Vec::new();
         for row in rows {
-            let (member_id, member_index, layout_json, path, health) =
+            let (member_id, member_index, layout_json, release, health) =
                 row.map_err(|e| e.to_string())?;
-            // The release is the directory the member file sits in.
-            let release = std::path::Path::new(&path)
-                .parent()
-                .and_then(|dir| dir.file_name())
-                .and_then(|name| name.to_str())
-                .unwrap_or("download")
-                .to_string();
             let Some(json) = layout_json else { continue };
             let layout = Layout::from_json(&json).map_err(|e| e.to_string())?;
             let Ok(member_index) = usize::try_from(member_index) else {
@@ -306,5 +301,14 @@ impl AuditStore for Catalog {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+/// The release a member row belongs to: its stored SAB name (WI-4486), or the
+/// directory above the file for rows written before the name was stored.
+fn release_of_row(path: &str, stored: Option<String>) -> String {
+    match stored.filter(|name| !name.is_empty()) {
+        Some(name) => name,
+        None => crate::model::parent_dir_name(path),
     }
 }

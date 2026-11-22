@@ -3,6 +3,7 @@
   "members": [
     {
       "path": "/mnt/nzbvfs/library/Foundation (2021)/Season 01/Foundation - S01E01.mkv",
+      "release": "Foundation.S01.2160p",
       "state": "degraded",
       "confirmed": false,
       "checked_at": "2026-11-21T09:00:00Z",
@@ -14,6 +15,7 @@
     },
     {
       "path": "/mnt/nzbvfs/library/Severance/Season 01/Severance - S01E01.mkv",
+      "release": "Severance.S01.1080p",
       "state": "unplayable",
       "confirmed": true,
       "checked_at": "2026-11-21T09:00:00Z",
@@ -25,6 +27,7 @@
     },
     {
       "path": "/mnt/nzbvfs/library/Silo/Season 01/Silo - S01E01.mkv",
+      "release": "Silo.S01.1080p",
       "state": "healthy",
       "confirmed": false,
       "checked_at": "2026-11-21T09:00:00Z",

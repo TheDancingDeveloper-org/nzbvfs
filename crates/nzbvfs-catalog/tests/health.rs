@@ -135,7 +135,7 @@ fn published_health_lists_audited_members_by_path_with_filters() {
         .unwrap();
 
     let all = catalog.published_health(None, None).unwrap();
-    let paths: Vec<&str> = all.iter().map(|(path, _)| path.as_str()).collect();
+    let paths: Vec<&str> = all.iter().map(|(path, _, _)| path.as_str()).collect();
     assert_eq!(paths, ["/tv/a/ep1.mkv", "/tv/b/ep1.mkv"]);
 
     let unplayable = catalog.published_health(Some("unplayable"), None).unwrap();

@@ -60,11 +60,14 @@ fn layout(name: &str, size: u64) -> Layout {
     }
 }
 
-/// A ready member at a mount-relative catalogue path, as the FUSE tree holds it.
-fn ready(catalog: &Catalog, path: &str) -> i64 {
+/// A ready member at a mount-relative catalogue path, as the FUSE tree holds
+/// it, stored under the SAB name of its release (WI-4486).
+fn ready(catalog: &Catalog, path: &str, release: &str) -> i64 {
     let name = path.rsplit('/').next().unwrap_or("member");
     let id = catalog
-        .insert(&NewMember::new(path, b"nzb-bytes".to_vec(), 0, 1_000, 1))
+        .insert(
+            &NewMember::new(path, b"nzb-bytes".to_vec(), 0, 1_000, 1).with_release_name(release),
+        )
         .unwrap();
     catalog.mark_ready(id, &layout(name, 1_000), 1).unwrap();
     id
@@ -89,6 +92,7 @@ fn seeded() -> Catalog {
     let severance = ready(
         &catalog,
         "/library/Severance/Season 01/Severance - S01E01.mkv",
+        "Severance.S01.1080p",
     );
     catalog
         .save(
@@ -104,7 +108,11 @@ fn seeded() -> Catalog {
         )
         .unwrap();
 
-    let silo = ready(&catalog, "/library/Silo/Season 01/Silo - S01E01.mkv");
+    let silo = ready(
+        &catalog,
+        "/library/Silo/Season 01/Silo - S01E01.mkv",
+        "Silo.S01.1080p",
+    );
     catalog
         .save(
             silo,
@@ -119,6 +127,7 @@ fn seeded() -> Catalog {
     let foundation = ready(
         &catalog,
         "/library/Foundation (2021)/Season 01/Foundation - S01E01.mkv",
+        "Foundation.S01.2160p",
     );
     catalog
         .save(
@@ -134,6 +143,7 @@ fn seeded() -> Catalog {
     ready(
         &catalog,
         "/library/Never Audited/Season 01/Never - S01E01.mkv",
+        "Never.S01.1080p",
     );
     catalog
 }
@@ -230,6 +240,7 @@ async fn members_carry_the_design_fields_with_absolute_paths() {
                 "full_checked_at",
                 "path",
                 "reason",
+                "release",
                 "segments_missing",
                 "state",
             ]

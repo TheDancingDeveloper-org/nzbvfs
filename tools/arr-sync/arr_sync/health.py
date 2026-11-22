@@ -38,6 +38,9 @@ class Member:
     full_checked_at: datetime | None = None
     clean_full_audits: int = 0
     first_clean_at: datetime | None = None
+    # The release's SAB name as nzbvfs stores it (WI-4486). None from an older
+    # nzbvfs, which publishes no such field.
+    release: str | None = None
 
     def clean_for_probe(self) -> bool:
         """Healthy on enough full audits that span the probe window (WI-4453 gate 2)."""
@@ -133,7 +136,12 @@ def _parse_member(raw: Any) -> Member:
         full_checked_at=_timestamp(raw.get("full_checked_at")),
         clean_full_audits=clean_full_audits,
         first_clean_at=_timestamp(raw.get("first_clean_at")),
+        release=_release(raw.get("release")),
     )
+
+
+def _release(value: Any) -> str | None:
+    return str(value) if isinstance(value, str) and value else None
 
 
 def _timestamp(value: Any) -> datetime | None:
