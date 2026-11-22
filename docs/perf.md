@@ -296,3 +296,47 @@ next prod run:
 - `python -m nzbvfs_bench run --seek scrub` cold-seek p95, before and after.
 
 Target: cold seek read p95 under 2 s.
+
+## FUSE layer: page cache, TTLs, threads (WI-4488)
+
+Warm FUSE reads measured 100–330 MiB/s on 2026-11-22, so FUSE is not the
+cold-read bottleneck (WI-4485). These changes target Plex's open, scan and seek
+behaviour and metadata latency (readdir+stat about 16 ms per entry).
+
+**Changes.**
+
+- `open` returns `FOPEN_KEEP_CACHE` for catalogue members; the page cache
+  survives re-opens. Invalidation rule: see "FUSE tuning" in operations.md.
+- Catalogue files get a 300 s attribute/entry TTL (`NZBVFS_ATTR_TTL_SECS`);
+  directories keep 1 s (`NZBVFS_DIR_TTL_SECS`), so a new release appears
+  within a second.
+- `lookup`, `getattr`, `readdir` and `open` run on `NZBVFS_FUSE_THREADS`
+  (default 4) workers. Chosen over cloned `/dev/fuse` fds because fuser 0.16
+  has no worker loops (its `Session::run` is one loop, and its docs point to
+  spawning for concurrency) and an upgrade would be its own item.
+  `NZBVFS_FUSE_THREADS=1` is the old behaviour.
+- After mounting, the mount's `read_ahead_kb` in sysfs is set to
+  `NZBVFS_READAHEAD_KIB` (4096), because the kernel capped the negotiated
+  readahead at 128 KiB.
+- `NZBVFS_PREFETCH_MAX_WINDOW_MIB` default 64 -> 16.
+
+**Verified.** `cargo nextest run -p nzbvfs-fuse -p nzbvfs`, clippy
+`-D warnings` and fmt (see the commit). The mount tests skip where `/dev/fuse`
+is absent, and the build pod has none.
+
+**Before/after on Node B: not measured.** Record on the next prod run, with
+the same files before and after:
+
+| Measure | Before | After |
+| --- | --- | --- |
+| readdir+stat per entry (ms) | ~16 | |
+| re-open TTFB, same file (ms) | | |
+| warm `dd` (MiB/s) | 100–330 | |
+| cold `dd` (MiB/s) | | |
+| negotiated `max_readahead` in the init log | 131072 | |
+
+Catalogue caveat: `Catalog::stat` and `list_dir` rebuild the whole namespace
+under the connection mutex on every call. Worker threads keep a slow call off
+the session thread, but parallel catalogue calls still serialise there. The
+long TTL is what cuts the call count; making the catalogue read concurrently
+or caching its namespace is separate work.
