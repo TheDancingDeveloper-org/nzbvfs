@@ -12,8 +12,10 @@ atlas.workspace = true
 bytes = "1"
 crc32fast = "1"
 nntmux-yenc.workspace = true
+nzb-nntp.workspace = true
 par-rs.workspace = true
 nzbvfs-nzb.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 nzbvfs-fixture.workspace = true

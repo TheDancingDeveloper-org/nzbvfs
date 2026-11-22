@@ -12,6 +12,7 @@ mod atlas;
 mod error;
 mod metrics;
 mod miss;
+mod nzb_nntp;
 mod repair;
 pub mod telemetry;
 mod yenc;
@@ -21,6 +22,7 @@ pub use atlas::{AtlasArticleSource, SizeHint, SourceConfig};
 pub use error::ArticleError;
 pub use metrics::{ArticleMetrics, Metrics};
 pub use miss::{Clock, MissCache, SystemClock};
+pub use nzb_nntp::{DEFAULT_PIPELINE_DEPTH, NzbNntpArticleSource};
 pub use nzbvfs_nzb::MessageId;
 pub use repair::{
     RepairBudget, RepairCounters, RepairError, RepairMetrics, RepairSink, repair_blocks,

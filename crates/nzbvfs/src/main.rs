@@ -29,7 +29,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atlas::config::UsenetServer;
-use nzbvfs_article::{A4fArticleSource, ArticleSource, AtlasArticleSource, Presence, RepairSink};
+use nzbvfs_article::{
+    A4fArticleSource, ArticleSource, AtlasArticleSource, DEFAULT_PIPELINE_DEPTH,
+    NzbNntpArticleSource, Presence, RepairSink, SourceConfig,
+};
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_catalog::Catalog;
 use nzbvfs_engine::audit::{AuditConfig, Gate, READ_ACTIVITY, now_secs, run_once};
@@ -121,12 +124,15 @@ fn default_gid() -> u32 {
     1000
 }
 
-/// Which NNTP client fetches articles (`NZBVFS_NNTP_CLIENT`). Atlas stays
+/// Which NNTP client fetches articles (`NZBVFS_NNTP_CLIENT`: `atlas`, `a4f` or
+/// `nzb-nntp`; the last pipelines `NZBVFS_NNTP_PIPELINE` requests per
+/// connection, default 4). Atlas stays
 /// the default and keeps repair, RAR and zip; only article fetch is swappable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NntpClient {
     Atlas,
     A4f,
+    NzbNntp,
 }
 
 impl NntpClient {
@@ -141,8 +147,9 @@ impl NntpClient {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "atlas" => Ok(NntpClient::Atlas),
             "a4f" => Ok(NntpClient::A4f),
+            "nzb-nntp" => Ok(NntpClient::NzbNntp),
             other => Err(invalid(format!(
-                "NZBVFS_NNTP_CLIENT: `{other}` is not `atlas` or `a4f`"
+                "NZBVFS_NNTP_CLIENT: `{other}` is not `atlas`, `a4f` or `nzb-nntp`"
             ))),
         }
     }
@@ -155,6 +162,8 @@ enum Source {
     Cached(Fetcher<AtlasArticleSource>),
     A4fDirect(A4fArticleSource),
     A4fCached(Fetcher<A4fArticleSource>),
+    NzbNntpDirect(NzbNntpArticleSource),
+    NzbNntpCached(Fetcher<NzbNntpArticleSource>),
 }
 
 impl ArticleSource for Source {
@@ -164,6 +173,8 @@ impl ArticleSource for Source {
             Source::Cached(fetcher) => fetcher.get(id, hint).await,
             Source::A4fDirect(source) => ArticleSource::fetch(source, id, hint).await,
             Source::A4fCached(fetcher) => fetcher.get(id, hint).await,
+            Source::NzbNntpDirect(source) => ArticleSource::fetch(source, id, hint).await,
+            Source::NzbNntpCached(fetcher) => fetcher.get(id, hint).await,
         }
     }
 
@@ -174,6 +185,8 @@ impl ArticleSource for Source {
             Source::Cached(fetcher) => ArticleSource::exists(fetcher.source(), id).await,
             Source::A4fDirect(source) => ArticleSource::exists(source, id).await,
             Source::A4fCached(fetcher) => ArticleSource::exists(fetcher.source(), id).await,
+            Source::NzbNntpDirect(source) => ArticleSource::exists(source, id).await,
+            Source::NzbNntpCached(fetcher) => ArticleSource::exists(fetcher.source(), id).await,
         }
     }
 }
@@ -332,6 +345,16 @@ async fn run() -> io::Result<()> {
     };
     let client = NntpClient::from_env()?;
     log::info!("article fetch client: {client:?}");
+    // Requests in flight per connection for the nzb-nntp client; ignored by
+    // the others, which send one request per round trip.
+    let pipeline = env_u32("NZBVFS_NNTP_PIPELINE", DEFAULT_PIPELINE_DEPTH as u32)? as usize;
+    if pipeline == 0 {
+        return Err(invalid(
+            "NZBVFS_NNTP_PIPELINE: must be at least 1 (1 is no pipelining)",
+        ));
+    }
+    let nzb_nntp =
+        || NzbNntpArticleSource::with_pipeline(&servers, SourceConfig::default(), pipeline);
     let source = match (client, cache.clone()) {
         (NntpClient::Atlas, Some(cache)) => {
             Source::Cached(Fetcher::new(AtlasArticleSource::new(&servers), cache))
@@ -341,6 +364,10 @@ async fn run() -> io::Result<()> {
             Source::A4fCached(Fetcher::new(A4fArticleSource::new(&servers), cache))
         }
         (NntpClient::A4f, None) => Source::A4fDirect(A4fArticleSource::new(&servers)),
+        (NntpClient::NzbNntp, Some(cache)) => {
+            Source::NzbNntpCached(Fetcher::new(nzb_nntp(), cache))
+        }
+        (NntpClient::NzbNntp, None) => Source::NzbNntpDirect(nzb_nntp()),
     };
     let sink: Arc<dyn RepairSink> = match cache.clone() {
         Some(cache) => cache,
@@ -584,6 +611,7 @@ mod nntp_client_tests {
         assert_eq!(NntpClient::parse("").unwrap(), NntpClient::Atlas);
         assert_eq!(NntpClient::parse("atlas").unwrap(), NntpClient::Atlas);
         assert_eq!(NntpClient::parse(" A4F ").unwrap(), NntpClient::A4f);
-        assert!(NntpClient::parse("nzb-nntp").is_err());
+        assert_eq!(NntpClient::parse("NZB-NNTP").unwrap(), NntpClient::NzbNntp);
+        assert!(NntpClient::parse("bogus").is_err());
     }
 }
