@@ -52,19 +52,74 @@ Single client, one provider, 8 NNTP connections, NVMe cache:
   be lower, but no reliable number exists yet: `/metrics` has no fetch
   counters (#35).
 
-## What is known about the cause
+## Cold sequential reads: findings and open cause (WI-4485)
 
-From the source, not yet fixed:
+This replaces the 2026-11-19 "known causes" list. Two of its four items no longer
+hold. Prefetch is issued, and fetches run in parallel. The rest is measured, not
+fixed.
 
-1. Every decoded segment is `write_all` + `sync_all` in
-   `crates/nzbvfs-cache/src/store.rs` — one fsync per ~740 KB article. The
-   decoded cache is regenerable, not data of record.
-2. Articles are fetched one at a time: `Volume::read_at` → `locate` →
-   `fetch_with_repair` awaits each `Fetcher::get`; there is no concurrency in
-   cache, engine or article.
-3. `Readahead::after_read` plans a 4→64 MiB window, but nothing outside
-   `readahead.rs` and its tests consumes the plan, so no prefetch is issued.
-4. Provider pools allow 45–100 connections; one read uses one at a time.
+### Before-numbers (cold sequential, 2026-11-22)
+
+Node B, `/mnt/4tnvme/nzbvfs/mnt`, nzbvfs `621770e8` via the nntp-proxy, prefetch
+concurrency 64, cold ranges, one `dd` reader:
+
+| Read | Time | Rate |
+| --- | --- | --- |
+| cold `dd bs=1M count=8` (library file, 2160p) | 18.5 s | ~0.43 MB/s |
+| cold 8 MiB, skip=1800 (*The Pitt*) | 3.46 s | ~2.4 MB/s |
+| cold `dd bs=1M count=8 skip=2500` (*Paradise* S01E05) | 12.66 s | ~0.63 MB/s |
+| first 64 KiB, warm | 0.02 s | — |
+| last 64 KiB, cold | 0.9 s | — |
+
+Metadata is not the limit: `readdir` of 62 directories 0.03 s, `readdir`+`stat`
+0.98 s (~16 ms per entry), one `stat` 0.03 s. A 2160p stream needs about 3–8 MB/s.
+
+Counters for the 8 MiB read (*The Pitt*, skip=1800), from `/metrics` deltas:
+
+- **Readahead amplification 10.4×.** `articles_fetched` +114, `fetch_bytes`
+  +86.9 MB, for 8 MiB of reads. Aggregate fetch rate was 25.1 MB/s.
+- **Per-article latency 1.58 s** (fetch latency sum/count: 180.1 s / 114). The
+  proxy's own first byte is ~0.78–1.0 s per backend.
+- **Cache hits +1413, misses +62.**
+- **Locate steps: `read_locate_fetches` +1413 for 64 reads**, about 22 locate
+  fetches per 128 KiB read. All of these were cache hits, but each costs a step.
+
+Sampled every 200 ms during the 12.66 s `dd`: `nzbvfs_fetches_in_flight` peaked
+at 65 (mean 13.3), and `nntp_proxy_client_sessions_active` at 65. Fetches are
+parallel. Per-backend first-byte averages were ~0.96 s (backends 0 and 1), ~0.78 s
+(2) and ~1.0 s (3).
+
+### What this rules out
+
+- **Serial fetching.** Concurrency was 64 in flight during the read. The earlier
+  "one article at a time" reading is wrong for prefetch.
+- **Prefetch not engaging.** Readahead plans and issues fetches; the amplification
+  above is their cost.
+
+### Open: why the read waits
+
+With 64 fetches in flight at ~1 s each, raw capacity should be well above
+0.63 MB/s, so the reader is starved for another reason. Candidates, not yet
+separated by measurement:
+
+1. Prefetch fetches segments too far ahead, or in the wrong order, so the read's
+   own next article queues behind them (no read priority over readahead).
+2. Completed prefetches are not used by the read path. Check cache hits during
+   a sequential read against the articles it actually needs.
+3. The segment-to-offset mapping makes each 128 KiB–1 MiB read need an article
+   that was not in the prefetch window (the ~22 locate steps point here).
+
+Item 1 of WI-4485 (the bench and these numbers) is in place. The sequential
+bench is `python -m nzbvfs_bench run --pattern sequential-unpaced` (see
+`tools/bench/README.md`). The fix and its after-numbers come with items 2–4.
+
+### Not re-measured since 2026-11-19
+
+From the source, not yet verified:
+
+- Every decoded segment is `write_all` + `sync_all` in
+  `crates/nzbvfs-cache/src/store.rs`, one fsync per ~740 KB article. The decoded
+  cache is regenerable, not data of record.
 
 ## Caveats
 

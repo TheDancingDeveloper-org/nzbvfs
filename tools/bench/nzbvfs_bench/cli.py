@@ -24,6 +24,7 @@ import uuid
 from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -43,9 +44,17 @@ from nzbvfs_bench.ledger import Ledger, backup_ledger, ledger_lock, window_bytes
 from nzbvfs_bench.metrics import DEFAULT_API, ApiMonitor
 from nzbvfs_bench.player import SEEK_KINDS, PlayConfig
 from nzbvfs_bench.reader import FileReader, Reader
-from nzbvfs_bench.report import delimited_block, summary_table
+from nzbvfs_bench.report import delimited_block, summary_table, write_report
 from nzbvfs_bench.runner import EXIT_CONFIG, Runner, RunSpec
 from nzbvfs_bench.safety import check_chunk, check_out_dir, harness_deadline_s
+from nzbvfs_bench.sequential import (
+    PACED,
+    PATTERNS,
+    SEEK_READ_BYTES,
+    SEQUENTIAL_UNPACED,
+    check_block,
+    run_sequential,
+)
 
 ENV_PREFIX = "NZBVFS_BENCH_"
 MEGABIT = 10**6
@@ -234,6 +243,29 @@ def build_parser() -> argparse.ArgumentParser:
     _add_selection(run)
     _add_bitrate(run)
     _add_play(run)
+    run.add_argument(
+        "--pattern",
+        choices=PATTERNS,
+        default=_env("PATTERN", PACED),
+        help="paced (default: the simulated player) or sequential-unpaced (one file, read back "
+        "to back in --chunk blocks, then --seeks timed seeks; WI-4485)",
+    )
+    run.add_argument(
+        "--span",
+        default=_env("SPAN", "8MiB"),
+        help="sequential-unpaced: bytes to read back to back",
+    )
+    run.add_argument(
+        "--offset",
+        default=_env("OFFSET", ""),
+        help="sequential-unpaced: where the read starts (default: a seeded, block-aligned offset)",
+    )
+    run.add_argument(
+        "--seeks",
+        type=int,
+        default=int(_env("SEEKS", "20")),
+        help="sequential-unpaced: random seeks timed after the pass (default 20)",
+    )
 
     plan = commands.add_parser("plan", help="show what a run would read; writes nothing")
     _add_selection(plan)
@@ -568,7 +600,75 @@ def _config_error(exc: ValueError) -> int:
     return EXIT_CONFIG
 
 
+def _cmd_sequential(args: argparse.Namespace) -> int:
+    """`run --pattern sequential-unpaced`: one file, read back to back, then timed seeks.
+
+    It takes no ledger and no ffprobe: the caller names the range with --offset, and the
+    default is a seeded offset. Pick a range nothing has read yet, or the numbers are warm.
+    """
+    out_dir = Path(args.out)
+    mount = Path(args.mount)
+    try:
+        check_out_dir(out_dir, mount)
+        if not args.files or len(args.files) != 1:
+            raise ConfigError("--pattern sequential-unpaced needs exactly one --files PATH")
+        path, size = _explicit_sizes(args.files)[0]
+        block = parse_size(args.chunk)
+        check_block(block)
+        span = parse_size(args.span)
+        if args.seeks < 0:
+            raise ConfigError("--seeks must be zero or more")
+    except ValueError as exc:
+        return _config_error(exc)
+    reader = FileReader(path)
+    try:
+        if args.offset:
+            offset = parse_size(args.offset)
+        else:  # seeded and block-aligned, so the same seed picks the same range
+            top = max(0, size - span)
+            offset = random.Random(args.seed).randrange(0, top + 1) if top else 0
+            offset -= offset % block
+        result = run_sequential(
+            reader, offset=offset, span=span, block_bytes=block, seeks=args.seeks, seed=args.seed
+        )
+    except ValueError as exc:
+        return _config_error(exc)
+    except OSError as exc:
+        print(f"nzbvfs-bench: read failed on {path}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        reader.close()
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_path = out_dir / f"sequential-{stamp}.json"
+    summary = result.as_dict()
+    write_report(report_path, {"file": path, "file_bytes": size, "mount": str(mount), **summary})
+    print(f"report: {report_path}")
+    print(format_sequential(summary))
+    return 0
+
+
+def format_sequential(summary: dict[str, Any]) -> str:
+    def ms(value: float | None) -> str:
+        return "n/a" if value is None else f"{value * 1000:.1f} ms"
+
+    rate = summary["mb_per_s"]
+    rate_text = "n/a" if rate is None else f"{rate:.2f} MB/s"
+    read, seek = summary["read_s"], summary["seek_ttfb_s"]
+    return "\n".join(
+        [
+            f"sequential-unpaced: {summary['bytes_read']} bytes from {summary['offset']} in "
+            f"{summary['block_bytes']}-byte reads, {summary['elapsed_s']:.2f} s, {rate_text}",
+            f"  read      p50 {ms(read['p50'])}  p95 {ms(read['p95'])}  ({summary['reads']} reads)",
+            f"  seek ttfb p50 {ms(seek['p50'])}  p95 {ms(seek['p95'])}  "
+            f"({summary['seeks']} seeks, first {SEEK_READ_BYTES // 1024} KiB of each)",
+        ]
+    )
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
+    if args.pattern == SEQUENTIAL_UNPACED:
+        return _cmd_sequential(args)
     out_dir = Path(args.out)
     mount = Path(args.mount)
     try:
