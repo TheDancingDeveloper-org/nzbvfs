@@ -166,6 +166,18 @@ impl<S: ByteSource> Engine<S> {
         self
     }
 
+    /// Choose the prefetch scheduler: `true` is the WI-4497 fair share,
+    /// `false` the pre-WI-4497 per-stream cap. No effect without prefetch.
+    pub fn with_fair_share(mut self, on: bool) -> Self {
+        self.prefetch = self.prefetch.take().map(|pool| pool.with_fair_share(on));
+        self
+    }
+
+    /// Whether the fair-share scheduler is on (`None` without prefetch).
+    pub fn fair_share(&self) -> Option<bool> {
+        self.prefetch.as_ref().map(|pool| pool.fair_share())
+    }
+
     /// Keep the byte ranges a media probe reads, recorded once when a release
     /// is first opened (intake) and served to later reads without a fetch.
     pub fn with_probe_store(mut self, store: Arc<ProbeStore>) -> Self {

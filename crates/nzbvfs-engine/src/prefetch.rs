@@ -154,9 +154,8 @@ pub(crate) struct PrefetchPool {
     burst_tail: u64,
     lanes: Arc<Mutex<Vec<LaneMeta>>>,
     scaling: Arc<Mutex<ScalingTable>>,
-    /// Test only: `false` reproduces the scheduling before WI-4497 (no
-    /// per-stream cap, no share-limited window), as a baseline.
-    #[cfg(test)]
+    /// `false` reproduces the scheduling before WI-4497 (no per-stream cap,
+    /// no share-limited window). Set by `NZBVFS_FAIR_SHARE` in the binary.
     fair_share: bool,
 }
 
@@ -244,7 +243,6 @@ impl PrefetchPool {
             burst_tail: DEFAULT_BURST_TAIL,
             lanes: Arc::new(Mutex::new(Vec::new())),
             scaling: Arc::new(Mutex::new(ScalingTable::default())),
-            #[cfg(test)]
             fair_share: true,
         }
     }
@@ -254,6 +252,18 @@ impl PrefetchPool {
     pub fn without_fair_share(mut self) -> Self {
         self.fair_share = false;
         self
+    }
+
+    /// Choose the scheduler: `true` is the WI-4497 fair share, `false` the
+    /// pre-WI-4497 per-stream cap only.
+    pub fn with_fair_share(mut self, on: bool) -> Self {
+        self.fair_share = on;
+        self
+    }
+
+    /// Whether the fair-share scheduler is on.
+    pub fn fair_share(&self) -> bool {
+        self.fair_share
     }
 
     /// Attribute the bytes fetched since the last call (`fetched_total` is a
@@ -381,7 +391,6 @@ impl PrefetchPool {
     /// stream demands everything until its rate is known. A hard floor
     /// (`min_inflight`) holds whatever the estimates say (WI-4497).
     fn lane_cap(&self, ctl: &Arc<AtomicU64>) -> u64 {
-        #[cfg(test)]
         if !self.fair_share {
             return (self.stream_inflight as u64).max(1);
         }
@@ -993,6 +1002,31 @@ mod tests {
             pool.record_latency(Duration::from_millis(50));
         }
         assert!(pool.base_latency_us.load(Ordering::Relaxed) <= 60_000);
+    }
+
+    /// `NZBVFS_FAIR_SHARE`: off is the pre-WI-4497 per-stream cap, on is the
+    /// fair share; the pool config says which.
+    #[test]
+    fn fair_share_flag_selects_the_scheduler() {
+        let off = PrefetchPool::new(16).with_fair_share(false);
+        assert!(!off.fair_share());
+        assert!(!PrefetchPool::new(16).without_fair_share().fair_share());
+        let on = PrefetchPool::new(16).with_fair_share(true);
+        assert!(on.fair_share());
+        for (pool, fair) in [(&off, false), (&on, true)] {
+            let lanes: Vec<_> = (0..12).map(|_| pool.lane()).collect();
+            for l in pool.lanes.lock().unwrap().iter() {
+                l.active.upgrade().unwrap().store(true, Ordering::Relaxed);
+            }
+            let ctl = Arc::new(AtomicU64::new(1));
+            let cap = pool.lane_cap(&ctl);
+            if fair {
+                assert!(cap <= 16, "shared: {cap}");
+            } else {
+                assert_eq!(cap, DEFAULT_STREAM_INFLIGHT as u64, "legacy cap only");
+            }
+            drop(lanes);
+        }
     }
 
     /// The floor holds however many streams share the budget; the buffer loop
