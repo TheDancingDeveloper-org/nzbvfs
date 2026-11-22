@@ -1528,6 +1528,19 @@ fn prefetch_metrics(stats: Option<nzbvfs_engine::PrefetchStats>) -> String {
         ));
     }
     out.push_str(
+        "# HELP nzbvfs_prefetch_wasted_by_cause_bytes_total Encoded bytes fetched ahead and never read, by cause (WI-4497).\n\
+         # TYPE nzbvfs_prefetch_wasted_by_cause_bytes_total counter\n",
+    );
+    for (cause, bytes) in [
+        ("seek", stats.wasted_seek_bytes),
+        ("close", stats.wasted_close_bytes),
+        ("burst", stats.wasted_burst_bytes),
+    ] {
+        out.push_str(&format!(
+            "nzbvfs_prefetch_wasted_by_cause_bytes_total{{cause=\"{cause}\"}} {bytes}\n"
+        ));
+    }
+    out.push_str(
         "# HELP nzbvfs_open_to_first_byte_seconds Time from a volume's first read to its first bytes.\n\
          # TYPE nzbvfs_open_to_first_byte_seconds histogram\n",
     );
@@ -1546,12 +1559,16 @@ fn prefetch_metrics(stats: Option<nzbvfs_engine::PrefetchStats>) -> String {
         "# HELP nzbvfs_stream_in_flight Articles in flight for one stream (busiest first).\n\
          # TYPE nzbvfs_stream_in_flight gauge\n\
          # HELP nzbvfs_stream_delivered_bytes_per_second Bytes per second the reader takes from the stream.\n\
-         # TYPE nzbvfs_stream_delivered_bytes_per_second gauge\n",
+         # TYPE nzbvfs_stream_delivered_bytes_per_second gauge\n\
+         # HELP nzbvfs_stream_cap In-flight cap of one stream, its fair share weighted by read rate.\n\
+         # TYPE nzbvfs_stream_cap gauge\n\
+         # HELP nzbvfs_stream_share Fraction of the delivered bytes per second this stream gets.\n\
+         # TYPE nzbvfs_stream_share gauge\n",
     );
     for (rank, s) in stats.stream_detail.iter().enumerate() {
         out.push_str(&format!(
-            "nzbvfs_stream_in_flight{{rank=\"{rank}\"}} {}\nnzbvfs_stream_delivered_bytes_per_second{{rank=\"{rank}\"}} {}\n",
-            s.in_flight, s.delivered_bps
+            "nzbvfs_stream_in_flight{{rank=\"{rank}\"}} {}\nnzbvfs_stream_delivered_bytes_per_second{{rank=\"{rank}\"}} {}\nnzbvfs_stream_cap{{rank=\"{rank}\"}} {}\nnzbvfs_stream_share{{rank=\"{rank}\"}} {:.4}\n",
+            s.in_flight, s.delivered_bps, s.cap, s.share
         ));
     }
     out.push_str(

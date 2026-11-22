@@ -15,7 +15,7 @@ use nzbvfs_article::telemetry::Phase;
 
 use crate::error::{OpenError, ReadError, invalid};
 use crate::layout::{SegmentRef, VolumeLayout};
-use crate::prefetch::{Lane, PrefetchPool};
+use crate::prefetch::{Lane, PrefetchPool, WasteCause};
 use crate::recovery::{RepairFailure, RepairSession};
 use crate::source::{ByteSource, Decoded, MessageId, SizeHint};
 
@@ -66,6 +66,10 @@ struct Run {
     /// Start of the current rate sample, and the bytes consumed at its start.
     mark_at: tokio::time::Instant,
     mark_consumed: u64,
+    /// When the run's data began to flow and the bytes consumed by then, for
+    /// its average rate (the fair-share weight); set by its first growth, so
+    /// the first article's round trip is not counted against the stream.
+    flowing: Option<(tokio::time::Instant, u64)>,
     /// Smoothed recent read rate of the run, bytes per second.
     rate: u64,
 }
@@ -116,6 +120,8 @@ struct Prefetch {
     /// Queued or started articles no reader has read yet: each is either
     /// counted useful when read or wasted when the run is abandoned.
     pending: HashMap<usize, u64>,
+    /// The members of `pending` queued as open burst, to count apart.
+    burst_pending: HashSet<usize>,
     /// The open-time burst has been queued for this volume.
     burst_done: bool,
     /// The window ceiling, in bytes.
@@ -131,18 +137,26 @@ impl Prefetch {
         self.runs.clear();
         self.started.clear();
         self.burst_done = false;
-        self.abandon_pending();
+        self.abandon_pending(WasteCause::Close);
     }
 
     /// Articles prefetched and never read, when their run is abandoned.
-    fn abandon_pending(&mut self) {
+    fn abandon_pending(&mut self, cause: WasteCause) {
         let wasted = self.pending.len() as u64;
-        let bytes: u64 = self.pending.values().sum();
-        self.pending.clear();
+        let burst = std::mem::take(&mut self.burst_pending);
+        let (mut burst_bytes, mut other_bytes) = (0u64, 0u64);
+        for (index, bytes) in self.pending.drain() {
+            if burst.contains(&index) {
+                burst_bytes += bytes;
+            } else {
+                other_bytes += bytes;
+            }
+        }
         if wasted > 0 {
             nzbvfs_article::telemetry::global().prefetch_wasted(wasted);
             if let Some(pool) = &self.read_pool {
-                pool.record_wasted_bytes(bytes);
+                pool.record_wasted_bytes(WasteCause::Burst, burst_bytes);
+                pool.record_wasted_bytes(cause, other_bytes);
             }
         }
     }
@@ -150,7 +164,7 @@ impl Prefetch {
 
 impl Drop for Prefetch {
     fn drop(&mut self) {
-        self.abandon_pending();
+        self.abandon_pending(WasteCause::Close);
     }
 }
 
@@ -224,6 +238,7 @@ impl<S: ByteSource> Volume<S> {
             tick: 0,
             started: HashSet::new(),
             pending: HashMap::new(),
+            burst_pending: HashSet::new(),
             burst_done: false,
             max_window: pool.max_window(),
             read_pool: Some(pool.clone()),
@@ -292,6 +307,25 @@ impl<S: ByteSource> Volume<S> {
                         _ => window_for(run.consumed, max_window),
                     };
                     run.expected = end;
+                    // Weight by the run's average rate, not the smoothed
+                    // sample: cached reads arrive in bursts, and a burst
+                    // would claim slots the stream does not keep busy.
+                    let (since, base) = *run
+                        .flowing
+                        .get_or_insert((tokio::time::Instant::now(), run.consumed));
+                    let secs = since.elapsed().as_secs_f64();
+                    if run.consumed - base >= SEQUENTIAL_BYTES && secs >= 1.0 {
+                        prefetch
+                            .lane
+                            .set_rate(((run.consumed - base) as f64 / secs) as u64);
+                    }
+                    // Readahead beyond the stream's share of the fetch budget
+                    // would only queue behind its own cap, then be wasted when
+                    // the stream ends (WI-4497).
+                    run.window = run
+                        .window
+                        .min(prefetch.lane.share_bytes().max(PREFETCH_MIN_BYTES))
+                        .min(max_window);
                 }
                 run.used = tick;
                 (run.expected.saturating_add(run.window), false)
@@ -301,7 +335,7 @@ impl<S: ByteSource> Volume<S> {
                 // the read at this one is not queued behind it.
                 prefetch.started.clear();
                 prefetch.lane.clear();
-                prefetch.abandon_pending();
+                prefetch.abandon_pending(WasteCause::Seek);
                 if prefetch.runs.len() >= PREFETCH_RUNS
                     && let Some(oldest) = prefetch
                         .runs
@@ -320,6 +354,7 @@ impl<S: ByteSource> Volume<S> {
                     consumed: 0,
                     mark_at: tokio::time::Instant::now(),
                     mark_consumed: 0,
+                    flowing: None,
                     rate: 0,
                 });
                 (end.saturating_add(PREFETCH_MIN_BYTES.min(max_window)), true)
@@ -394,6 +429,7 @@ impl<S: ByteSource> Volume<S> {
                     };
                     let hint = SizeHint::encoded(segment.encoded_bytes);
                     prefetch.pending.insert(index, segment.encoded_bytes);
+                    prefetch.burst_pending.insert(index);
                     prefetch
                         .lane
                         .push_class(class, index, (id, hint), &self.source, &handle);
@@ -861,6 +897,7 @@ impl<S: ByteSource> Volume<S> {
             && let Ok(mut prefetch) = prefetch.lock()
             && prefetch.pending.remove(&index).is_some()
         {
+            prefetch.burst_pending.remove(&index);
             nzbvfs_article::telemetry::global().prefetch_useful();
         }
     }
@@ -1652,6 +1689,126 @@ mod prefetch_tests {
         assert!(rate >= 30e6, "sustained only {:.1} MB/s", rate / 1e6);
     }
 
+    /// A source for the fairness test: 1 s per article, and one shared wire
+    /// that caps the total rate. Counts the bytes requested.
+    struct Capped {
+        wire: tokio::sync::Mutex<()>,
+        requested: AtomicUsize,
+        size: u64,
+        cells: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Decoded>>>>,
+    }
+
+    impl ArticleSource for Capped {
+        async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            let cell = self
+                .cells
+                .lock()
+                .unwrap()
+                .entry(id.as_str().to_string())
+                .or_default()
+                .clone();
+            let n: u64 = id
+                .as_str()
+                .trim_matches(|c| c == '<' || c == '>')
+                .split('@')
+                .next()
+                .and_then(|s| {
+                    s.trim_start_matches(|c: char| !c.is_ascii_digit())
+                        .parse()
+                        .ok()
+                })
+                .unwrap();
+            let size = self.size;
+            let decoded = cell
+                .get_or_init(|| async move {
+                    self.requested.fetch_add(size as usize, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    {
+                        let _wire = self.wire.lock().await;
+                        // A 24 MB/s provider ceiling shared by every stream.
+                        tokio::time::sleep(Duration::from_micros(size * 1_000_000 / 24_000_000))
+                            .await;
+                    }
+                    Decoded {
+                        begin: n * size,
+                        end: (n + 1) * size,
+                        data: Bytes::from(vec![0u8; size as usize]),
+                        crc_ok: Some(true),
+                        meta: Default::default(),
+                    }
+                })
+                .await;
+            Ok(decoded.clone())
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
+        }
+    }
+
+    /// WI-4497: twelve cold sequential readers on a capped provider. No stream
+    /// gets under 0.7 x the mean rate, and the engine fetches at most 1.3 x
+    /// the bytes it delivers (window overshoot and the open burst included).
+    #[tokio::test(start_paused = true)]
+    async fn twelve_readers_share_fairly_and_over_fetch_little() {
+        const SIZE: u64 = 750_000;
+        const READERS: usize = 12;
+        const BYTES: u64 = 32 * 1024 * 1024;
+        let source = Arc::new(Capped {
+            wire: tokio::sync::Mutex::new(()),
+            requested: AtomicUsize::new(0),
+            size: SIZE,
+            cells: Mutex::new(HashMap::new()),
+        });
+        let pool = PrefetchPool::new(192);
+        let tags: Vec<char> = ('a'..='l').collect();
+        let mut tasks = Vec::new();
+        for tag in tags.iter().take(READERS) {
+            let segments = (0..120)
+                .map(|n| SegmentRef {
+                    message_id: format!("<{tag}{n}@capped.test>"),
+                    number: n as u32 + 1,
+                    encoded_bytes: SIZE,
+                })
+                .collect();
+            let volume = Volume::new("v".into(), segments, source.clone()).unwrap();
+            volume.set_length(120 * SIZE).unwrap();
+            volume.attach_prefetch(&pool);
+            tasks.push(tokio::spawn(async move {
+                let mut buf = vec![0u8; 1024 * 1024];
+                let started = tokio::time::Instant::now();
+                let mut at = 0;
+                while at + buf.len() as u64 <= BYTES {
+                    volume.read_at(at, &mut buf).await.unwrap();
+                    at += buf.len() as u64;
+                }
+                let rate = at as f64 / started.elapsed().as_secs_f64();
+                volume.stop_prefetch();
+                (rate, at)
+            }));
+        }
+        let mut rates = Vec::new();
+        let mut delivered = 0u64;
+        for task in tasks {
+            let (rate, at) = task.await.unwrap();
+            rates.push(rate);
+            delivered += at;
+        }
+        let _ = idle(&pool).await;
+        let mean = rates.iter().sum::<f64>() / rates.len() as f64;
+        let slowest = rates.iter().cloned().fold(f64::MAX, f64::min);
+        let amp = source.requested.load(Ordering::SeqCst) as f64 / delivered as f64;
+        let stats = pool.stats();
+        assert!(
+            slowest >= 0.7 * mean,
+            "slowest {:.2} MB/s vs mean {:.2} MB/s: {rates:?}",
+            slowest / 1e6,
+            mean / 1e6
+        );
+        assert!(amp <= 1.3, "amplification {amp:.2}: {stats:?}");
+        assert!(slowest >= 1.0e6, "slowest {:.2} MB/s", slowest / 1e6);
+    }
+
     /// WI-4490: the open burst makes the head read's first byte about one
     /// article's latency, and starts the tail beside the head.
     #[tokio::test(start_paused = true)]
@@ -1728,7 +1885,9 @@ mod prefetch_tests {
     async fn two_streams_split_the_budget_fairly() {
         const SIZE: u64 = 750_000;
         let source = Link::new(SIZE);
-        let pool = PrefetchPool::new(128).with_burst(0, 0);
+        let pool = PrefetchPool::new(128)
+            .with_burst(0, 0)
+            .with_window_floor(64 << 20);
         let a = link_volume(source.clone(), 'a', 400, SIZE);
         let b = link_volume(source.clone(), 'b', 400, SIZE);
         a.attach_prefetch(&pool);
