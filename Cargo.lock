@@ -2616,6 +2616,7 @@ dependencies = [
 [[package]]
 name = "par-rs"
 version = "0.2.0"
+source = "git+https://github.com/Appz4Fun/par-rs?rev=4e91c872882a2e39bb95a96b7dcfc14a6c8959fc#4e91c872882a2e39bb95a96b7dcfc14a6c8959fc"
 dependencies = [
  "crc32fast",
  "md-5 0.10.6",

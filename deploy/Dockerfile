@@ -3,8 +3,8 @@
 FROM rust:1.100.0-bookworm AS builder
 
 # Atlas, par-rs and nntmux-yenc are git dependencies; ca-certificates is needed
-# for the TLS fetches. The build does not invoke the git CLI (see
-# CARGO_NET_GIT_FETCH_WITH_CLI), so git is only here for cargo's own tooling.
+# for the TLS fetches. Cargo fetches them through the git CLI (see
+# CARGO_NET_GIT_FETCH_WITH_CLI below), so git is required here.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -17,11 +17,20 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY vendor/ ./vendor/
 COPY crates/ ./crates/
 
-# Cargo fetches git dependencies itself rather than through the git CLI; the
-# same setting the CI workflow uses keeps the Atlas fetch anonymous.
-ENV CARGO_NET_GIT_FETCH_WITH_CLI=false
+# Cargo fetches git dependencies through the git CLI, so the Appz4Fun
+# credential rule below applies to them. The token is a BuildKit secret (see
+# image.yml), mounted for this one RUN only. The rule goes in a file outside
+# the global git config and is deleted in the same RUN, so no layer keeps the
+# token. Only Appz4Fun/ URLs are rewritten.
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
-RUN cargo build --release --locked -p nzbvfs
+RUN --mount=type=secret,id=APPZ4FUN_CI_READ_TOKEN \
+    cfg=/tmp/appz4fun-git.gitconfig; \
+    umask 077; \
+    printf '[url "https://x-access-token:%s@github.com/Appz4Fun/"]\n\tinsteadOf = https://github.com/Appz4Fun/\n' \
+        "$(cat /run/secrets/APPZ4FUN_CI_READ_TOKEN)" > "$cfg"; \
+    GIT_CONFIG_GLOBAL="$cfg" cargo build --release --locked -p nzbvfs; \
+    rc=$?; rm -f "$cfg"; exit $rc
 
 FROM debian:bookworm-slim
 
