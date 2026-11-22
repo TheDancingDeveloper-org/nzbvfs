@@ -97,3 +97,99 @@ async fn read<S: ByteSource>(
         Err(_) => Err(ReadError::Article(ArticleError::Timeout)),
     }
 }
+
+/// A fixed set of worker threads for the metadata requests (WI-4488).
+///
+/// `fuser` 0.16 reads and dispatches every request on one session thread and
+/// has no cloned-`/dev/fuse` worker loops (its own docs: "the filesystem
+/// methods may run concurrent by spawning threads"). `lookup`, `getattr`,
+/// `readdir` and `open` each wait on the catalogue, so one slow call parked
+/// every later request, reads included. [`MetaPool`] runs them on `threads`
+/// workers and returns the session thread to its loop at once; replies are
+/// sent from the worker, and the kernel does not care about reply order.
+///
+/// Jobs queue in arrival order. A job that panics kills only its own worker
+/// iteration: the worker catches it and the request is dropped, which `fuser`
+/// answers with `EIO`.
+pub struct MetaPool {
+    sender: std::sync::mpsc::Sender<Job>,
+}
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+impl MetaPool {
+    /// Start `threads` workers (at least one).
+    pub fn new(threads: usize) -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel::<Job>();
+        let receiver = Arc::new(std::sync::Mutex::new(receiver));
+        for index in 0..threads.max(1) {
+            let receiver = receiver.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("nzbvfs-fuse-{index}"))
+                .spawn(move || {
+                    loop {
+                        // Hold the lock only to take one job, never to run it.
+                        let job = match receiver.lock() {
+                            Ok(guard) => guard.recv(),
+                            Err(poisoned) => poisoned.into_inner().recv(),
+                        };
+                        let Ok(job) = job else { return };
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                            log::error!("nzbvfs: a FUSE metadata request panicked");
+                        }
+                    }
+                });
+            if let Err(error) = spawned {
+                log::error!("nzbvfs: cannot start FUSE worker {index}: {error}");
+            }
+        }
+        MetaPool { sender }
+    }
+
+    /// Queue `job` for the next free worker.
+    pub fn execute(&self, job: impl FnOnce() + Send + 'static) {
+        // Workers outlive the pool's sender, so a send only fails if every
+        // worker thread failed to start; the dropped job then drops its reply,
+        // which answers the request with an error instead of hanging it.
+        let _ = self.sender.send(Box::new(job));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// N slow requests on N workers take about one request's time, not N.
+    #[test]
+    fn slow_jobs_run_in_parallel() {
+        let pool = MetaPool::new(4);
+        let (done, finished) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        for _ in 0..4 {
+            let done = done.clone();
+            pool.execute(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..4 {
+            finished.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "4 x 300 ms jobs took {elapsed:?}; they serialised"
+        );
+    }
+
+    #[test]
+    fn a_panicking_job_does_not_kill_its_worker() {
+        let pool = MetaPool::new(1);
+        pool.execute(|| panic!("boom"));
+        let (done, finished) = std::sync::mpsc::channel();
+        pool.execute(move || {
+            let _ = done.send(());
+        });
+        finished.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+}

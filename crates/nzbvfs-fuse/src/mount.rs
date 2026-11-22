@@ -53,7 +53,29 @@ pub struct MountConfig {
     /// (WI-4442); beyond this bound they queue in arrival order. The kernel's
     /// background-request limit is raised to match at mount time.
     pub max_reads: usize,
+    /// How long the kernel may cache the attributes and directory entries of
+    /// catalogue files (WI-4488). A file's size and mtime are fixed at intake
+    /// and a rename done through the mount drops the entry, so this can be
+    /// long. A file removed from the catalogue behind the mount's back stays
+    /// visible for up to this long; opening it then fails with `ENOENT`.
+    pub attr_ttl: Duration,
+    /// How long the kernel may cache directories and scratch files. A
+    /// directory's mtime moves when a release lands beneath it, so this is
+    /// short: a new release is visible within this time even to a caller that
+    /// holds the old attributes. New names are visible at once, because a
+    /// failed lookup is never cached.
+    pub dir_ttl: Duration,
+    /// Threads serving `lookup`, `getattr`, `readdir` and `open`. `1` serves
+    /// them on the session thread, as before WI-4488.
+    pub threads: usize,
+    /// Kernel readahead to ask for, in bytes. Also written to the mount's
+    /// `read_ahead_kb` in sysfs after mounting, because the kernel caps the
+    /// negotiated value at that setting (128 KiB by default).
+    pub read_ahead_bytes: u32,
 }
+
+/// Default number of metadata threads.
+pub const DEFAULT_THREADS: usize = 4;
 
 impl Default for MountConfig {
     fn default() -> Self {
@@ -67,6 +89,10 @@ impl Default for MountConfig {
             default_permissions: true,
             read_timeout: Duration::from_secs(120),
             max_reads: crate::dispatch::DEFAULT_MAX_READS,
+            attr_ttl: crate::fs::DEFAULT_ATTR_TTL,
+            dir_ttl: crate::fs::TTL,
+            threads: DEFAULT_THREADS,
+            read_ahead_bytes: crate::fs::DEFAULT_READ_AHEAD,
         }
     }
 }
@@ -78,6 +104,16 @@ impl MountConfig {
         MountConfig {
             mount_path: mount_path.into(),
             ..MountConfig::default()
+        }
+    }
+
+    /// How long the kernel may cache the attributes of an entry of `kind`:
+    /// [`attr_ttl`](Self::attr_ttl) for a catalogue file, [`dir_ttl`](Self::dir_ttl)
+    /// for a directory.
+    pub fn ttl_for(&self, kind: nzbvfs_catalog::EntryKind) -> Duration {
+        match kind {
+            nzbvfs_catalog::EntryKind::File => self.attr_ttl,
+            nzbvfs_catalog::EntryKind::Dir => self.dir_ttl,
         }
     }
 
@@ -114,7 +150,7 @@ impl fmt::Display for MountConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} (uid={} gid={} allow_other={} auto_unmount={} default_permissions={} read_timeout={:?} max_reads={})",
+            "{} (uid={} gid={} allow_other={} auto_unmount={} default_permissions={} read_timeout={:?} max_reads={} attr_ttl={:?} dir_ttl={:?} threads={} read_ahead={})",
             self.mount_path.display(),
             self.uid,
             self.gid,
@@ -123,6 +159,10 @@ impl fmt::Display for MountConfig {
             self.default_permissions,
             self.read_timeout,
             self.max_reads,
+            self.attr_ttl,
+            self.dir_ttl,
+            self.threads,
+            self.read_ahead_bytes,
         )
     }
 }
@@ -172,6 +212,7 @@ where
     let filesystem = FuseFs::new(catalog, engine, config.clone(), handle.clone());
     let mut session = Session::new(filesystem, &config.mount_path, &config.options())?;
     log::info!("nzbvfs: mounted at {config}");
+    set_bdi_read_ahead(&config.mount_path, config.read_ahead_bytes / 1024);
 
     let unmounter = session.unmount_callable();
     spawn_signal_unmounter(unmounter, handle.clone());
@@ -254,5 +295,115 @@ fn unmount_fallback(path: &Path) {
             Ok(_) => {}
             Err(error) => log::debug!("nzbvfs: cannot run {binary}: {error}"),
         }
+    }
+}
+
+/// Raise the mount's `read_ahead_kb` in sysfs to `kib`.
+///
+/// The kernel caps the readahead a FUSE mount negotiates at the backing
+/// device's `read_ahead_kb`, which starts at 128 KiB whatever the filesystem
+/// asked for in `FUSE_INIT`. Writing the setting after the mount lifts the
+/// cap. It needs a writable `/sys`: Docker mounts it read-only, so a failure
+/// is logged as a warning and the mount carries on (see docs/operations.md
+/// for the host-side one-shot that does the same).
+fn set_bdi_read_ahead(mount_path: &Path, kib: u32) {
+    let mountinfo = match std::fs::read_to_string("/proc/self/mountinfo") {
+        Ok(text) => text,
+        Err(error) => {
+            log::warn!("nzbvfs: cannot read /proc/self/mountinfo, readahead left as is: {error}");
+            return;
+        }
+    };
+    let canonical = mount_path
+        .canonicalize()
+        .unwrap_or_else(|_| mount_path.to_path_buf());
+    let Some(device) = mountinfo_device(&mountinfo, &canonical) else {
+        log::warn!(
+            "nzbvfs: {} is not in /proc/self/mountinfo, readahead left as is",
+            canonical.display()
+        );
+        return;
+    };
+    let file = Path::new("/sys/class/bdi")
+        .join(&device)
+        .join("read_ahead_kb");
+    let before = std::fs::read_to_string(&file)
+        .ok()
+        .map(|text| text.trim().to_string());
+    match std::fs::write(&file, kib.to_string()) {
+        Ok(()) => {
+            let after = std::fs::read_to_string(&file)
+                .ok()
+                .map(|text| text.trim().to_string());
+            log::info!(
+                "nzbvfs: bdi {device} read_ahead_kb {} -> {} (wanted {kib})",
+                before.as_deref().unwrap_or("?"),
+                after.as_deref().unwrap_or("?"),
+            );
+        }
+        Err(error) => log::warn!(
+            "nzbvfs: cannot set {} to {kib} (now {}): {error}; kernel readahead stays \
+             capped at that value. Set it from the host, e.g. \
+             `echo {kib} > {}`",
+            file.display(),
+            before.as_deref().unwrap_or("?"),
+            file.display(),
+        ),
+    }
+}
+
+/// The `major:minor` of the mount at `path`, from `/proc/self/mountinfo`
+/// text. The last matching line wins, so a mount stacked over another is the
+/// one found.
+fn mountinfo_device(mountinfo: &str, path: &Path) -> Option<String> {
+    let wanted = path.to_str()?;
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let device = fields.nth(2)?;
+            let mount_point = fields.nth(1)?;
+            (unescape_mountinfo(mount_point) == wanted).then(|| device.to_string())
+        })
+        .next_back()
+}
+
+/// Undo mountinfo's octal escapes (`\040` is a space).
+fn unescape_mountinfo(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\'
+            && let Some(digits) = field.get(index + 1..index + 4)
+            && let Ok(value) = u8::from_str_radix(digits, 8)
+        {
+            out.push(value);
+            index += 4;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mountinfo_names_the_device_of_a_mount() {
+        let text = "36 25 0:44 / /mnt/nzbvfs rw,nosuid - fuse.nzbvfs nzbvfs rw\n\
+                    37 25 0:45 / /mnt/with\\040space rw - fuse.nzbvfs nzbvfs rw\n";
+        assert_eq!(
+            mountinfo_device(text, Path::new("/mnt/nzbvfs")).as_deref(),
+            Some("0:44")
+        );
+        assert_eq!(
+            mountinfo_device(text, Path::new("/mnt/with space")).as_deref(),
+            Some("0:45")
+        );
+        assert_eq!(mountinfo_device(text, Path::new("/mnt/other")), None);
     }
 }
