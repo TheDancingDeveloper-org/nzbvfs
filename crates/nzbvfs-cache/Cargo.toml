@@ -12,7 +12,7 @@ crc32fast = "1"
 nzbvfs-article.workspace = true
 rusqlite = { version = "0.40", features = ["bundled"] }
 sha2 = "0.10"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["rt", "sync"] }
 
 [dev-dependencies]
 atlas.workspace = true

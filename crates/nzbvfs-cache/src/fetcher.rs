@@ -79,7 +79,7 @@ impl<S: ArticleSource> Fetcher<S> {
             nzbvfs_article::telemetry::global().cache_hit();
             return Ok(decoded);
         }
-        if let Some(decoded) = self.cache.get(id) {
+        if let Some(decoded) = self.cache_get(id).await {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
             nzbvfs_article::telemetry::global().cache_hit();
             self.hot_put(id, &decoded);
@@ -92,7 +92,11 @@ impl<S: ArticleSource> Fetcher<S> {
         let _guard = gate.lock().await;
 
         // Another caller may have completed the fetch while this one waited.
-        if let Some(decoded) = self.hot_get(id).or_else(|| self.cache.get(id)) {
+        let settled = match self.hot_get(id) {
+            Some(decoded) => Some(decoded),
+            None => self.cache_get(id).await,
+        };
+        if let Some(decoded) = settled {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
             nzbvfs_article::telemetry::global().cache_hit();
             self.hot_put(id, &decoded);
@@ -102,12 +106,37 @@ impl<S: ArticleSource> Fetcher<S> {
         self.source_fetches.fetch_add(1, Ordering::Relaxed);
         let decoded = self.source.fetch(id, hint).await?;
         let insert = std::time::Instant::now();
-        if self.cache.put(id, &decoded).is_err() {
+        if !self.cache_put(id, &decoded).await {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
         }
         nzbvfs_article::telemetry::global().phase(Phase::CacheInsert, insert.elapsed());
         self.hot_put(id, &decoded);
         Ok(decoded)
+    }
+
+    /// Read a segment from the disk cache. The store does file and index I/O,
+    /// so it runs on the blocking pool: a runtime worker that other reads and
+    /// prefetches share is never held for a disk read. A panicked blocking
+    /// task counts as a miss, and the segment is fetched again.
+    async fn cache_get(&self, id: &MessageId) -> Option<Decoded> {
+        let cache = Arc::clone(&self.cache);
+        let key = id.clone();
+        tokio::task::spawn_blocking(move || cache.get(&key))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Write a segment through to the disk cache on the blocking pool. Returns
+    /// whether the write landed; a failed or panicked write is never fatal.
+    async fn cache_put(&self, id: &MessageId, decoded: &Decoded) -> bool {
+        let cache = Arc::clone(&self.cache);
+        let key = id.clone();
+        let value = decoded.clone();
+        matches!(
+            tokio::task::spawn_blocking(move || cache.put(&key, &value)).await,
+            Ok(Ok(()))
+        )
     }
 
     fn hot_get(&self, id: &MessageId) -> Option<Decoded> {
