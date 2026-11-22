@@ -225,3 +225,102 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
         state.running.push(handle.abort_handle());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::{ArticleError, ArticleSource, Decoded};
+    use nzbvfs_article::Presence;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    /// A source whose fetches never finish, so each started fetch stays in
+    /// flight until its task is aborted.
+    #[derive(Default)]
+    struct Hanging {
+        started: AtomicUsize,
+    }
+
+    impl ArticleSource for Hanging {
+        async fn fetch(&self, _id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            unreachable!("a hanging fetch is only ever aborted")
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
+        }
+    }
+
+    fn job(n: usize) -> (MessageId, SizeHint) {
+        (MessageId::new(format!("p{n}@prefetch.test")), SizeHint::default())
+    }
+
+    /// Poll `ready` every 5 ms for up to 2 s, then fail.
+    async fn settle(ready: impl Fn() -> bool) {
+        for _ in 0..400 {
+            if ready() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the lane did not settle within 2 s");
+    }
+
+    /// Aborting a lane's running fetches gives their permits back and drops
+    /// the in-flight count to zero; the planned fetch that never started is
+    /// dropped, not run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_returns_the_permits_and_the_in_flight_count() {
+        const CAPACITY: usize = 2;
+        let source = Arc::new(Hanging::default());
+        let pool = PrefetchPool::new(CAPACITY);
+        let lane = pool.lane();
+        let runtime = tokio::runtime::Handle::current();
+        // Three planned fetches against two permits: two start, one waits.
+        for n in 0..3 {
+            lane.push(job(n), &source, &runtime);
+        }
+        settle(|| pool.stats().in_flight == CAPACITY as u64).await;
+        assert_eq!(pool.permits.available_permits(), 0);
+        assert_eq!(pool.stats().queued, 1);
+
+        lane.clear();
+        settle(|| {
+            let s = pool.stats();
+            s.in_flight == 0 && s.streams == 0
+        })
+        .await;
+        let stats = pool.stats();
+        assert_eq!(pool.permits.available_permits(), CAPACITY, "{stats:?}");
+        assert_eq!(stats.cancelled, CAPACITY as u64, "{stats:?}");
+        assert_eq!((stats.queued, stats.dropped), (0, 1), "{stats:?}");
+        assert_eq!(source.started.load(Ordering::SeqCst), CAPACITY);
+    }
+
+    /// Dropping a lane, as a closed volume does, aborts its running fetches
+    /// and returns their permits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_a_lane_aborts_its_running_fetches() {
+        const CAPACITY: usize = 2;
+        let source = Arc::new(Hanging::default());
+        let pool = PrefetchPool::new(CAPACITY);
+        let lane = pool.lane();
+        let runtime = tokio::runtime::Handle::current();
+        for n in 0..CAPACITY {
+            lane.push(job(n), &source, &runtime);
+        }
+        settle(|| pool.stats().in_flight == CAPACITY as u64).await;
+
+        drop(lane);
+        settle(|| {
+            let s = pool.stats();
+            s.in_flight == 0 && s.streams == 0
+        })
+        .await;
+        let stats = pool.stats();
+        assert_eq!(pool.permits.available_permits(), CAPACITY, "{stats:?}");
+        assert_eq!(stats.cancelled, CAPACITY as u64, "{stats:?}");
+    }
+}
