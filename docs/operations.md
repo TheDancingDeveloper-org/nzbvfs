@@ -161,6 +161,21 @@ budget and a stream reading alone gets all of it. `queued` divided by
 drops its old backlog (`dropped_total`). FUSE reads themselves are served
 concurrently, up to 64 at once, and do not use this budget.
 
+## Image pins
+
+`image.yml` builds each image, loads it locally, and runs a smoke test as the
+image's runtime user before anything is pushed: `nzbvfs` must run as `abc`
+(`--reset-audit-breaker` exits 0), `arr-sync` must answer `--version` as 65532,
+and `nzbvfs-bench` must answer `--help` as 1000. A failed smoke test fails the
+job and nothing reaches GHCR.
+
+An ops pin to a new `sha-<commit>` is made only after that smoke test has
+passed for the commit. A tag that exists on GHCR is not proof the image starts;
+the job's green smoke step is. A build whose binary is not executable (for
+example mode 0700 from a `umask 077` in the build RUN) is what this gate
+exists to stop: `nzbvfs` then crash-loops with `Permission denied` and takes
+the FUSE mount down with it (WI-4477).
+
 ## Rollback
 
 1. Stop the stack. The container unmounts on SIGTERM; if it was killed, the

@@ -26,12 +26,12 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 RUN --mount=type=secret,id=APPZ4FUN_CI_READ_TOKEN \
     cfg=/tmp/appz4fun-git.gitconfig; \
-    umask 077; \
     if [ ! -s /run/secrets/APPZ4FUN_CI_READ_TOKEN ]; then \
         echo "APPZ4FUN_CI_READ_TOKEN build secret is missing or empty" >&2; exit 1; \
     fi; \
-    printf '[url "https://x-access-token:%s@github.com/Appz4Fun/"]\n\tinsteadOf = https://github.com/Appz4Fun/\n' \
-        "$(cat /run/secrets/APPZ4FUN_CI_READ_TOKEN)" > "$cfg"; \
+    ( umask 077; \
+      printf '[url "https://x-access-token:%s@github.com/Appz4Fun/"]\n\tinsteadOf = https://github.com/Appz4Fun/\n' \
+          "$(cat /run/secrets/APPZ4FUN_CI_READ_TOKEN)" > "$cfg" ); \
     GIT_CONFIG_GLOBAL="$cfg" cargo build --release --locked -p nzbvfs; \
     rc=$?; rm -f "$cfg"; exit $rc
 
@@ -53,7 +53,9 @@ RUN groupadd --gid 1000 abc \
 RUN install -d -o abc -g abc -m 0755 \
         /var/lib/nzbvfs /var/cache/nzbvfs /run/nzbvfs /mnt/nzbvfs
 
-COPY --from=builder /src/target/release/nzbvfs /usr/local/bin/nzbvfs
+# The binary is set to 0755 explicitly: the runtime user is `abc`, and a
+# non-root user must be able to execute it whatever umask the build used.
+COPY --chmod=0755 --from=builder /src/target/release/nzbvfs /usr/local/bin/nzbvfs
 COPY deploy/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
