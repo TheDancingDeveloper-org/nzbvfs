@@ -25,7 +25,7 @@ repository = "https://github.com/TheDancingDeveloper-org/nzbvfs"
 [workspace.dependencies]
 # Atlas first: the Usenet, archive, parity and probe libraries are Atlas's, not
 # ours. Pinned to one commit; a feature item never moves this pin.
-atlas = { git = "https://github.com/Appz4Fun/Atlas", rev = "d162ce184642d026015ac6c024e96a70b9a4b978", default-features = false }
+atlas = { git = "https://github.com/Appz4Fun/Atlas", rev = "d162ce184642d026015ac6c024e96a70b9a4b978", default-features = false, features = ["zip"] }
 # PAR2 repair, at the revision Atlas uses. Atlas's `parity` door only wraps it.
 # Private repository: CI fetches it with the read-only Appz4Fun token that the
 # git credential rule in .github/workflows (ci.yml, image.yml) provides.
@@ -53,3 +53,12 @@ tiny_http = { path = "vendor/tiny_http" }
 # par-rs source and the old, moved URL is never fetched.
 [patch."https://github.com/xbmc4lyfe/par-rs"]
 par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "4e91c872882a2e39bb95a96b7dcfc14a6c8959fc" }
+
+# zipfast and zipview (Atlas `zip` feature) moved from xbmc4lyfe/zipfast to the
+# private Appz4Fun/zipfast. Atlas still names the old URL, so redirect it to the
+# same revision on the new repo; CI reads Appz4Fun with APPZ4FUN_CI_READ_TOKEN.
+# Used under the licensor's personal non-commercial grant (see docs/licensing.md
+# and the Section 7 exception in LICENSE). zipfast source must never be public.
+[patch."https://github.com/xbmc4lyfe/zipfast"]
+zipfast = { git = "https://github.com/Appz4Fun/zipfast", rev = "c3cc683cdf7a93b9d22ce226c1fa75075dad2013" }
+zipview = { git = "https://github.com/Appz4Fun/zipfast", rev = "c3cc683cdf7a93b9d22ce226c1fa75075dad2013" }
