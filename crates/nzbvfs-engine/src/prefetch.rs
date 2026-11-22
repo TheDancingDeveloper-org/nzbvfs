@@ -154,6 +154,10 @@ pub(crate) struct PrefetchPool {
     burst_tail: u64,
     lanes: Arc<Mutex<Vec<LaneMeta>>>,
     scaling: Arc<Mutex<ScalingTable>>,
+    /// Test only: `false` reproduces the scheduling before WI-4497 (no
+    /// per-stream cap, no share-limited window), as a baseline.
+    #[cfg(test)]
+    fair_share: bool,
 }
 
 #[derive(Default)]
@@ -170,7 +174,7 @@ pub const DEFAULT_BURST_TAIL: u64 = 1024 * 1024;
 /// Default most articles one stream keeps in flight.
 pub const DEFAULT_STREAM_INFLIGHT: usize = 128;
 /// Default floor of a sequential run's window.
-pub const DEFAULT_WINDOW_FLOOR: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_WINDOW_FLOOR: u64 = 64 * 1024 * 1024;
 /// Latency assumed before any fetch has been timed (WI-4485: ~1.3-1.8 s).
 const INITIAL_LATENCY_US: u64 = 1_500_000;
 /// The window covers this many times the bytes the reader consumes in one
@@ -192,8 +196,6 @@ fn env_u64(name: &str, default: u64) -> u64 {
 const LATENCY_WINDOW: usize = 512;
 /// Fewest samples before the base latency leaves its initial value.
 const LATENCY_MIN_SAMPLES: usize = 8;
-/// In-flight slots an unmeasured stream takes while others are busy.
-const UNMEASURED_CAP: u64 = 8;
 /// A typical encoded article, to turn slots into bytes (~750 kB on Usenet).
 pub const ARTICLE_ESTIMATE: u64 = 768 * 1024;
 
@@ -242,7 +244,16 @@ impl PrefetchPool {
             burst_tail: DEFAULT_BURST_TAIL,
             lanes: Arc::new(Mutex::new(Vec::new())),
             scaling: Arc::new(Mutex::new(ScalingTable::default())),
+            #[cfg(test)]
+            fair_share: true,
         }
+    }
+
+    /// Test only: turn the fair-share scheduling off (the pre-WI-4497 baseline).
+    #[cfg(test)]
+    pub fn without_fair_share(mut self) -> Self {
+        self.fair_share = false;
+        self
     }
 
     /// Attribute the bytes fetched since the last call (`fetched_total` is a
@@ -361,46 +372,97 @@ impl PrefetchPool {
         self.window_floor.min(self.max_window)
     }
 
-    /// One stream's in-flight cap now. Each stream's own controller value
-    /// (`ctl`, see [`Self::adjust`]) is bounded by its fair share: with N
-    /// busy streams each is guaranteed `capacity / N` slots, and may take
-    /// slots other streams' controllers leave unused. A hard floor
+    /// One stream's in-flight cap now: a weighted max-min (water-filling)
+    /// split of the budget over the busy streams. Each stream *demands* what
+    /// its buffer loop asks for (`ctl`, see [`Self::adjust`]); a stream that
+    /// demands less than its share leaves the rest to the others, so no slot
+    /// idles while a stream could use it, and a stream that demands more is
+    /// held to its share, weighted by its measured read rate. An unmeasured
+    /// stream demands everything until its rate is known. A hard floor
     /// (`min_inflight`) holds whatever the estimates say (WI-4497).
-    fn lane_cap(&self, ctl: u64) -> u64 {
-        let ctls: Vec<u64> = {
+    fn lane_cap(&self, ctl: &Arc<AtomicU64>) -> u64 {
+        #[cfg(test)]
+        if !self.fair_share {
+            return (self.stream_inflight as u64).max(1);
+        }
+        let capacity = self.capacity as u64;
+        let mut rows: Vec<(u64, u64)> = Vec::new();
+        let mut me = None;
+        {
             let lanes = self
                 .lanes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            lanes
-                .iter()
-                .filter(|l| {
-                    l.active
-                        .upgrade()
-                        .is_some_and(|a| a.load(Ordering::Relaxed))
-                })
-                .filter_map(|l| Some(l.ctl.upgrade()?.load(Ordering::Relaxed)))
-                .collect()
-        };
-        let base = (self.capacity / ctls.len().max(1)).max(1) as u64;
-        // An unmeasured stream ramps, not floods, while others are busy.
-        let eff = |c: u64| if c == 0 { base.min(UNMEASURED_CAP) } else { c };
-        let cap = if ctls.len() <= 1 {
+            for l in lanes.iter() {
+                let (Some(c), Some(r)) = (l.ctl.upgrade(), l.rate.upgrade()) else {
+                    continue;
+                };
+                let mine = Arc::ptr_eq(&c, ctl);
+                let busy = l
+                    .active
+                    .upgrade()
+                    .is_some_and(|a| a.load(Ordering::Relaxed));
+                if !busy && !mine {
+                    continue;
+                }
+                if mine {
+                    me = Some(rows.len());
+                }
+                rows.push((c.load(Ordering::Relaxed), r.load(Ordering::Relaxed)));
+            }
+        }
+        let me = me.unwrap_or_else(|| {
+            rows.push((ctl.load(Ordering::Relaxed), 0));
+            rows.len() - 1
+        });
+        let cap = if rows.len() <= 1 {
             // Alone, a stream may use the whole budget.
-            base
+            capacity
         } else {
-            let surplus: u64 = ctls.iter().map(|c| base.saturating_sub(eff(*c))).sum();
-            let mine = eff(ctl);
-            mine.min(base + surplus)
+            let measured: Vec<f64> = rows
+                .iter()
+                .filter(|(_, r)| *r > 0)
+                .map(|(_, r)| *r as f64)
+                .collect();
+            let mean = if measured.is_empty() {
+                1.0
+            } else {
+                measured.iter().sum::<f64>() / measured.len() as f64
+            };
+            // Weighted by read rate, within a factor of two of the mean so a
+            // share cannot feed on itself.
+            let weights: Vec<f64> = rows
+                .iter()
+                .map(|(_, r)| {
+                    if *r == 0 {
+                        1.0
+                    } else {
+                        (*r as f64 / mean).clamp(0.5, 2.0)
+                    }
+                })
+                .collect();
+            let demands: Vec<u64> = rows
+                .iter()
+                .map(|(c, _)| if *c == 0 { capacity } else { *c })
+                .collect();
+            weighted_fill(&demands, &weights, capacity)[me]
         };
         cap.min(self.stream_inflight as u64).max(self.min_inflight)
     }
 
+    /// Slots that refill a stream's buffer target from empty within about one
+    /// article time: the target in articles. Its floor while below target.
+    fn refill_slots(&self, rate: u64) -> u64 {
+        rate.saturating_mul(self.buffer_secs) / ARTICLE_ESTIMATE + 1
+    }
+
     /// Closed-loop demand (Little's law): steer a stream's in-flight target
     /// so the bytes fetched and not yet read stay near `buffer_secs` of its
-    /// read rate. Below the target it takes one more slot, above it one
-    /// fewer, so a slow provider ends up with more in flight by itself. The
-    /// latency estimate only seeds the first value.
+    /// read rate. Below the target the demand doubles per delivery, and never
+    /// sits under what refills the target in about one article time; above it
+    /// it gives back one slot at a time, so a slow provider ends up with more
+    /// in flight by itself. The latency estimate only seeds the first value.
+    /// What the stream is actually granted is [`Self::lane_cap`]'s business.
     fn adjust(&self, rate: u64, ready: u64, ctl: &AtomicU64) {
         if rate == 0 {
             return;
@@ -416,7 +478,7 @@ impl PrefetchPool {
         }
         let target = rate.saturating_mul(self.buffer_secs);
         if ready < target {
-            cur += 1;
+            cur = cur.saturating_mul(2).max(self.refill_slots(rate));
         } else if ready > target.saturating_add(ARTICLE_ESTIMATE) {
             cur = cur.saturating_sub(1);
         }
@@ -471,13 +533,13 @@ impl PrefetchPool {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         lanes.retain(|l| l.inflight.strong_count() > 0);
-        let rows: Vec<(StreamStat, u64)> = lanes
+        let rows: Vec<(StreamStat, Arc<AtomicU64>)> = lanes
             .iter()
             .filter_map(|l| {
                 let inflight = l.inflight.upgrade()?.load(Ordering::Relaxed);
                 let delivered = l.delivered.upgrade()?.load(Ordering::Relaxed);
                 let rate = l.rate.upgrade()?.load(Ordering::Relaxed);
-                let ctl = l.ctl.upgrade()?.load(Ordering::Relaxed);
+                let ctl = l.ctl.upgrade()?;
                 let secs = l.since.elapsed().as_secs_f64().max(0.001);
                 let stat = StreamStat {
                     in_flight: inflight,
@@ -496,7 +558,7 @@ impl PrefetchPool {
         let mut out: Vec<StreamStat> = rows
             .into_iter()
             .map(|(mut s, ctl)| {
-                s.cap = self.lane_cap(ctl);
+                s.cap = self.lane_cap(&ctl);
                 s.share = if total == 0 {
                     0.0
                 } else {
@@ -539,6 +601,35 @@ impl PrefetchPool {
             delivered,
         }
     }
+}
+
+/// Split `capacity` slots over streams that each want at most `demands[i]`,
+/// in proportion to `weights[i]` (max-min fairness): a stream wanting less
+/// than its proportional share gets what it wants and the rest is shared out
+/// again among the others. Rounds up, so no slot is left unclaimed.
+fn weighted_fill(demands: &[u64], weights: &[f64], capacity: u64) -> Vec<u64> {
+    let mut out = vec![0u64; demands.len()];
+    let mut open: Vec<usize> = (0..demands.len()).collect();
+    let mut remaining = capacity as f64;
+    while !open.is_empty() {
+        let wsum: f64 = open.iter().map(|&i| weights[i]).sum();
+        let level = remaining.max(0.0) / wsum;
+        let (done, rest): (Vec<usize>, Vec<usize>) = open
+            .iter()
+            .partition(|&&i| demands[i] as f64 <= weights[i] * level);
+        if done.is_empty() {
+            for &i in &open {
+                out[i] = (weights[i] * level).ceil() as u64;
+            }
+            break;
+        }
+        for i in done {
+            out[i] = demands[i];
+            remaining -= demands[i] as f64;
+        }
+        open = rest;
+    }
+    out
 }
 
 #[derive(Default)]
@@ -634,8 +725,8 @@ impl Lane {
         if self.pool.counters.streams.load(Ordering::Relaxed) <= 1 {
             return u64::MAX;
         }
-        let ctl = lock(&self.state).ctl.load(Ordering::Relaxed);
-        self.pool.lane_cap(ctl) * ARTICLE_ESTIMATE
+        let ctl = lock(&self.state).ctl.clone();
+        self.pool.lane_cap(&ctl) * ARTICLE_ESTIMATE
     }
 
     /// Queue `job`, starting the lane's feeder on `runtime` if it is idle.
@@ -748,9 +839,7 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
             let freed = pool.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
-            if lane_inflight.load(Ordering::Relaxed)
-                < pool.lane_cap(lane_ctl.load(Ordering::Relaxed))
-            {
+            if lane_inflight.load(Ordering::Relaxed) < pool.lane_cap(&lane_ctl) {
                 break;
             }
             // A seek that emptied the lane meanwhile ends the wait.
@@ -906,24 +995,52 @@ mod tests {
         assert!(pool.base_latency_us.load(Ordering::Relaxed) <= 60_000);
     }
 
-    /// The floor holds however many streams share the budget or whatever the
-    /// controller says; the buffer loop raises below target and lowers above.
+    /// The floor holds however many streams share the budget; the buffer loop
+    /// doubles below target, never under the refill floor, and gives back one
+    /// slot at a time above it.
     #[test]
     fn the_floor_holds_and_the_buffer_loop_steers() {
         let pool = PrefetchPool::new(16);
-        let _lanes: Vec<_> = (0..12).map(|_| pool.lane()).collect();
+        let lanes: Vec<_> = (0..12).map(|_| pool.lane()).collect();
         for l in pool.lanes.lock().unwrap().iter() {
             l.active.upgrade().unwrap().store(true, Ordering::Relaxed);
         }
-        assert!(pool.lane_cap(1) >= DEFAULT_MIN_INFLIGHT);
+        let one = Arc::new(AtomicU64::new(1));
+        assert!(pool.lane_cap(&one) >= DEFAULT_MIN_INFLIGHT);
         let ctl = AtomicU64::new(6);
         pool.adjust(1_000_000, 0, &ctl);
-        assert_eq!(ctl.load(Ordering::Relaxed), 7, "below target raises");
+        assert_eq!(
+            ctl.load(Ordering::Relaxed),
+            13,
+            "below target: refill floor"
+        );
+        pool.adjust(1_000_000, 0, &ctl);
+        assert_eq!(ctl.load(Ordering::Relaxed), 16, "up to the budget");
         pool.adjust(1_000_000, 100_000_000, &ctl);
-        assert_eq!(ctl.load(Ordering::Relaxed), 6, "above target lowers");
+        assert_eq!(ctl.load(Ordering::Relaxed), 15, "above target lowers");
         let low = AtomicU64::new(DEFAULT_MIN_INFLIGHT);
         pool.adjust(1_000_000, 100_000_000, &low);
         assert_eq!(low.load(Ordering::Relaxed), DEFAULT_MIN_INFLIGHT);
+        // The floor while below target refills the buffer in ~one article.
+        let pool = PrefetchPool::new(192);
+        let ctl = AtomicU64::new(4);
+        pool.adjust(3_000_000, 0, &ctl);
+        assert!(ctl.load(Ordering::Relaxed) >= 3_000_000 * 10 / ARTICLE_ESTIMATE);
+        drop(lanes);
+    }
+
+    /// Water-filling: a stream that wants little leaves the rest to the
+    /// others, nothing idles, and weights tilt a contended split.
+    #[test]
+    fn sharing_is_work_conserving_and_weighted() {
+        // Two want little, two want everything: the greedy two take the rest.
+        let got = weighted_fill(&[4, 4, 100, 100], &[1.0; 4], 40);
+        assert_eq!(got, [4, 4, 16, 16]);
+        assert_eq!(got.iter().sum::<u64>(), 40);
+        // Nobody over-asks: everyone gets exactly what they want.
+        assert_eq!(weighted_fill(&[3, 5], &[1.0; 2], 40), [3, 5]);
+        // Contended and weighted 2:1.
+        assert_eq!(weighted_fill(&[100, 100], &[2.0, 1.0], 30), [20, 10]);
     }
 
     /// Opening and dropping many lanes keeps the registry bounded, with no
