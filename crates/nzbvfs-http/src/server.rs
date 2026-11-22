@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,8 +32,10 @@ const ALLOW: &str = "OPTIONS, GET, HEAD, PROPFIND";
 #[derive(Clone, Debug)]
 pub struct HttpConfig {
     /// Shared secret. `Authorization: Bearer <token>` or HTTP Basic with the
-    /// token as the password (any user name). `None` makes the server
-    /// LAN-only: peers outside loopback and private ranges get `403`.
+    /// token as the password (any user name). With a token every request
+    /// needs it, whatever the peer address. `None` serves without
+    /// authentication; [`crate::start_from_env`] only allows that on a
+    /// loopback listener.
     pub token: Option<String>,
     /// Bytes read from the engine and written to the socket per step.
     pub chunk_bytes: usize,
@@ -74,7 +75,7 @@ pub async fn serve(
         let library = library.clone();
         let config = config.clone();
         tokio::spawn(async move {
-            if let Err(error) = connection(stream, peer, library, config).await {
+            if let Err(error) = connection(stream, library, config).await {
                 log::debug!("nzbvfs-http: {peer}: {error}");
             }
             drop(permit);
@@ -177,7 +178,6 @@ async fn read_request<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<Requ
 
 async fn connection(
     stream: TcpStream,
-    peer: SocketAddr,
     library: Arc<dyn Library>,
     config: Arc<HttpConfig>,
 ) -> io::Result<()> {
@@ -239,7 +239,7 @@ async fn connection(
             && !request
                 .header("connection")
                 .is_some_and(|value| value.eq_ignore_ascii_case("close"));
-        if !respond(&mut write, &request, peer, &*library, &config, keep_alive).await? {
+        if !respond(&mut write, &request, &*library, &config, keep_alive).await? {
             return Ok(());
         }
         if !keep_alive {
@@ -253,26 +253,13 @@ async fn connection(
 async fn respond<W: AsyncWrite + Unpin>(
     w: &mut W,
     request: &Request,
-    peer: SocketAddr,
     library: &dyn Library,
     config: &HttpConfig,
     keep_alive: bool,
 ) -> io::Result<bool> {
     let head_only = request.method == "HEAD";
-    match authorize(config, request, peer.ip()) {
+    match authorize(config, request) {
         Auth::Ok => {}
-        Auth::Forbidden => {
-            simple(
-                w,
-                403,
-                &[],
-                b"LAN clients only: set NZBVFS_HTTP_TOKEN",
-                head_only,
-                keep_alive,
-            )
-            .await?;
-            return Ok(keep_alive);
-        }
         Auth::Unauthorized => {
             let challenge = [(
                 "WWW-Authenticate",
@@ -357,16 +344,14 @@ impl From<io::Error> for Failure {
 enum Auth {
     Ok,
     Unauthorized,
-    Forbidden,
 }
 
-fn authorize(config: &HttpConfig, request: &Request, peer: IpAddr) -> Auth {
+/// With a token every request must present it; there is no trust in the peer
+/// address. Without one the request is served (the caller of `serve` decided
+/// that is acceptable, see `start_from_env`).
+fn authorize(config: &HttpConfig, request: &Request) -> Auth {
     let Some(token) = config.token.as_deref() else {
-        return if is_lan(peer) {
-            Auth::Ok
-        } else {
-            Auth::Forbidden
-        };
+        return Auth::Ok;
     };
     let presented = request.header("authorization").and_then(|value| {
         let (scheme, rest) = value.split_once(' ')?;
@@ -385,28 +370,6 @@ fn authorize(config: &HttpConfig, request: &Request, peer: IpAddr) -> Auth {
         Some(secret) if constant_time_eq(&secret, token.as_bytes()) => Auth::Ok,
         _ => Auth::Unauthorized,
     }
-}
-
-/// Loopback, RFC 1918, link-local, tailnet (CGNAT) and IPv6 ULA / link-local.
-pub(crate) fn is_lan(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_lan_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_lan_v4(v4);
-            }
-            let first = v6.segments()[0];
-            v6.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
-        }
-    }
-}
-
-fn is_lan_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || (o[0] == 100 && (64..128).contains(&o[1]))
 }
 
 /// Percent-decode and normalise a request path to a catalogue path.
@@ -861,34 +824,6 @@ mod tests {
         assert_eq!(r("bytes=abc"), RangeSpec::Full);
         assert_eq!(parse_range(None, 10), RangeSpec::Full);
         assert_eq!(parse_range(Some("bytes=0-0"), 0), RangeSpec::Unsatisfiable);
-    }
-
-    #[test]
-    fn lan_peers() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        for lan in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "172.16.0.1",
-            "192.168.1.9",
-            "100.64.0.1",
-            "169.254.1.1",
-            "::1",
-            "fd00::1",
-            "fe80::1",
-            "::ffff:192.168.1.5",
-        ] {
-            assert!(is_lan(ip(lan)), "{lan}");
-        }
-        for wan in [
-            "8.8.8.8",
-            "100.128.0.1",
-            "172.32.0.1",
-            "2001:db8::1",
-            "::ffff:8.8.8.8",
-        ] {
-            assert!(!is_lan(ip(wan)), "{wan}");
-        }
     }
 
     #[test]

@@ -23,7 +23,9 @@
 //!
 //! `NZBVFS_HTTP_LISTEN` (e.g. `0.0.0.0:8081`) also serves the catalogue as
 //! read-only HTTP/WebDAV for an rclone mount (WI-4500 POC, see
-//! `docs/design/http-serving.md`); `NZBVFS_HTTP_TOKEN` is its shared secret.
+//! `docs/design/http-serving.md`); `NZBVFS_HTTP_TOKEN` is its shared secret,
+//! required on every request when set. A non-loopback listen address without
+//! a token is refused at start; loopback without one serves unauthenticated.
 
 use std::env;
 use std::fs;

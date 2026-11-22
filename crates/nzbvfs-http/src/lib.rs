@@ -21,7 +21,7 @@ mod util;
 
 use std::env;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,8 +34,9 @@ use tokio::net::TcpListener;
 
 /// Read the server settings from the environment:
 ///
-/// - `NZBVFS_HTTP_TOKEN` — shared secret (bearer, or Basic password). Unset
-///   means LAN-only.
+/// - `NZBVFS_HTTP_TOKEN` — shared secret (bearer, or Basic password). When set,
+///   every request needs it. Unset or empty is allowed only on a loopback
+///   `NZBVFS_HTTP_LISTEN` (see [`start_from_env`]).
 /// - `NZBVFS_HTTP_CHUNK_KIB` — read/write step, default 1024.
 /// - `NZBVFS_HTTP_MAX_CONNECTIONS` — default 256.
 pub fn config_from_env() -> io::Result<HttpConfig> {
@@ -62,24 +63,56 @@ fn env_number(name: &str) -> io::Result<Option<u64>> {
     }
 }
 
-/// Bind `listen` and serve the catalogue in a background task, configured from
-/// the environment. Returns the bound address. The server lives as long as the
-/// runtime; a bind failure is returned, a later accept failure is logged.
-pub async fn start_from_env<S: ByteSource>(
-    catalog: Catalog,
-    engine: Arc<Engine<S>>,
-    listen: &str,
-) -> io::Result<SocketAddr> {
-    let config = config_from_env()?;
+/// Whether `ip` is a loopback address (IPv4-mapped IPv6 included).
+fn is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Bind `listen`, refusing a non-loopback address when no token is set: an
+/// address is not authentication, so an exposed listener must have one.
+async fn bind_checked(listen: &str, config: &HttpConfig) -> io::Result<TcpListener> {
     let listener = TcpListener::bind(listen).await.map_err(|error| {
         io::Error::other(format!(
             "cannot bind the HTTP/WebDAV server to {listen}: {error}"
         ))
     })?;
     let addr = listener.local_addr()?;
+    if config.token.is_none() && !is_loopback(addr.ip()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "NZBVFS_HTTP_LISTEN={listen} is not a loopback address and NZBVFS_HTTP_TOKEN is unset or empty: \
+                 refusing to serve the catalogue unauthenticated; set NZBVFS_HTTP_TOKEN, \
+                 or listen on 127.0.0.1"
+            ),
+        ));
+    }
+    Ok(listener)
+}
+
+/// Bind `listen` and serve the catalogue in a background task, configured from
+/// the environment. Returns the bound address. The server lives as long as the
+/// runtime; a bind failure is returned, a later accept failure is logged.
+///
+/// A listener on a non-loopback address needs `NZBVFS_HTTP_TOKEN`; without it
+/// this returns an error. On loopback without a token the server runs
+/// unauthenticated (logged once). With a token every request must present it.
+pub async fn start_from_env<S: ByteSource>(
+    catalog: Catalog,
+    engine: Arc<Engine<S>>,
+    listen: &str,
+) -> io::Result<SocketAddr> {
+    let config = config_from_env()?;
+    let listener = bind_checked(listen, &config).await?;
+    let addr = listener.local_addr()?;
     if config.token.is_none() {
         log::warn!(
-            "nzbvfs-http: no NZBVFS_HTTP_TOKEN: serving LAN clients only (loopback, private, tailnet)"
+            "nzbvfs-http: no NZBVFS_HTTP_TOKEN: serving unauthenticated, loopback only ({addr})"
         );
     }
     let library = Arc::new(CatalogLibrary::new(
@@ -93,4 +126,40 @@ pub async fn start_from_env<S: ByteSource>(
         }
     });
     Ok(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(token: Option<&str>) -> HttpConfig {
+        HttpConfig {
+            token: token.map(String::from),
+            ..HttpConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_non_loopback_without_a_token() {
+        for token in [None, Some("")] {
+            let config = config(token.filter(|t| !t.is_empty()));
+            let error = bind_checked("0.0.0.0:0", &config).await.unwrap_err();
+            let text = error.to_string();
+            assert!(text.contains("NZBVFS_HTTP_LISTEN"), "{text}");
+            assert!(text.contains("NZBVFS_HTTP_TOKEN"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_without_a_token_binds() {
+        let listener = bind_checked("127.0.0.1:0", &config(None)).await.unwrap();
+        assert!(listener.local_addr().unwrap().ip().is_loopback());
+    }
+
+    #[tokio::test]
+    async fn non_loopback_with_a_token_binds() {
+        bind_checked("0.0.0.0:0", &config(Some("s3cret")))
+            .await
+            .unwrap();
+    }
 }

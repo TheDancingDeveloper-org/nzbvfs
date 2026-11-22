@@ -689,3 +689,59 @@ async fn rclone_lsjson_and_cat_offset_count() {
     );
     assert_eq!(cat.stdout, data[123_456..173_456]);
 }
+
+/// Serve on 0.0.0.0 (so a non-loopback peer can connect) and return the
+/// addresses a client can reach it on: loopback, and this host's own
+/// non-loopback address when it has one.
+async fn start_any(token: Option<&str>) -> Vec<SocketAddr> {
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = HttpConfig {
+        token: token.map(String::from),
+        chunk_bytes: 16 * 1024,
+        ..HttpConfig::default()
+    };
+    tokio::spawn(serve(listener, Arc::new(Fake::new()), config));
+    let mut addrs = vec![SocketAddr::from(([127, 0, 0, 1], port))];
+    // Route lookup only: a UDP connect sends nothing.
+    if let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0")
+        && probe.connect("192.0.2.1:9").is_ok()
+        && let Ok(local) = probe.local_addr()
+        && !local.ip().is_loopback()
+        && !local.ip().is_unspecified()
+    {
+        addrs.push(SocketAddr::new(local.ip(), port));
+    }
+    addrs
+}
+
+#[tokio::test]
+async fn no_token_serves_on_loopback() {
+    let addr = start(None).await;
+    assert_eq!(
+        once(addr, "PROPFIND", "/", &[("Depth", "0")]).await.status,
+        207
+    );
+}
+
+#[tokio::test]
+async fn token_is_required_from_every_peer_address() {
+    let bearer = format!("Bearer {TOKEN}");
+    for addr in start_any(Some(TOKEN)).await {
+        let peer_kind = if addr.ip().is_loopback() {
+            "loopback"
+        } else {
+            "non-loopback"
+        };
+        let r = once(addr, "GET", BIG, &[("Range", "bytes=0-0")]).await;
+        assert_eq!(r.status, 401, "{peer_kind} {addr} without the token");
+        let r = once(
+            addr,
+            "GET",
+            BIG,
+            &[("Range", "bytes=0-0"), ("Authorization", &bearer)],
+        )
+        .await;
+        assert_eq!(r.status, 206, "{peer_kind} {addr} with the token");
+    }
+}
