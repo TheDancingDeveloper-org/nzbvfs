@@ -398,8 +398,53 @@ async fn run() -> io::Result<()> {
         .max(1),
     );
     let source = Arc::new(source);
+    // Probe cache (WI-4498): the few byte ranges a media probe reads, kept
+    // apart from the segment cache so streaming never evicts them. Metadata-
+    // sized: at most NZBVFS_PROBE_MEMBER_KIB per member (default 2 MiB) and
+    // NZBVFS_PROBE_TOTAL_MIB overall. NZBVFS_PROBE_TOTAL_MIB=0 turns it off.
+    let probe_total = env_u64("NZBVFS_PROBE_TOTAL_MIB", 4096)? * 1024 * 1024;
+    let probe_member = env_u64("NZBVFS_PROBE_MEMBER_KIB", 2048)? * 1024;
+    let probe_store = if probe_total == 0 || probe_member == 0 {
+        None
+    } else {
+        let dir = env::var_os("NZBVFS_PROBE_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                catalogue_path
+                    .parent()
+                    .map(|parent| parent.join("probe-cache"))
+            })
+            .ok_or_else(|| {
+                invalid("NZBVFS_PROBE_DIR is not set and the catalogue has no parent")
+            })?;
+        let store = nzbvfs_engine::probe::ProbeStore::open(&dir, probe_member, probe_total)
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "cannot open probe cache at {}: {error}",
+                    dir.display()
+                ))
+            })?;
+        let ready = catalogue
+            .members_with_nzo()
+            .map_or(0, |members| members.len() as u64);
+        log::info!(
+            "nzbvfs: probe cache {} holds {} members ({} MiB); bound {} KiB/member, {} MiB total; \
+             expected disk use for {ready} ready members is about {} MiB (about 1 MiB each)",
+            dir.display(),
+            store.members(),
+            store.used_bytes() / (1024 * 1024),
+            probe_member / 1024,
+            probe_total / (1024 * 1024),
+            (ready * 1024 * 1024).min(probe_total) / (1024 * 1024),
+        );
+        Some(Arc::new(store))
+    };
+    let mut engine = Engine::with_repair(source.clone(), nzbvfs_engine::DEFAULT_MAX_OPEN, repair);
+    if let Some(store) = probe_store {
+        engine = engine.with_probe_store(store);
+    }
     let engine = Arc::new(
-        Engine::with_repair(source.clone(), nzbvfs_engine::DEFAULT_MAX_OPEN, repair)
+        engine
             .with_prefetch(prefetch)
             .with_prefetch_window(prefetch_window_mib * 1024 * 1024)
             .with_streaming(
