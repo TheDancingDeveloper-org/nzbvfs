@@ -397,6 +397,9 @@ async fn run() -> io::Result<()> {
         )?
         .max(1),
     );
+    // The WI-4497 fair-share scheduler is off unless NZBVFS_FAIR_SHARE is on:
+    // off is the pre-WI-4497 scheduling (per-stream cap only).
+    let fair_share = env_flag("NZBVFS_FAIR_SHARE", false)?;
     let source = Arc::new(source);
     // Probe cache (WI-4498): the few byte ranges a media probe reads, kept
     // apart from the segment cache so streaming never evicts them. Metadata-
@@ -447,6 +450,7 @@ async fn run() -> io::Result<()> {
         engine
             .with_prefetch(prefetch)
             .with_prefetch_window(prefetch_window_mib * 1024 * 1024)
+            .with_fair_share(fair_share)
             .with_streaming(
                 env_u32("NZBVFS_STREAM_INFLIGHT", 128)?.max(1) as usize,
                 u64::from(env_u32("NZBVFS_STREAM_WINDOW_FLOOR_MIB", 64)?) * 1024 * 1024,
@@ -465,6 +469,15 @@ async fn run() -> io::Result<()> {
         });
     }
     log::info!("nzbvfs: prefetch concurrency {prefetch}, max window {prefetch_window_mib} MiB");
+    log::info!(
+        "nzbvfs: stream scheduling {} (NZBVFS_FAIR_SHARE={})",
+        if fair_share {
+            "fair share (WI-4497)"
+        } else {
+            "legacy per-stream cap"
+        },
+        fair_share as u8,
+    );
 
     // Off unless NZBVFS_AUDIT=1. Its checks never use the prefetch budget.
     if env::var("NZBVFS_AUDIT").as_deref() == Ok("1") {
@@ -645,6 +658,26 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
+/// A boolean env var: 1/true/on/yes or 0/false/off/no (any case); unset is `default`.
+fn env_flag(name: &str, default: bool) -> io::Result<bool> {
+    match env::var(name) {
+        Ok(value) => parse_flag(&value).ok_or_else(|| {
+            invalid(format!(
+                "{name}: expected 1/0, true/false, on/off or yes/no"
+            ))
+        }),
+        Err(_) => Ok(default),
+    }
+}
+
+fn parse_flag(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" | "" => Some(false),
+        _ => None,
+    }
+}
+
 fn env_u32(name: &str, default: u32) -> io::Result<u32> {
     match env::var(name) {
         Ok(value) => value
@@ -676,5 +709,21 @@ mod nntp_client_tests {
         assert_eq!(NntpClient::parse(" A4F ").unwrap(), NntpClient::A4f);
         assert_eq!(NntpClient::parse("NZB-NNTP").unwrap(), NntpClient::NzbNntp);
         assert!(NntpClient::parse("bogus").is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_flag;
+
+    #[test]
+    fn fair_share_flag_parses() {
+        for on in ["1", "true", "ON", " yes "] {
+            assert_eq!(parse_flag(on), Some(true), "{on}");
+        }
+        for off in ["0", "false", "off", "No", ""] {
+            assert_eq!(parse_flag(off), Some(false), "{off}");
+        }
+        assert_eq!(parse_flag("maybe"), None);
     }
 }
