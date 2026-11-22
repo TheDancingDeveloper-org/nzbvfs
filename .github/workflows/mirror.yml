@@ -1,0 +1,62 @@
+name: mirror
+
+# Keeps the read-only mirror Appz4Fun/nzbvfs in step with this canonical
+# repository. Runs after each push to main and each v* tag, so a merge shows
+# up on the mirror within minutes. The mirror's main is force-pushed: it only
+# ever tracks canonical main and is never edited by hand.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: mirror
+    if: github.repository == 'TheDancingDeveloper-org/nzbvfs'
+    runs-on: [self-hosted]
+    timeout-minutes: 10
+    steps:
+      - name: Check out full history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The token is only ever read from the environment. It reaches git as a
+      # basic-auth header through `git -c`, never through the remote URL, and
+      # no step echoes it (set +x keeps shell tracing off).
+      - name: Push main and tags to the mirror
+        env:
+          MIRROR_TOKEN: ${{ secrets.APPZ4FUN_CI_WRITE_TOKEN }}
+          MIRROR_URL: https://github.com/Appz4Fun/nzbvfs.git
+        run: |
+          set +x
+          set -euo pipefail
+          if [ -z "${MIRROR_TOKEN:-}" ]; then
+            echo "APPZ4FUN_CI_WRITE_TOKEN is not set; cannot mirror." >&2
+            exit 1
+          fi
+          auth=$(printf 'x-access-token:%s' "$MIRROR_TOKEN" | base64 -w0)
+          unset MIRROR_TOKEN
+
+          git_mirror() {
+            git -c "http.https://github.com/Appz4Fun/nzbvfs.git.extraheader=AUTHORIZATION: basic ${auth}" "$@"
+          }
+
+          # main is forced: the mirror must track canonical exactly.
+          git_mirror push --force "$MIRROR_URL" "HEAD:refs/heads/main"
+
+          # Tags are never rewritten; a plain push adds new v* tags only.
+          mapfile -t tags < <(git for-each-ref --format='%(refname)' 'refs/tags/v*')
+          if [ "${#tags[@]}" -gt 0 ]; then
+            git_mirror push "$MIRROR_URL" "${tags[@]}"
+          fi
+          echo "Mirrored main and ${#tags[@]} v* tag(s) to Appz4Fun/nzbvfs."
