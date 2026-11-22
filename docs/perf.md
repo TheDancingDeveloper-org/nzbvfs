@@ -413,3 +413,42 @@ Node B acceptance (oversight, to fill in):
 | open-to-first-byte p95 | < 2 s | |
 | amplification (fetched / delivered) | < 1.5x | |
 | knee (in-flight where fetch rate flattens) | | |
+
+## WI-4497: fair share of fetch slots and less over-fetch
+
+Evidence (WI-4496 A/B): 12 cold readers got 0.6–2.2 MiB/s for the slowest
+stream and fetched about 2× the bytes they delivered (amp 1.85–2.43).
+
+Where the 2× came from (12 readers × 32 MiB, fake source, 1 s per article,
+24 MB/s shared wire; test `twelve_readers_share_fairly_and_over_fetch_little`):
+
+- Articles in flight when a stream ends: the window floor was 64 MiB and every
+  stream held its whole 1/N share of slots (16 of 192) however slowly it read.
+  Fetches queue on the saturated provider, so the extra slots added latency,
+  not rate, and were all abandoned at close. This was the bulk of it.
+- The 4 MiB tail burst per open (12% at 32 MiB per stream).
+- Seek waste and duplicate fetches did not show up (`wasted_seek_bytes` 0;
+  the source is single-flight).
+
+Changes:
+
+- A stream's in-flight cap is its 1/N share (`capacity / N`) at most. Once its
+  average read rate is known (from the first article's arrival, so the round
+  trip is not counted), the cap is the slots that rate keeps busy at the
+  *unloaded* article latency (low end of recent samples, not the queued
+  average), 1.125× plus one. A stream that needs more than 1/N may take slots
+  the other streams' rates leave unneeded, so a 2160p stream gets more than a
+  1080p one but never starves it. An unmeasured stream takes at most 8 slots
+  while others are busy; a lone stream still uses everything.
+- The readahead window is bounded by the same share (cap × ~768 KiB, never
+  below 4 MiB) when several streams are active.
+- Defaults: window floor 64 → 16 MiB (`NZBVFS_STREAM_WINDOW_FLOOR_MIB`), tail
+  burst 4 → 1 MiB (`NZBVFS_BURST_TAIL_MIB`), window safety factor 3 → 2.
+- Metrics: `nzbvfs_prefetch_wasted_by_cause_bytes_total{cause=seek|close|burst}`,
+  `nzbvfs_stream_cap{rank}`, `nzbvfs_stream_share{rank}` beside the existing
+  per-stream delivered rate.
+
+Result in the fake-source test: slowest stream ≥ 0.7× the mean, amp ≤ 1.3.
+Not yet measured on Node B (`nzbvfs-bench-ab12.sh nzb-nntp proxy 1 120`).
+Related: WI-4445 (fetch failures at 12 streams) is not addressed here beyond
+lower in-flight load per stream; the failure causes are not investigated.
