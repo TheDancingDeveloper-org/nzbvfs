@@ -136,17 +136,6 @@ struct OpenHandle<S: ByteSource> {
     fingerprint: u64,
 }
 
-/// The release a catalogue row belongs to, named as SAB shows it: the
-/// directory above the member file (`release=` in the log lines).
-fn release_name_of(path: &str) -> String {
-    std::path::Path::new(path)
-        .parent()
-        .and_then(|dir| dir.file_name())
-        .and_then(|name| name.to_str())
-        .unwrap_or("download")
-        .to_string()
-}
-
 /// Whether a read ended because an article is gone from every server. Such a
 /// read marks the member suspect for the auditor (WI-4450).
 fn is_missing_article(error: &ReadError) -> bool {
@@ -505,7 +494,7 @@ impl<S: ByteSource> Inner<S> {
                 log::debug!(
                     "nzbvfs: open title_id={} release={}: stored layout is unreadable: {error}",
                     row.id,
-                    release_name_of(&row.path)
+                    row.release()
                 );
                 libc::EIO
             })?
@@ -522,17 +511,12 @@ impl<S: ByteSource> Inner<S> {
         };
         let release = self
             .engine
-            .reopen_named(
-                &release_id,
-                &release_name_of(&row.path),
-                layout,
-                password.as_deref(),
-            )
+            .reopen_named(&release_id, &row.release(), layout, password.as_deref())
             .map_err(|error| {
                 log::debug!(
                     "nzbvfs: open title_id={} release={}: reopen failed: {error}",
                     row.id,
-                    release_name_of(&row.path)
+                    row.release()
                 );
                 libc::EIO
             })?;
@@ -542,7 +526,7 @@ impl<S: ByteSource> Inner<S> {
             member,
             release_id,
             member_id: row.id,
-            release_name: release_name_of(&row.path),
+            release_name: row.release(),
             size: row.size,
             mtime: row.mtime,
             fingerprint: fingerprint_of(&row),
@@ -1616,6 +1600,41 @@ mod tests {
         assert_eq!(flags & keep, keep, "and the next open keeps it again");
     }
 
+    /// WI-4486: a season pack's member sits under `Season 1/`, but the
+    /// `release=` the log lines carry is the release's SAB name, not that folder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn season_pack_member_reports_the_release_name_not_its_folder() {
+        use nzbvfs_article::{AtlasArticleSource, SourceConfig};
+        let catalog = Catalog::open_in_memory().unwrap();
+        catalog.mkdir("/complete", 1_700_000_000).unwrap();
+        let path = "/complete/Show.S01.Pack/Season 1/ep1.mkv";
+        let id = catalog
+            .insert(
+                &nzbvfs_catalog::NewMember::new(path, b"<nzb/>".to_vec(), 0, 100, 1_700_000_001)
+                    .with_sab_nzo_id("7".to_string())
+                    .with_release_name("Show.S01.Pack"),
+            )
+            .unwrap();
+        catalog
+            .mark_ready(id, &plain_layout(100), 1_700_000_001)
+            .unwrap();
+
+        let source = Arc::new(AtlasArticleSource::with_config(
+            &[],
+            SourceConfig::default(),
+        ));
+        let engine = Arc::new(Engine::with_default_capacity(source));
+        let mount_dir = tempfile::tempdir().unwrap();
+        let fs = FuseFs::new(
+            catalog.clone(),
+            engine,
+            MountConfig::new(mount_dir.path()),
+            tokio::runtime::Handle::current(),
+        );
+        let handle = fs.inner.open_member(path).unwrap();
+        assert_eq!(handle.release_name, "Show.S01.Pack");
+    }
+
     #[test]
     fn fingerprint_changes_with_id_size_mtime_and_layout() {
         let row = nzbvfs_catalog::Member {
@@ -1630,6 +1649,7 @@ mod tests {
             sab_nzo_id: None,
             category: None,
             error: None,
+            release_name: None,
         };
         let base = fingerprint_of(&row);
         for changed in [

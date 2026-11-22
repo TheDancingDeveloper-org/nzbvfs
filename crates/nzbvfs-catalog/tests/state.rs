@@ -227,6 +227,7 @@ fn publish_release_moves_every_member_at_once() {
                 nzo_id: "1",
                 nzb_blob: b"nzb",
                 category: "tv",
+                release_name: "rel",
             },
             &paths,
             &layout,
@@ -269,6 +270,7 @@ fn a_failed_publish_rolls_the_whole_release_back() {
                 nzo_id: "1",
                 nzb_blob: b"nzb",
                 category: "tv",
+                release_name: "rel",
             },
             &paths,
             &layout,
@@ -283,4 +285,44 @@ fn a_failed_publish_rolls_the_whole_release_back() {
     assert!(row.layout_json.is_none());
     assert_eq!(catalog.members_for_nzo("1").unwrap().len(), 1);
     assert!(catalog.member("/tv/rel/member0.mkv").unwrap().is_none());
+}
+
+/// WI-4486: a season pack keeps its files under `Season 1/`, so the directory a
+/// member sits in is not the release. The stored release name is.
+#[test]
+fn season_pack_members_keep_the_release_name() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let id = catalog
+        .insert(
+            &NewMember::new("/tv/Show.S01.Pack/.nzo-7", b"nzb".to_vec(), 0, 0, 100)
+                .with_sab_nzo_id("7".to_string())
+                .with_category("tv".to_string())
+                .with_release_name("Show.S01.Pack"),
+        )
+        .unwrap();
+    let layout = release_layout(&[10, 20]);
+    let paths = vec![
+        "/tv/Show.S01.Pack/Season 1/ep1.mkv".to_string(),
+        "/tv/Show.S01.Pack/Season 1/ep2.mkv".to_string(),
+    ];
+    catalog
+        .publish_release(
+            id,
+            nzbvfs_catalog::ReleaseOrigin {
+                nzo_id: "7",
+                nzb_blob: b"nzb",
+                category: "tv",
+                release_name: "Show.S01.Pack",
+            },
+            &paths,
+            &layout,
+            200,
+        )
+        .unwrap();
+
+    for path in &paths {
+        let member = catalog.member(path).unwrap().unwrap();
+        assert_eq!(member.release_name.as_deref(), Some("Show.S01.Pack"));
+        assert_eq!(member.release(), "Show.S01.Pack", "{path}");
+    }
 }

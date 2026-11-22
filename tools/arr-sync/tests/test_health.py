@@ -86,3 +86,26 @@ def test_invalid_json_is_a_health_error() -> None:
     config = NzbvfsConfig(base_url="http://nzbvfs.test:8080", api_key="k")
     with pytest.raises(HealthError, match="invalid JSON"):
         NzbvfsHealthClient(config, transport=stub, timeout=5).snapshot()
+
+
+def test_published_release_name_is_read_and_optional() -> None:
+    """WI-4486: nzbvfs publishes the release's SAB name; older payloads omit it."""
+    season_pack = "/mnt/nzbvfs/tv/Show.S01.Pack/Season 1/ep1.mkv"
+    members = [
+        {
+            "path": season_pack,
+            "release": "Show.S01.Pack",
+            "state": "unplayable",
+            "confirmed": True,
+            "checked_at": "2026-11-20T10:00:00Z",
+        },
+        {
+            "path": "/mnt/nzbvfs/tv/Old/ep1.mkv",
+            "state": "healthy",
+            "confirmed": False,
+            "checked_at": "2026-11-20T10:00:00Z",
+        },
+    ]
+    snapshot = _client(members).snapshot()
+    assert snapshot.get(season_pack).release == "Show.S01.Pack"
+    assert snapshot.get("/mnt/nzbvfs/tv/Old/ep1.mkv").release is None

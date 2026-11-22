@@ -757,7 +757,8 @@ impl<S: ByteSource + 'static> SabService<S> {
 
         let row = NewMember::new(path, nzb_bytes.clone(), 0, nzb.total_bytes(), now)
             .with_sab_nzo_id(nzo_id.clone())
-            .with_category(category.name.clone());
+            .with_category(category.name.clone())
+            .with_release_name(release.clone());
         let row_id = self
             .inner
             .catalog
@@ -884,6 +885,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                     nzo_id,
                     nzb_blob: nzb_bytes,
                     category,
+                    release_name: row.release_name.as_deref().unwrap_or_default(),
                 },
                 &paths,
                 layout,
@@ -1024,9 +1026,10 @@ impl<S: ByteSource + 'static> SabService<S> {
         let mount = self.inner.config.mount_path.display().to_string();
         let members: Vec<Value> = rows
             .iter()
-            .map(|(path, health)| {
+            .map(|(path, release, health)| {
                 json!({
                     "path": join_path(&mount, &[path.trim_start_matches('/')]),
+                    "release": release,
                     "state": health.state.as_str(),
                     "confirmed": health.state == HealthState::Unplayable,
                     "checked_at": health.checked_at.map(iso8601),
@@ -1164,6 +1167,18 @@ impl<S: ByteSource + 'static> SabService<S> {
     /// The release name and its storage directory. Both come from the stored
     /// path, so they follow a rename Sonarr makes after the download completes.
     fn release_of(&self, row: &Member) -> (String, String) {
+        let (name, dir) = self.release_dir_of(row);
+        // The stored name is the one SAB chose at intake. A path can change
+        // under it (a season pack keeps files in a subfolder; an import
+        // renames), so the path is only the fallback for rows without it.
+        match row.release_name.as_deref().filter(|name| !name.is_empty()) {
+            Some(stored) => (stored.to_string(), dir),
+            None => (name, dir),
+        }
+    }
+
+    /// The path-derived release name and its storage directory.
+    fn release_dir_of(&self, row: &Member) -> (String, String) {
         let category = self.inner.config.category(row.category.as_deref());
         let catalog_base = join_path(&self.inner.config.catalog_complete_dir(), &[&category.dir]);
         let absolute_base = join_path(&self.inner.config.complete_dir, &[&category.dir]);
