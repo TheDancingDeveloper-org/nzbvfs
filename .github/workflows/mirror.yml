@@ -50,11 +50,13 @@ jobs:
           echo "::add-mask::$auth"
 
           # The header is passed only through the environment of each push.
+          # Shell prefix assignments, not `env`: `env` is a separate program
+          # and would put the credential in its own argv (/proc/<pid>/cmdline).
           git_mirror() {
-            env GIT_CONFIG_COUNT=1 \
-              GIT_CONFIG_KEY_0="http.https://github.com/Appz4Fun/nzbvfs.git.extraheader" \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
-              git "$@"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/Appz4Fun/nzbvfs.git.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git "$@"
           }
 
           # The mirror's main is set to canonical main exactly. Pushing the
