@@ -316,9 +316,9 @@ nzbvfs (`nzbvfs-sab`, `nzbvfs-engine`, `nzbvfs-fuse`):
 |---|---|---|
 | `nzbvfs: intake title_id=<n> release=<name>` | info | one per NZB accepted |
 | `nzbvfs: audit verdict title_id=<n> release=<name> state=<state>` | info | only when the audited state changes |
-| `nzbvfs: repair attempt release=<name> volume=<par2 volume> segment=<n>` | info | one per repair started |
-| `nzbvfs: repair outcome release=<name> volume=<par2 volume> segment=<n> outcome=repaired blocks=<n>` | info | one per repair that succeeds |
-| `nzbvfs: repair outcome ... outcome=failed reason=<debug>` | info | one per repair that fails |
+| `nzbvfs: repair attempt release=<name> volume=<par2 volume> segment=<n>` | debug | one per repair started; a re-read of a damaged title repeats it |
+| `nzbvfs: repair outcome release=<name> volume=<par2 volume> segment=<n> outcome=repaired blocks=<n>` | info | once per (volume, segment) per release session; later repairs of the same segment log at debug |
+| `nzbvfs: repair outcome ... outcome=failed reason=<debug>` | debug | one per repair that fails; a re-read of a damaged title repeats it |
 | `nzbvfs: open title_id=<n> release=<name>: ...` and `nzbvfs: read title_id=<n> release=<name> offset=... len=...` | debug/warn | FUSE open, read, slow read and failed read |
 
 `state` is one of `unchecked`, `healthy`, `degraded`, `suspect`, `unplayable`.
