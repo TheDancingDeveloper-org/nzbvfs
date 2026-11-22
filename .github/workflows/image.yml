@@ -190,3 +190,66 @@ jobs:
           set -euo pipefail
           docker push "${{ steps.name.outputs.image }}:sha-${{ github.sha }}"
           docker push "${{ steps.name.outputs.image }}:main"
+
+  nntp-proxy:
+    # Third-party NNTP proxy (xbmc4lyfe/nntp-proxy), built from its own
+    # Dockerfile at a pinned commit. Public source, so no secret is needed.
+    # The commit is the image tag; bump it here, never in a :main tag.
+    name: nntp-proxy
+    runs-on: [self-hosted, docker, publish]
+    timeout-minutes: 60
+    env:
+      UPSTREAM_REPO: xbmc4lyfe/nntp-proxy
+      UPSTREAM_REF: e19d097fd12de9a8e6c2a7226c09807113fb8267
+    steps:
+      - name: Checkout upstream nntp-proxy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_REF }}
+          path: nntp-proxy
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Image name
+        id: name
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          owner=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "image=ghcr.io/$owner/nntp-proxy" >> "$GITHUB_OUTPUT"
+          echo "short=${UPSTREAM_REF:0:7}" >> "$GITHUB_OUTPUT"
+          echo "sha12=${UPSTREAM_REF:0:12}" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: nntp-proxy
+          file: nntp-proxy/Dockerfile
+          push: false
+          load: true
+          tags: |
+            ${{ steps.name.outputs.image }}:${{ steps.name.outputs.short }}
+            ${{ steps.name.outputs.image }}:sha-${{ steps.name.outputs.sha12 }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ env.UPSTREAM_REPO }}
+            org.opencontainers.image.revision=${{ env.UPSTREAM_REF }}
+          provenance: mode=min
+      - name: Smoke test nntp-proxy binary
+        # Runs as the image's runtime UID (1000, the nntp-proxy user in the
+        # upstream Dockerfile). --version is handled by clap before any config
+        # is read, so it exits 0 only if the binary starts.
+        run: |
+          set -euo pipefail
+          img="${{ steps.name.outputs.image }}:${{ steps.name.outputs.short }}"
+          docker run --rm --user 1000:1000 "$img" --version
+      - name: Push nntp-proxy image
+        run: |
+          set -euo pipefail
+          docker push "${{ steps.name.outputs.image }}:${{ steps.name.outputs.short }}"
+          docker push "${{ steps.name.outputs.image }}:sha-${{ steps.name.outputs.sha12 }}"

@@ -167,7 +167,10 @@ concurrently, up to 64 at once, and do not use this budget.
 image's runtime user before anything is pushed: `nzbvfs` must run as `abc`
 (`--reset-audit-breaker` exits 0), `arr-sync` must answer `--version` as 65532,
 and `nzbvfs-bench` must answer `--help` as 1000. A failed smoke test fails the
-job and nothing reaches GHCR.
+job and nothing reaches GHCR. The `nntp-proxy` job builds the third-party
+xbmc4lyfe/nntp-proxy at its pinned commit (`UPSTREAM_REF` in `image.yml`), must
+answer `--version` as 1000, and pushes `nntp-proxy:<short commit>` and
+`nntp-proxy:sha-<12-char commit>`.
 
 An ops pin to a new `sha-<commit>` is made only after that smoke test has
 passed for the commit. A tag that exists on GHCR is not proof the image starts;
