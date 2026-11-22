@@ -42,9 +42,8 @@ fn segment(len: usize) -> Decoded {
 #[tokio::test(flavor = "current_thread")]
 async fn a_disk_cache_read_does_not_hold_the_runtime_thread() {
     let tmp = tempfile::tempdir().unwrap();
-    let cache = Arc::new(
-        SegmentCache::open(CacheConfig::new(tmp.path().join("cache"), 16 << 20)).unwrap(),
-    );
+    let cache =
+        Arc::new(SegmentCache::open(CacheConfig::new(tmp.path().join("cache"), 16 << 20)).unwrap());
     let id = MessageId::new("blocking@cache.test");
     cache.put(&id, &segment(512 * 1024)).unwrap();
 
@@ -89,9 +88,8 @@ async fn a_miss_writes_through_on_a_single_thread_runtime() {
     }
 
     let tmp = tempfile::tempdir().unwrap();
-    let cache = Arc::new(
-        SegmentCache::open(CacheConfig::new(tmp.path().join("cache"), 16 << 20)).unwrap(),
-    );
+    let cache =
+        Arc::new(SegmentCache::open(CacheConfig::new(tmp.path().join("cache"), 16 << 20)).unwrap());
     let id = MessageId::new("writethrough@cache.test");
     let fetcher = Fetcher::new(OneSegment, cache.clone());
 
