@@ -97,6 +97,7 @@ struct LaneMeta {
     inflight: std::sync::Weak<AtomicU64>,
     delivered: std::sync::Weak<AtomicU64>,
     rate: std::sync::Weak<AtomicU64>,
+    ctl: std::sync::Weak<AtomicU64>,
     active: std::sync::Weak<AtomicBool>,
     since: std::time::Instant,
 }
@@ -136,6 +137,16 @@ pub(crate) struct PrefetchPool {
     /// behind other fetches inflates `latency_us`; slots are sized on this one,
     /// so a saturated provider is not asked for more in flight (WI-4497).
     base_latency_us: Arc<AtomicU64>,
+    /// The last `LATENCY_WINDOW` timed samples, from which `base_latency_us`
+    /// is taken as a low percentile: a few fast samples (a joined fetch, a
+    /// proxy cache hit) cannot pull it down, and old ones expire.
+    recent_us: Arc<Mutex<std::collections::VecDeque<u64>>>,
+    /// Hard floor of in-flight articles per active stream
+    /// (`NZBVFS_STREAM_MIN_INFLIGHT`); no estimate can push a stream below it.
+    min_inflight: u64,
+    /// Seconds of a stream's read rate its buffer ahead is steered to hold
+    /// (`NZBVFS_STREAM_BUFFER_SECS`).
+    buffer_secs: u64,
     /// Signalled whenever a background fetch ends, for the per-stream cap.
     freed: Arc<Notify>,
     /// Open-time burst sizes in bytes: head and tail of a volume.
@@ -165,6 +176,22 @@ const INITIAL_LATENCY_US: u64 = 1_500_000;
 /// The window covers this many times the bytes the reader consumes in one
 /// article latency.
 const WINDOW_SAFETY: u64 = 2;
+/// Default hard floor of in-flight articles per active stream.
+pub const DEFAULT_MIN_INFLIGHT: u64 = 4;
+/// Default seconds of read rate a stream's buffer ahead is steered to hold.
+pub const DEFAULT_BUFFER_SECS: u64 = 10;
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+/// Samples kept for the base latency estimate.
+const LATENCY_WINDOW: usize = 512;
+/// Fewest samples before the base latency leaves its initial value.
+const LATENCY_MIN_SAMPLES: usize = 8;
 /// In-flight slots an unmeasured stream takes while others are busy.
 const UNMEASURED_CAP: u64 = 8;
 /// A typical encoded article, to turn slots into bytes (~750 kB on Usenet).
@@ -207,6 +234,9 @@ impl PrefetchPool {
             window_floor: DEFAULT_WINDOW_FLOOR,
             latency_us: Arc::new(AtomicU64::new(INITIAL_LATENCY_US)),
             base_latency_us: Arc::new(AtomicU64::new(INITIAL_LATENCY_US)),
+            recent_us: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            min_inflight: env_u64("NZBVFS_STREAM_MIN_INFLIGHT", DEFAULT_MIN_INFLIGHT).max(1),
+            buffer_secs: env_u64("NZBVFS_STREAM_BUFFER_SECS", DEFAULT_BUFFER_SECS).max(1),
             freed: Arc::new(Notify::new()),
             burst_head: DEFAULT_BURST_HEAD,
             burst_tail: DEFAULT_BURST_TAIL,
@@ -292,13 +322,28 @@ impl PrefetchPool {
         }
         let old = self.latency_us.load(Ordering::Relaxed);
         self.latency_us.store((old * 7 + us) / 8, Ordering::Relaxed);
-        // Fall to a faster sample at once; drift up very slowly (1/256) otherwise.
-        let base = self.base_latency_us.load(Ordering::Relaxed);
-        let base = if us < base {
-            us
-        } else {
-            base + (us - base) / 256
-        };
+        // The base is the fastest sample of a sliding window that is not an
+        // outlier far below the typical one: a single-flight join or a proxy
+        // cache hit (which the source does not flag) is under an eighth of
+        // the median and is skipped, while queueing only raises samples. Old
+        // samples expire, so it follows a genuine change within
+        // `LATENCY_WINDOW` fetches.
+        let mut recent = self
+            .recent_us
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if recent.len() == LATENCY_WINDOW {
+            recent.pop_front();
+        }
+        recent.push_back(us);
+        if recent.len() < LATENCY_MIN_SAMPLES {
+            return;
+        }
+        let mut sorted: Vec<u64> = recent.iter().copied().collect();
+        drop(recent);
+        sorted.sort_unstable();
+        let floor = sorted[sorted.len() / 2] / 8;
+        let base = sorted.iter().copied().find(|v| *v >= floor).unwrap_or(us);
         self.base_latency_us.store(base, Ordering::Relaxed);
     }
 
@@ -316,13 +361,13 @@ impl PrefetchPool {
         self.window_floor.min(self.max_window)
     }
 
-    /// One stream's in-flight cap now. With N busy streams each is
-    /// guaranteed `capacity / N` slots. A stream whose measured read rate
-    /// needs more (rate x latency, in articles) may take slots the other
-    /// streams' rates leave unneeded, never more than it needs, so a 2160p
-    /// stream gets more than a 1080p one but never starves it (WI-4497).
-    fn lane_cap(&self, my_rate: u64) -> u64 {
-        let rates: Vec<u64> = {
+    /// One stream's in-flight cap now. Each stream's own controller value
+    /// (`ctl`, see [`Self::adjust`]) is bounded by its fair share: with N
+    /// busy streams each is guaranteed `capacity / N` slots, and may take
+    /// slots other streams' controllers leave unused. A hard floor
+    /// (`min_inflight`) holds whatever the estimates say (WI-4497).
+    fn lane_cap(&self, ctl: u64) -> u64 {
+        let ctls: Vec<u64> = {
             let lanes = self
                 .lanes
                 .lock()
@@ -334,35 +379,48 @@ impl PrefetchPool {
                         .upgrade()
                         .is_some_and(|a| a.load(Ordering::Relaxed))
                 })
-                .filter_map(|l| Some(l.rate.upgrade()?.load(Ordering::Relaxed)))
+                .filter_map(|l| Some(l.ctl.upgrade()?.load(Ordering::Relaxed)))
                 .collect()
         };
-        let base = (self.capacity / rates.len().max(1)).max(1) as u64;
-        let latency = self.base_latency_us.load(Ordering::Relaxed);
-        // Slots a stream reading at `rate` keeps busy: 1.125 latencies of
-        // data. Slots beyond that add nothing a reader can use, and are
-        // fetched only to be abandoned when the stream ends; a stream limited
-        // by its own cap measures a low rate, so demand grows ~1.1x a round
-        // until the reader, not the cap, is the limit.
-        let demand = |rate: u64| -> u64 {
-            if rate == 0 {
-                return base;
-            }
-            let bytes = rate as u128 * latency as u128 * 9 / 8 / 1_000_000;
-            (bytes / ARTICLE_ESTIMATE as u128) as u64 + 1
-        };
-        let surplus: u64 = rates.iter().map(|r| base.saturating_sub(demand(*r))).sum();
-        let mine = demand(my_rate);
-        let cap = if rates.len() <= 1 {
+        let base = (self.capacity / ctls.len().max(1)).max(1) as u64;
+        // An unmeasured stream ramps, not floods, while others are busy.
+        let eff = |c: u64| if c == 0 { base.min(UNMEASURED_CAP) } else { c };
+        let cap = if ctls.len() <= 1 {
             // Alone, a stream may use the whole budget.
             base
-        } else if my_rate == 0 {
-            // Unmeasured: ramp, don't flood, while other streams are busy.
-            base.min(UNMEASURED_CAP)
         } else {
-            mine.min(base + mine.saturating_sub(base).min(surplus))
+            let surplus: u64 = ctls.iter().map(|c| base.saturating_sub(eff(*c))).sum();
+            let mine = eff(ctl);
+            mine.min(base + surplus)
         };
-        cap.min(self.stream_inflight as u64).max(1)
+        cap.min(self.stream_inflight as u64).max(self.min_inflight)
+    }
+
+    /// Closed-loop demand (Little's law): steer a stream's in-flight target
+    /// so the bytes fetched and not yet read stay near `buffer_secs` of its
+    /// read rate. Below the target it takes one more slot, above it one
+    /// fewer, so a slow provider ends up with more in flight by itself. The
+    /// latency estimate only seeds the first value.
+    fn adjust(&self, rate: u64, ready: u64, ctl: &AtomicU64) {
+        if rate == 0 {
+            return;
+        }
+        let ceiling = (self.capacity as u64).max(self.min_inflight);
+        let mut cur = ctl.load(Ordering::Relaxed);
+        if cur == 0 {
+            let hint = rate as u128 * self.base_latency_us.load(Ordering::Relaxed) as u128 * 9
+                / 8
+                / 1_000_000
+                / ARTICLE_ESTIMATE as u128;
+            cur = (hint as u64 + 1).clamp(self.min_inflight, ceiling);
+        }
+        let target = rate.saturating_mul(self.buffer_secs);
+        if ready < target {
+            cur += 1;
+        } else if ready > target.saturating_add(ARTICLE_ESTIMATE) {
+            cur = cur.saturating_sub(1);
+        }
+        ctl.store(cur.clamp(self.min_inflight, ceiling), Ordering::Relaxed);
     }
 
     /// Set the readahead window ceiling, in bytes (at least one MiB).
@@ -419,6 +477,7 @@ impl PrefetchPool {
                 let inflight = l.inflight.upgrade()?.load(Ordering::Relaxed);
                 let delivered = l.delivered.upgrade()?.load(Ordering::Relaxed);
                 let rate = l.rate.upgrade()?.load(Ordering::Relaxed);
+                let ctl = l.ctl.upgrade()?.load(Ordering::Relaxed);
                 let secs = l.since.elapsed().as_secs_f64().max(0.001);
                 let stat = StreamStat {
                     in_flight: inflight,
@@ -428,7 +487,7 @@ impl PrefetchPool {
                     cap: 0,
                     share: 0.0,
                 };
-                Some((stat, rate))
+                Some((stat, ctl))
             })
             .filter(|(s, _)| s.in_flight > 0 || s.delivered_bytes > 0)
             .collect();
@@ -436,8 +495,8 @@ impl PrefetchPool {
         let total: u64 = rows.iter().map(|(s, _)| s.delivered_bps).sum();
         let mut out: Vec<StreamStat> = rows
             .into_iter()
-            .map(|(mut s, rate)| {
-                s.cap = self.lane_cap(rate);
+            .map(|(mut s, ctl)| {
+                s.cap = self.lane_cap(ctl);
                 s.share = if total == 0 {
                     0.0
                 } else {
@@ -457,6 +516,7 @@ impl PrefetchPool {
         let delivered = Arc::new(AtomicU64::new(0));
         let rate = state.rate.clone();
         let active = state.active.clone();
+        let ctl = state.ctl.clone();
         let mut lanes = self
             .lanes
             .lock()
@@ -468,6 +528,7 @@ impl PrefetchPool {
             inflight: Arc::downgrade(&state.inflight),
             delivered: Arc::downgrade(&delivered),
             rate: Arc::downgrade(&rate),
+            ctl: Arc::downgrade(&ctl),
             active: Arc::downgrade(&active),
             since: std::time::Instant::now(),
         });
@@ -496,6 +557,10 @@ struct LaneState {
     rate: Arc<AtomicU64>,
     /// Mirrors `feeding`, for the pool's fair-share count.
     active: Arc<AtomicBool>,
+    /// Bytes this stream has fetched ahead and the reader has not yet taken.
+    ready: Arc<AtomicU64>,
+    /// The stream's in-flight target from the buffer loop (0 = not seeded).
+    ctl: Arc<AtomicU64>,
 }
 
 /// One started background fetch. Dropping it, whether the fetch finished or
@@ -542,6 +607,18 @@ impl Lane {
     /// The reader took `bytes` more from this stream.
     pub fn delivered(&self, bytes: u64) {
         self.delivered.fetch_add(bytes, Ordering::Relaxed);
+        let (rate, ready, ctl) = {
+            let state = lock(&self.state);
+            (state.rate.clone(), state.ready.clone(), state.ctl.clone())
+        };
+        let _ = ready.try_update(Ordering::Relaxed, Ordering::Relaxed, |r| {
+            Some(r.saturating_sub(bytes))
+        });
+        self.pool.adjust(
+            rate.load(Ordering::Relaxed),
+            ready.load(Ordering::Relaxed),
+            &ctl,
+        );
     }
 
     /// The stream's measured read rate, bytes per second: its fair-share weight.
@@ -557,8 +634,8 @@ impl Lane {
         if self.pool.counters.streams.load(Ordering::Relaxed) <= 1 {
             return u64::MAX;
         }
-        let rate = lock(&self.state).rate.load(Ordering::Relaxed);
-        self.pool.lane_cap(rate) * ARTICLE_ESTIMATE
+        let ctl = lock(&self.state).ctl.load(Ordering::Relaxed);
+        self.pool.lane_cap(ctl) * ARTICLE_ESTIMATE
     }
 
     /// Queue `job`, starting the lane's feeder on `runtime` if it is idle.
@@ -610,6 +687,7 @@ impl Lane {
     /// (a player reads the head, then the tail), so a seek spares it.
     fn clear_where(&self, all: bool) {
         let mut state = lock(&self.state);
+        state.ready.store(0, Ordering::Relaxed);
         let before = state.jobs.len() as u64;
         if all {
             state.jobs.clear();
@@ -662,16 +740,16 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
             }
         }
         // Stay within this stream's cap: its own limit, or its fair share.
-        let (lane_inflight, lane_rate) = {
+        let (lane_inflight, lane_ctl) = {
             let state = lock(&state);
-            (state.inflight.clone(), state.rate.clone())
+            (state.inflight.clone(), state.ctl.clone())
         };
         loop {
             let freed = pool.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
             if lane_inflight.load(Ordering::Relaxed)
-                < pool.lane_cap(lane_rate.load(Ordering::Relaxed))
+                < pool.lane_cap(lane_ctl.load(Ordering::Relaxed))
             {
                 break;
             }
@@ -736,14 +814,19 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
         };
         let source = source.clone();
         let timing = pool.clone();
+        let (lane_rate, lane_ready, lane_ctl) =
+            (state.rate.clone(), state.ready.clone(), state.ctl.clone());
         let handle = tokio::spawn(async move {
             // The flight lives in the task, so an abort drops it as well as a
             // finished fetch does. The result lands in the cache; a failure is
             // retried, with repair, by the read that needs the article.
             let _flight = flight;
             let started = tokio::time::Instant::now();
-            if source.fetch(&id, hint).await.is_ok() {
+            if let Ok(decoded) = source.fetch(&id, hint).await {
                 timing.record_latency(started.elapsed());
+                let ready = lane_ready.fetch_add(decoded.data.len() as u64, Ordering::Relaxed)
+                    + decoded.data.len() as u64;
+                timing.adjust(lane_rate.load(Ordering::Relaxed), ready, &lane_ctl);
             }
         });
         state.running.retain(|(_, running)| !running.is_finished());
@@ -797,6 +880,50 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the lane did not settle within 2 s");
+    }
+
+    /// WI-4497 review: a few fast samples among 1 s fetches do not collapse
+    /// the base latency, so demand still ramps above two slots; a genuine
+    /// shift to fast fetches is followed once the window turns over.
+    #[test]
+    fn a_few_fast_samples_do_not_collapse_the_base_latency() {
+        let pool = PrefetchPool::new(192);
+        let lanes: Vec<_> = (0..4).map(|_| pool.lane()).collect();
+        for n in 0..200 {
+            let ms = if n % 10 == 3 { 20 } else { 1000 };
+            pool.record_latency(Duration::from_millis(ms));
+        }
+        let base = pool.base_latency_us.load(Ordering::Relaxed);
+        assert!(base >= 900_000, "base collapsed to {base} us");
+        // With one fast sample in ten the loop still seeds above the floor.
+        let ctl = AtomicU64::new(0);
+        pool.adjust(1_500_000, 0, &ctl);
+        assert!(ctl.load(Ordering::Relaxed) > 2, "seed too low");
+        drop(lanes);
+        for _ in 0..LATENCY_WINDOW {
+            pool.record_latency(Duration::from_millis(50));
+        }
+        assert!(pool.base_latency_us.load(Ordering::Relaxed) <= 60_000);
+    }
+
+    /// The floor holds however many streams share the budget or whatever the
+    /// controller says; the buffer loop raises below target and lowers above.
+    #[test]
+    fn the_floor_holds_and_the_buffer_loop_steers() {
+        let pool = PrefetchPool::new(16);
+        let _lanes: Vec<_> = (0..12).map(|_| pool.lane()).collect();
+        for l in pool.lanes.lock().unwrap().iter() {
+            l.active.upgrade().unwrap().store(true, Ordering::Relaxed);
+        }
+        assert!(pool.lane_cap(1) >= DEFAULT_MIN_INFLIGHT);
+        let ctl = AtomicU64::new(6);
+        pool.adjust(1_000_000, 0, &ctl);
+        assert_eq!(ctl.load(Ordering::Relaxed), 7, "below target raises");
+        pool.adjust(1_000_000, 100_000_000, &ctl);
+        assert_eq!(ctl.load(Ordering::Relaxed), 6, "above target lowers");
+        let low = AtomicU64::new(DEFAULT_MIN_INFLIGHT);
+        pool.adjust(1_000_000, 100_000_000, &low);
+        assert_eq!(low.load(Ordering::Relaxed), DEFAULT_MIN_INFLIGHT);
     }
 
     /// Opening and dropping many lanes keeps the registry bounded, with no
