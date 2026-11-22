@@ -148,9 +148,7 @@ class SwapCycle:
             )
             return False
         if not self.apply:
-            self.log.info(
-                "dry-run would start swap %s", log_fields(key, season, number, release)
-            )
+            self.log.info("dry-run would start swap %s", log_fields(key, season, number, release))
             return False
 
         grab = _newest(_grab_records(self.nzb.list_episode_history(int(located.episode["id"]))))
@@ -369,9 +367,7 @@ class SwapCycle:
         now = self.now()
         self.store.lock(row.key, row.season, row.episode, now + LOCK_SECONDS)
         self._outcome("swapped")
-        self.log.info(
-            "swap complete %s", log_fields(row.key, row.season, row.episode, row.release)
-        )
+        self.log.info("swap complete %s", log_fields(row.key, row.season, row.episode, row.release))
         return self._set(row, state=DONE, outcome="swapped", step="done")
 
     # ---- lookups ----------------------------------------------------------
