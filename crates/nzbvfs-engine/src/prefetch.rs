@@ -254,7 +254,10 @@ mod tests {
     }
 
     fn job(n: usize) -> (MessageId, SizeHint) {
-        (MessageId::new(format!("p{n}@prefetch.test")), SizeHint::default())
+        (
+            MessageId::new(format!("p{n}@prefetch.test")),
+            SizeHint::default(),
+        )
     }
 
     /// Poll `ready` every 5 ms for up to 2 s, then fail.
