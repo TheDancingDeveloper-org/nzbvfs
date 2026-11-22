@@ -7,7 +7,7 @@ use crate::Presence;
 use crate::error::ArticleError;
 use crate::metrics::{ArticleMetrics, Metrics};
 use crate::miss::MissCache;
-use crate::telemetry::{Phase, ProviderOutcome};
+use crate::telemetry::{Client, Phase, ProviderOutcome};
 use crate::yenc::{Decoded, decode_article};
 
 /// An advisory description of the article the caller expects. The NZB's
@@ -190,12 +190,16 @@ fn article_body(raw: &[u8]) -> &[u8] {
 impl crate::ArticleSource for AtlasArticleSource {
     async fn fetch(&self, id: &crate::MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
         let telemetry = crate::telemetry::global();
-        let _inflight = telemetry.fetch_started();
+        let _inflight = telemetry.fetch_started(Client::Atlas);
         let started = std::time::Instant::now();
         let result = self.fetch_inner(id, hint).await;
         match &result {
-            Ok(decoded) => telemetry.fetch_succeeded(decoded.data.len() as u64, started.elapsed()),
-            Err(_) => telemetry.fetch_failed(started.elapsed()),
+            Ok(decoded) => telemetry.fetch_succeeded(
+                Client::Atlas,
+                decoded.data.len() as u64,
+                started.elapsed(),
+            ),
+            Err(_) => telemetry.fetch_failed(Client::Atlas, started.elapsed()),
         }
         result
     }

@@ -112,7 +112,7 @@ async fn fetches_move_article_bytes_latency_and_provider_counters() {
         );
     }
     assert!(text.contains("# TYPE nzbvfs_fetch_latency_seconds histogram"));
-    assert!(text.contains("nzbvfs_fetch_latency_seconds_bucket{le=\"+Inf\"}"));
+    assert!(text.contains("nzbvfs_fetch_latency_seconds_bucket{client=\"atlas\",le=\"+Inf\"}"));
     assert!(text.contains("# TYPE nzbvfs_fetches_in_flight gauge"));
     assert!(text.contains(&format!(
         "nzbvfs_provider_fetches_total{{provider=\"{good_label}\",outcome=\"ok\"}} 1"

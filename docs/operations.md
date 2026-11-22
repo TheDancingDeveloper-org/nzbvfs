@@ -132,12 +132,12 @@ below. All counters are per process and reset on restart.
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `nzbvfs_articles_requested_total` | counter | Article fetches requested from the providers |
-| `nzbvfs_articles_fetched_total` | counter | Fetches that returned decoded bytes |
-| `nzbvfs_articles_failed_total` | counter | Fetches that ended in an error |
-| `nzbvfs_fetch_bytes_total` | counter | Decoded article bytes fetched |
-| `nzbvfs_fetch_latency_seconds` | histogram | Time to fetch one article, across providers |
-| `nzbvfs_fetches_in_flight` | gauge | Article fetches running now |
+| `nzbvfs_articles_requested_total{client}` | counter | Article fetches requested from the providers |
+| `nzbvfs_articles_fetched_total{client}` | counter | Fetches that returned decoded bytes |
+| `nzbvfs_articles_failed_total{client}` | counter | Fetches that ended in an error |
+| `nzbvfs_fetch_bytes_total{client}` | counter | Decoded article bytes fetched |
+| `nzbvfs_fetch_latency_seconds{client}` | histogram | Time to fetch one article, across providers |
+| `nzbvfs_fetches_in_flight{client}` | gauge | Article fetches running now |
 | `nzbvfs_provider_fetches_total{provider,outcome}` | counter | Attempts per provider; `outcome` is `ok`, `missing` or `failed` |
 | `nzbvfs_cache_hits_total` | counter | Segment reads served from the cache |
 | `nzbvfs_cache_misses_total` | counter | Segment reads the cache could not serve |
@@ -149,6 +149,13 @@ below. All counters are per process and reset on restart.
 | `nzbvfs_prefetch_in_flight` | gauge | Background readahead fetches running now |
 | `nzbvfs_prefetch_streams_waiting` | gauge | Streams with readahead queued; permits go round-robin between them |
 | `nzbvfs_prefetch_dropped_total` | counter | Planned readahead fetches dropped because their stream seeked away |
+
+The article-fetch series carry `client="atlas"` or `client="a4f"`, the NNTP
+client that served the fetch. `NZBVFS_NNTP_CLIENT=atlas|a4f` selects it
+(default `atlas`); `a4f` is RustyGet's `a4f-nntp` client, for the A/B in
+WI-4493. It reads the same `NZBVFS_USENET_SERVERS` (`connections` becomes
+its per-server connection cap, `priority` its failover level). Atlas still
+serves repair, RAR and zip either way.
 
 The cache counters stay at zero when no cache is configured, and the
 prefetch gauges do too, since readahead runs only with a cache.

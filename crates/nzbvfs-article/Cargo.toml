@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+a4f-nntp.workspace = true
 atlas.workspace = true
 bytes = "1"
 crc32fast = "1"

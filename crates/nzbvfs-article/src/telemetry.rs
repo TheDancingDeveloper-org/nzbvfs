@@ -43,6 +43,75 @@ impl Phase {
     }
 }
 
+/// Which NNTP client served an article fetch (`NZBVFS_NNTP_CLIENT`). The
+/// `nzbvfs_fetch_*` series carry it as the `client` label so an A/B run can
+/// read both side by side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Client {
+    Atlas,
+    A4f,
+}
+
+impl Client {
+    const ALL: [Client; 2] = [Client::Atlas, Client::A4f];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Client::Atlas => "atlas",
+            Client::A4f => "a4f",
+        }
+    }
+}
+
+/// Picks one counter out of a client's stats.
+type Pick = fn(&ClientStats) -> &AtomicU64;
+
+/// The fetch counters of one client.
+struct ClientStats {
+    requested: AtomicU64,
+    fetched: AtomicU64,
+    failed: AtomicU64,
+    bytes: AtomicU64,
+    buckets: [AtomicU64; LATENCY_BUCKETS.len()],
+    latency_count: AtomicU64,
+    latency_sum_micros: AtomicU64,
+    inflight: AtomicI64,
+}
+
+impl ClientStats {
+    fn new() -> Self {
+        ClientStats {
+            requested: AtomicU64::new(0),
+            fetched: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            latency_count: AtomicU64::new(0),
+            latency_sum_micros: AtomicU64::new(0),
+            inflight: AtomicI64::new(0),
+        }
+    }
+
+    fn observe_latency(&self, elapsed: Duration) {
+        let seconds = elapsed.as_secs_f64();
+        for (bound, bucket) in LATENCY_BUCKETS.iter().zip(&self.buckets) {
+            if seconds <= *bound {
+                bucket.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+        self.latency_count.fetch_add(1, Ordering::Relaxed);
+        self.latency_sum_micros.fetch_add(
+            u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
+
 /// How one attempt against one provider ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProviderOutcome {
@@ -82,17 +151,10 @@ pub struct TelemetrySnapshot {
 }
 
 pub struct Telemetry {
-    articles_requested: AtomicU64,
-    articles_fetched: AtomicU64,
-    articles_failed: AtomicU64,
-    fetch_bytes: AtomicU64,
-    latency_buckets: [AtomicU64; LATENCY_BUCKETS.len()],
-    latency_count: AtomicU64,
-    latency_sum_micros: AtomicU64,
+    clients: [ClientStats; 2],
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     cache_evictions: AtomicU64,
-    inflight: AtomicI64,
     readahead_plans: AtomicU64,
     readahead_segments: AtomicU64,
     phase_micros: [AtomicU64; Phase::COUNT],
@@ -113,7 +175,7 @@ pub fn global() -> &'static Telemetry {
 }
 
 /// Holds one in-flight fetch; dropping it (finished or cancelled) releases it.
-pub struct InflightGuard(&'static Telemetry);
+pub struct InflightGuard(&'static ClientStats);
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
@@ -124,17 +186,10 @@ impl Drop for InflightGuard {
 impl Telemetry {
     fn new() -> Self {
         Telemetry {
-            articles_requested: AtomicU64::new(0),
-            articles_fetched: AtomicU64::new(0),
-            articles_failed: AtomicU64::new(0),
-            fetch_bytes: AtomicU64::new(0),
-            latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            latency_count: AtomicU64::new(0),
-            latency_sum_micros: AtomicU64::new(0),
+            clients: [ClientStats::new(), ClientStats::new()],
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             cache_evictions: AtomicU64::new(0),
-            inflight: AtomicI64::new(0),
             readahead_plans: AtomicU64::new(0),
             readahead_segments: AtomicU64::new(0),
             phase_micros: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -185,39 +240,27 @@ impl Telemetry {
         self.prefetch_wasted.fetch_add(n, Ordering::Relaxed);
     }
 
-    /// An article fetch began. Hold the guard until it ends.
-    pub fn fetch_started(&'static self) -> InflightGuard {
-        self.articles_requested.fetch_add(1, Ordering::Relaxed);
-        self.inflight.fetch_add(1, Ordering::Relaxed);
-        InflightGuard(self)
+    /// An article fetch began on `client`. Hold the guard until it ends.
+    pub fn fetch_started(&'static self, client: Client) -> InflightGuard {
+        let stats = &self.clients[client.index()];
+        stats.requested.fetch_add(1, Ordering::Relaxed);
+        stats.inflight.fetch_add(1, Ordering::Relaxed);
+        InflightGuard(stats)
     }
 
-    /// A fetch produced `bytes` decoded bytes after `elapsed`.
-    pub fn fetch_succeeded(&self, bytes: u64, elapsed: Duration) {
-        self.articles_fetched.fetch_add(1, Ordering::Relaxed);
-        self.fetch_bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.observe_latency(elapsed);
+    /// A fetch on `client` produced `bytes` decoded bytes after `elapsed`.
+    pub fn fetch_succeeded(&self, client: Client, bytes: u64, elapsed: Duration) {
+        let stats = &self.clients[client.index()];
+        stats.fetched.fetch_add(1, Ordering::Relaxed);
+        stats.bytes.fetch_add(bytes, Ordering::Relaxed);
+        stats.observe_latency(elapsed);
     }
 
-    /// A fetch ended in an error after `elapsed`.
-    pub fn fetch_failed(&self, elapsed: Duration) {
-        self.articles_failed.fetch_add(1, Ordering::Relaxed);
-        self.observe_latency(elapsed);
-    }
-
-    fn observe_latency(&self, elapsed: Duration) {
-        let seconds = elapsed.as_secs_f64();
-        for (bound, bucket) in LATENCY_BUCKETS.iter().zip(&self.latency_buckets) {
-            if seconds <= *bound {
-                bucket.fetch_add(1, Ordering::Relaxed);
-                break;
-            }
-        }
-        self.latency_count.fetch_add(1, Ordering::Relaxed);
-        self.latency_sum_micros.fetch_add(
-            u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+    /// A fetch on `client` ended in an error after `elapsed`.
+    pub fn fetch_failed(&self, client: Client, elapsed: Duration) {
+        let stats = &self.clients[client.index()];
+        stats.failed.fetch_add(1, Ordering::Relaxed);
+        stats.observe_latency(elapsed);
     }
 
     pub fn provider_attempt(&self, provider: &str, outcome: ProviderOutcome) {
@@ -247,17 +290,36 @@ impl Telemetry {
         self.readahead_segments.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A counter summed over every client.
+    fn sum(&self, pick: impl Fn(&ClientStats) -> &AtomicU64) -> u64 {
+        self.clients
+            .iter()
+            .map(|c| pick(c).load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Fetches begun on one client.
+    pub fn client_requested(&self, client: Client) -> u64 {
+        self.clients[client.index()]
+            .requested
+            .load(Ordering::Relaxed)
+    }
+
     pub fn snapshot(&self) -> TelemetrySnapshot {
         TelemetrySnapshot {
-            articles_requested: self.articles_requested.load(Ordering::Relaxed),
-            articles_fetched: self.articles_fetched.load(Ordering::Relaxed),
-            articles_failed: self.articles_failed.load(Ordering::Relaxed),
-            fetch_bytes: self.fetch_bytes.load(Ordering::Relaxed),
-            latency_count: self.latency_count.load(Ordering::Relaxed),
+            articles_requested: self.sum(|c| &c.requested),
+            articles_fetched: self.sum(|c| &c.fetched),
+            articles_failed: self.sum(|c| &c.failed),
+            fetch_bytes: self.sum(|c| &c.bytes),
+            latency_count: self.sum(|c| &c.latency_count),
             cache_hits: self.cache_hits.load(Ordering::Relaxed),
             cache_misses: self.cache_misses.load(Ordering::Relaxed),
             cache_evictions: self.cache_evictions.load(Ordering::Relaxed),
-            inflight: self.inflight.load(Ordering::Relaxed),
+            inflight: self
+                .clients
+                .iter()
+                .map(|c| c.inflight.load(Ordering::Relaxed))
+                .sum(),
             readahead_plans: self.readahead_plans.load(Ordering::Relaxed),
             readahead_segments: self.readahead_segments.load(Ordering::Relaxed),
             prefetch_useful: self.prefetch_useful.load(Ordering::Relaxed),
@@ -278,32 +340,41 @@ impl Telemetry {
     pub fn render(&self) -> String {
         let s = self.snapshot();
         let mut out = String::new();
+        let labelled: [(&str, &str, Pick); 4] = [
+            (
+                "nzbvfs_articles_requested_total",
+                "Article fetches requested from the NNTP providers.",
+                |c| &c.requested,
+            ),
+            (
+                "nzbvfs_articles_fetched_total",
+                "Article fetches that returned decoded bytes.",
+                |c| &c.fetched,
+            ),
+            (
+                "nzbvfs_articles_failed_total",
+                "Article fetches that ended in an error.",
+                |c| &c.failed,
+            ),
+            (
+                "nzbvfs_fetch_bytes_total",
+                "Decoded article bytes fetched from the providers.",
+                |c| &c.bytes,
+            ),
+        ];
+        for (name, help, pick) in labelled {
+            let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} counter\n");
+            for client in Client::ALL {
+                let value = pick(&self.clients[client.index()]).load(Ordering::Relaxed);
+                let _ = writeln!(out, "{name}{{client=\"{}\"}} {value}", client.label());
+            }
+        }
         let mut counter = |name: &str, help: &str, value: u64| {
             let _ = write!(
                 out,
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
             );
         };
-        counter(
-            "nzbvfs_articles_requested_total",
-            "Article fetches requested from the NNTP providers.",
-            s.articles_requested,
-        );
-        counter(
-            "nzbvfs_articles_fetched_total",
-            "Article fetches that returned decoded bytes.",
-            s.articles_fetched,
-        );
-        counter(
-            "nzbvfs_articles_failed_total",
-            "Article fetches that ended in an error.",
-            s.articles_failed,
-        );
-        counter(
-            "nzbvfs_fetch_bytes_total",
-            "Decoded article bytes fetched from the providers.",
-            s.fetch_bytes,
-        );
         counter(
             "nzbvfs_cache_hits_total",
             "Segment reads served from the cache.",
@@ -369,34 +440,46 @@ impl Telemetry {
                 self.phase_count[i].load(Ordering::Relaxed),
             );
         }
-        let _ = write!(
-            out,
+        out.push_str(
             "# HELP nzbvfs_fetches_in_flight Article fetches running now.\n\
-             # TYPE nzbvfs_fetches_in_flight gauge\n\
-             nzbvfs_fetches_in_flight {}\n",
-            s.inflight.max(0)
+             # TYPE nzbvfs_fetches_in_flight gauge\n",
         );
+        for client in Client::ALL {
+            let _ = writeln!(
+                out,
+                "nzbvfs_fetches_in_flight{{client=\"{}\"}} {}",
+                client.label(),
+                self.clients[client.index()]
+                    .inflight
+                    .load(Ordering::Relaxed)
+                    .max(0)
+            );
+        }
 
         out.push_str(
             "# HELP nzbvfs_fetch_latency_seconds Time to fetch one article, across providers.\n\
              # TYPE nzbvfs_fetch_latency_seconds histogram\n",
         );
-        let mut cumulative = 0u64;
-        for (bound, bucket) in LATENCY_BUCKETS.iter().zip(&self.latency_buckets) {
-            cumulative += bucket.load(Ordering::Relaxed);
-            let _ = writeln!(
+        for client in Client::ALL {
+            let stats = &self.clients[client.index()];
+            let label = client.label();
+            let mut cumulative = 0u64;
+            for (bound, bucket) in LATENCY_BUCKETS.iter().zip(&stats.buckets) {
+                cumulative += bucket.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    out,
+                    "nzbvfs_fetch_latency_seconds_bucket{{client=\"{label}\",le=\"{bound}\"}} {cumulative}"
+                );
+            }
+            let count = stats.latency_count.load(Ordering::Relaxed);
+            let _ = write!(
                 out,
-                "nzbvfs_fetch_latency_seconds_bucket{{le=\"{bound}\"}} {cumulative}"
+                "nzbvfs_fetch_latency_seconds_bucket{{client=\"{label}\",le=\"+Inf\"}} {count}\n\
+                 nzbvfs_fetch_latency_seconds_sum{{client=\"{label}\"}} {sum}\n\
+                 nzbvfs_fetch_latency_seconds_count{{client=\"{label}\"}} {count}\n",
+                sum = stats.latency_sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0,
             );
         }
-        let _ = write!(
-            out,
-            "nzbvfs_fetch_latency_seconds_bucket{{le=\"+Inf\"}} {count}\n\
-             nzbvfs_fetch_latency_seconds_sum {sum}\n\
-             nzbvfs_fetch_latency_seconds_count {count}\n",
-            count = s.latency_count,
-            sum = self.latency_sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0,
-        );
 
         out.push_str(
             "# HELP nzbvfs_provider_fetches_total Fetch attempts per provider and outcome.\n\

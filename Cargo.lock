@@ -3,6 +3,20 @@
 version = 4
 
 [[package]]
+name = "a4f-nntp"
+version = "0.1.0"
+source = "git+https://github.com/Appz4Fun/a4f-nntp?rev=69f818cbe4ae26d071b7728236aa868f1a9553a5#69f818cbe4ae26d071b7728236aa868f1a9553a5"
+dependencies = [
+ "crc32fast",
+ "nntmux-yenc",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "webpki-roots",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2351,6 +2365,7 @@ dependencies = [
 name = "nzbvfs-article"
 version = "0.1.0"
 dependencies = [
+ "a4f-nntp",
  "atlas",
  "bytes",
  "crc32fast",

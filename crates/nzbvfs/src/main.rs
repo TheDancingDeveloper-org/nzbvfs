@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atlas::config::UsenetServer;
-use nzbvfs_article::{ArticleSource, AtlasArticleSource, Presence, RepairSink};
+use nzbvfs_article::{A4fArticleSource, ArticleSource, AtlasArticleSource, Presence, RepairSink};
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_catalog::Catalog;
 use nzbvfs_engine::audit::{AuditConfig, Gate, READ_ACTIVITY, now_secs, run_once};
@@ -121,10 +121,40 @@ fn default_gid() -> u32 {
     1000
 }
 
-/// Atlas's source with or without the durable segment cache in front of it.
+/// Which NNTP client fetches articles (`NZBVFS_NNTP_CLIENT`). Atlas stays
+/// the default and keeps repair, RAR and zip; only article fetch is swappable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NntpClient {
+    Atlas,
+    A4f,
+}
+
+impl NntpClient {
+    fn from_env() -> io::Result<Self> {
+        match env::var("NZBVFS_NNTP_CLIENT") {
+            Ok(value) => Self::parse(&value),
+            Err(_) => Ok(NntpClient::Atlas),
+        }
+    }
+
+    fn parse(value: &str) -> io::Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "atlas" => Ok(NntpClient::Atlas),
+            "a4f" => Ok(NntpClient::A4f),
+            other => Err(invalid(format!(
+                "NZBVFS_NNTP_CLIENT: `{other}` is not `atlas` or `a4f`"
+            ))),
+        }
+    }
+}
+
+/// The selected client's source, with or without the durable segment cache in
+/// front of it.
 enum Source {
     Direct(AtlasArticleSource),
     Cached(Fetcher<AtlasArticleSource>),
+    A4fDirect(A4fArticleSource),
+    A4fCached(Fetcher<A4fArticleSource>),
 }
 
 impl ArticleSource for Source {
@@ -132,6 +162,8 @@ impl ArticleSource for Source {
         match self {
             Source::Direct(source) => ArticleSource::fetch(source, id, hint).await,
             Source::Cached(fetcher) => fetcher.get(id, hint).await,
+            Source::A4fDirect(source) => ArticleSource::fetch(source, id, hint).await,
+            Source::A4fCached(fetcher) => fetcher.get(id, hint).await,
         }
     }
 
@@ -140,6 +172,8 @@ impl ArticleSource for Source {
         match self {
             Source::Direct(source) => ArticleSource::exists(source, id).await,
             Source::Cached(fetcher) => ArticleSource::exists(fetcher.source(), id).await,
+            Source::A4fDirect(source) => ArticleSource::exists(source, id).await,
+            Source::A4fCached(fetcher) => ArticleSource::exists(fetcher.source(), id).await,
         }
     }
 }
@@ -296,9 +330,17 @@ async fn run() -> io::Result<()> {
         }
         None => None,
     };
-    let source = match cache.clone() {
-        Some(cache) => Source::Cached(Fetcher::new(AtlasArticleSource::new(&servers), cache)),
-        None => Source::Direct(AtlasArticleSource::new(&servers)),
+    let client = NntpClient::from_env()?;
+    log::info!("article fetch client: {client:?}");
+    let source = match (client, cache.clone()) {
+        (NntpClient::Atlas, Some(cache)) => {
+            Source::Cached(Fetcher::new(AtlasArticleSource::new(&servers), cache))
+        }
+        (NntpClient::Atlas, None) => Source::Direct(AtlasArticleSource::new(&servers)),
+        (NntpClient::A4f, Some(cache)) => {
+            Source::A4fCached(Fetcher::new(A4fArticleSource::new(&servers), cache))
+        }
+        (NntpClient::A4f, None) => Source::A4fDirect(A4fArticleSource::new(&servers)),
     };
     let sink: Arc<dyn RepairSink> = match cache.clone() {
         Some(cache) => cache,
@@ -514,5 +556,18 @@ fn env_u64(name: &str, default: u64) -> io::Result<u64> {
             .parse()
             .map_err(|error| invalid(format!("{name}: {error}"))),
         Err(_) => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod nntp_client_tests {
+    use super::NntpClient;
+
+    #[test]
+    fn the_client_selector_defaults_to_atlas_and_rejects_unknown_values() {
+        assert_eq!(NntpClient::parse("").unwrap(), NntpClient::Atlas);
+        assert_eq!(NntpClient::parse("atlas").unwrap(), NntpClient::Atlas);
+        assert_eq!(NntpClient::parse(" A4F ").unwrap(), NntpClient::A4f);
+        assert!(NntpClient::parse("nzb-nntp").is_err());
     }
 }
