@@ -27,6 +27,9 @@ ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 RUN --mount=type=secret,id=APPZ4FUN_CI_READ_TOKEN \
     cfg=/tmp/appz4fun-git.gitconfig; \
     umask 077; \
+    if [ ! -s /run/secrets/APPZ4FUN_CI_READ_TOKEN ]; then \
+        echo "APPZ4FUN_CI_READ_TOKEN build secret is missing or empty" >&2; exit 1; \
+    fi; \
     printf '[url "https://x-access-token:%s@github.com/Appz4Fun/"]\n\tinsteadOf = https://github.com/Appz4Fun/\n' \
         "$(cat /run/secrets/APPZ4FUN_CI_READ_TOKEN)" > "$cfg"; \
     GIT_CONFIG_GLOBAL="$cfg" cargo build --release --locked -p nzbvfs; \
