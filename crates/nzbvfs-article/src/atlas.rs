@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use atlas::config::UsenetServer;
@@ -6,7 +7,7 @@ use atlas::nntp::{BackgroundBody, BackgroundRead, NntpError, Pool, says_absent};
 use crate::Presence;
 use crate::error::ArticleError;
 use crate::metrics::{ArticleMetrics, Metrics};
-use crate::miss::MissCache;
+use crate::miss::{Clock, MissCache, SystemClock};
 use crate::telemetry::{Client, Phase, ProviderOutcome};
 use crate::yenc::{Decoded, decode_article};
 
@@ -44,6 +45,9 @@ pub struct SourceConfig {
     pub body_deadline: Duration,
     /// How long a `(message-id, server)` miss is remembered.
     pub miss_ttl: Duration,
+    /// The clock the miss cache's TTL is measured on. Default: the wall
+    /// clock. Tests inject a clock they control.
+    pub clock: Arc<dyn Clock>,
     /// A single article's decoded length. An extent beyond this is refused,
     /// never allocated. Default: 2 GiB.
     pub max_article_bytes: u64,
@@ -58,6 +62,7 @@ impl Default for SourceConfig {
             connect_timeout: Duration::from_secs(30),
             body_deadline: Duration::from_secs(60),
             miss_ttl: Duration::from_secs(300),
+            clock: Arc::new(SystemClock),
             max_article_bytes: 2 * 1024 * 1024 * 1024,
             max_body_bytes: 64 * 1024 * 1024,
         }
@@ -125,7 +130,7 @@ impl AtlasArticleSource {
 
         AtlasArticleSource {
             servers: pools,
-            misses: MissCache::new(config.miss_ttl),
+            misses: MissCache::with_clock(config.miss_ttl, config.clock.clone()),
             config,
             metrics: ArticleMetrics::default(),
         }

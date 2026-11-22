@@ -3,10 +3,13 @@
 //! first server be asked again.
 
 use std::fs;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use atlas::config::UsenetServer;
-use nzbvfs_article::{ArticleError, ArticleSource, AtlasArticleSource, MessageId, SourceConfig};
+use nzbvfs_article::{
+    ArticleError, ArticleSource, AtlasArticleSource, Clock, MessageId, SourceConfig,
+};
 use nzbvfs_fixture::Article;
 use nzbvfs_fixture::fixture::{FixtureKind, FixtureOptions, generate};
 use nzbvfs_fixture::nntp::{MockNntpServer, MockServerConfig};
@@ -19,6 +22,33 @@ fn server_config(port: u16, priority: i64) -> UsenetServer {
     server.connections = Some(2);
     server.priority = priority;
     server
+}
+
+/// A clock that only moves when the test says so. The miss cache's TTL is
+/// measured on it, so wall time (and CI load) cannot expire an entry early.
+#[derive(Debug)]
+struct ManualClock {
+    base: Instant,
+    offset: Mutex<Duration>,
+}
+
+impl ManualClock {
+    fn new() -> Arc<Self> {
+        Arc::new(ManualClock {
+            base: Instant::now(),
+            offset: Mutex::new(Duration::ZERO),
+        })
+    }
+
+    fn advance(&self, by: Duration) {
+        *self.offset.lock().unwrap() += by;
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Instant {
+        self.base + *self.offset.lock().unwrap()
+    }
 }
 
 fn make_fixture(root: &std::path::Path) -> (Vec<u8>, String, nzbvfs_fixture::Fixture) {
@@ -64,6 +94,7 @@ async fn a_missing_article_fails_over_and_the_miss_cache_holds_until_ttl() {
         .unwrap();
 
     // Deliberately out of order: the source must sort by priority.
+    let clock = ManualClock::new();
     let source = AtlasArticleSource::with_config(
         &[
             server_config(second.port(), 2),
@@ -71,6 +102,7 @@ async fn a_missing_article_fails_over_and_the_miss_cache_holds_until_ttl() {
         ],
         SourceConfig {
             miss_ttl: Duration::from_millis(30),
+            clock: clock.clone(),
             ..Default::default()
         },
     );
@@ -93,7 +125,8 @@ async fn a_missing_article_fails_over_and_the_miss_cache_holds_until_ttl() {
     assert_eq!(metrics.failover, 2);
     assert_eq!(metrics.miss_cache_hit, 1, "the miss cache was consulted");
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Past the TTL on the injected clock: the expired entry must not hold.
+    clock.advance(Duration::from_millis(80));
     let decoded = source.fetch(&id, Default::default()).await.unwrap();
     assert_eq!(decoded.data.as_ref(), data);
     let metrics = source.metrics();
