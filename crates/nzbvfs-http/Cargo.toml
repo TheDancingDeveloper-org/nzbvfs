@@ -1,0 +1,21 @@
+[package]
+name = "nzbvfs-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+log = "0.4"
+nzbvfs-catalog.workspace = true
+nzbvfs-engine.workspace = true
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+
+[dev-dependencies]
+atlas.workspace = true
+nzbvfs-article.workspace = true
+nzbvfs-fixture.workspace = true
+nzbvfs-nzb.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }

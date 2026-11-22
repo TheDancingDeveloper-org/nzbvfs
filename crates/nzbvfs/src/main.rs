@@ -20,6 +20,10 @@
 //! `misc.complete_dir` as `complete_dir` from the `fuse` section, absolutised
 //! on the mount. `NZBVFS_CATEGORIES` is `tv,movies` or `tv:tv,movies:films`.
 //! Without an API key the process mounts FUSE only.
+//!
+//! `NZBVFS_HTTP_LISTEN` (e.g. `0.0.0.0:8081`) also serves the catalogue as
+//! read-only HTTP/WebDAV for an rclone mount (WI-4500 POC, see
+//! `docs/design/http-serving.md`); `NZBVFS_HTTP_TOKEN` is its shared secret.
 
 use std::env;
 use std::fs;
@@ -500,6 +504,18 @@ async fn run() -> io::Result<()> {
         }
         None => None,
     };
+
+    // WI-4500 POC, off unless NZBVFS_HTTP_LISTEN is set: the same tree over
+    // read-only HTTP/WebDAV for an rclone mount. FUSE below stays the default.
+    if let Some(listen) = env::var("NZBVFS_HTTP_LISTEN")
+        .ok()
+        .filter(|listen| !listen.trim().is_empty())
+    {
+        let addr =
+            nzbvfs_http::start_from_env(catalogue.clone(), Arc::clone(&engine), listen.trim())
+                .await?;
+        eprintln!("nzbvfs: HTTP/WebDAV listening on {addr}");
+    }
 
     eprintln!(
         "nzbvfs: mounting {} with complete_dir {} from {}",

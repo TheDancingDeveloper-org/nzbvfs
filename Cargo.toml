@@ -10,6 +10,7 @@ members = [
     "crates/nzbvfs-engine",
     "crates/nzbvfs-catalog",
     "crates/nzbvfs-fuse",
+    "crates/nzbvfs-http",
     "crates/nzbvfs-sab",
     "crates/nzbvfs",
     "crates/nzbvfs-fixture",
@@ -49,6 +50,7 @@ nzbvfs-cache = { path = "crates/nzbvfs-cache" }
 nzbvfs-engine = { path = "crates/nzbvfs-engine" }
 nzbvfs-catalog = { path = "crates/nzbvfs-catalog" }
 nzbvfs-fuse = { path = "crates/nzbvfs-fuse" }
+nzbvfs-http = { path = "crates/nzbvfs-http" }
 nzbvfs-sab = { path = "crates/nzbvfs-sab" }
 nzbvfs-fixture = { path = "crates/nzbvfs-fixture" }
 
