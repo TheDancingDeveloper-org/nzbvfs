@@ -209,15 +209,27 @@ where
         ));
     }
 
+    // Resolve the mount root *before* the session exists. `canonicalize` lstats
+    // the path, and once the FUSE mount is up that lstat becomes a getattr that
+    // only the (not yet running) session loop can answer: it would hang here.
+    let canonical_root = config
+        .mount_path
+        .canonicalize()
+        .unwrap_or_else(|_| config.mount_path.clone());
+
     let filesystem = FuseFs::new(catalog, engine, config.clone(), handle.clone());
     let mut session = Session::new(filesystem, &config.mount_path, &config.options())?;
     log::info!("nzbvfs: mounted at {config}");
-    set_bdi_read_ahead(&config.mount_path, config.read_ahead_bytes / 1024);
 
     let unmounter = session.unmount_callable();
     spawn_signal_unmounter(unmounter, handle.clone());
 
-    let result = handle.spawn_blocking(move || session.run()).await;
+    // The sysfs write touches only /proc and /sys, never the mount root, but it
+    // still runs on a thread of its own, after the loop below has started.
+    let read_ahead_kib = config.read_ahead_bytes / 1024;
+    let result_task = handle.spawn_blocking(move || session.run());
+    handle.spawn_blocking(move || set_bdi_read_ahead(&canonical_root, read_ahead_kib));
+    let result = result_task.await;
     unmount_fallback(&config.mount_path);
     let result = result
         .map_err(|error| io::Error::other(format!("nzbvfs: FUSE session task failed: {error}")))?;
@@ -300,6 +312,10 @@ fn unmount_fallback(path: &Path) {
 
 /// Raise the mount's `read_ahead_kb` in sysfs to `kib`.
 ///
+/// `mount_path` must already be canonical: this function must not touch the
+/// mount root (no `canonicalize`, `stat` or `read_dir`), because that is a FUSE
+/// request and the caller may not have a running session loop yet.
+///
 /// The kernel caps the readahead a FUSE mount negotiates at the backing
 /// device's `read_ahead_kb`, which starts at 128 KiB whatever the filesystem
 /// asked for in `FUSE_INIT`. Writing the setting after the mount lifts the
@@ -314,10 +330,8 @@ fn set_bdi_read_ahead(mount_path: &Path, kib: u32) {
             return;
         }
     };
-    let canonical = mount_path
-        .canonicalize()
-        .unwrap_or_else(|_| mount_path.to_path_buf());
-    let Some(device) = mountinfo_device(&mountinfo, &canonical) else {
+    let canonical = mount_path;
+    let Some(device) = mountinfo_device(&mountinfo, canonical) else {
         log::warn!(
             "nzbvfs: {} is not in /proc/self/mountinfo, readahead left as is",
             canonical.display()

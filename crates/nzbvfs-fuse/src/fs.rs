@@ -32,14 +32,50 @@ pub const DEFAULT_ATTR_TTL: Duration = Duration::from_secs(300);
 /// file many times to probe and scan it, and without this every open throws
 /// the cached pages away.
 ///
-/// This is safe because a member's bytes are fixed by its stored layout: a
-/// repair rebuilds the same bytes, and a replacement is a new row at the
-/// path with a new size or mtime. The kernel compares size and mtime whenever
-/// it refreshes the attributes (`attr_ttl`) and drops the cache if either
-/// moved, so a replaced member is served stale for at most one `attr_ttl`.
-/// Deleting or renaming through the mount drops the inode outright. Scratch
-/// files, which do change, are opened without the flag.
+/// A member's content can change under its path (a re-grab of the same
+/// release replaces the row, a repair rewrites the layout), and the inode is
+/// keyed by path, so it survives. Three guards stop stale pages being served:
+///
+/// 1. `FUSE_AUTO_INVAL_DATA` (requested in `init`): when the kernel refreshes
+///    the attributes and sees a changed size *or mtime*, it drops the pages.
+/// 2. [`KeepCacheTracker`]: `open` remembers a fingerprint of each member row
+///    (id, size, mtime, layout). When the fingerprint differs from the last
+///    open, that open is answered *without* `FOPEN_KEEP_CACHE`, which makes
+///    the kernel drop the file's pages. This catches a same-size, same-mtime
+///    replacement as well, and needs no notifier.
+/// 3. Scratch files, which do change, are always opened without the flag.
+///
+/// Not covered: a replacement while a handle is held open and the attributes
+/// are still cached; the open file keeps its old pages until the kernel
+/// refreshes attributes (at most `attr_ttl`) or the file is re-opened. No
+/// `notify_inval_inode` is sent, because the catalogue is changed by other
+/// components with no hook into the mount.
 const MEMBER_OPEN_FLAGS: u32 = fuser::consts::FOPEN_KEEP_CACHE;
+
+/// Remembers the content fingerprint of each member path at its last open, so
+/// an open after a replace or repair is answered without `FOPEN_KEEP_CACHE`.
+#[derive(Default)]
+struct KeepCacheTracker {
+    seen: HashMap<String, u64>,
+}
+
+impl KeepCacheTracker {
+    /// Flags for an open of `path` whose row has `fingerprint`: keep the cache
+    /// unless this path was last opened with a different fingerprint.
+    fn flags(&mut self, path: &str, fingerprint: u64) -> u32 {
+        match self.seen.insert(path.to_string(), fingerprint) {
+            Some(previous) if previous != fingerprint => 0,
+            _ => MEMBER_OPEN_FLAGS,
+        }
+    }
+}
+
+fn fingerprint_of(row: &nzbvfs_catalog::Member) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (row.id, row.size, row.mtime, &row.layout_json).hash(&mut hasher);
+    hasher.finish()
+}
 
 const ROOT_INO: u64 = 1;
 const FILE_MODE: u16 = 0o644;
@@ -89,6 +125,8 @@ struct OpenHandle<S: ByteSource> {
     release_name: String,
     size: u64,
     mtime: i64,
+    /// See [`KeepCacheTracker`].
+    fingerprint: u64,
 }
 
 /// The release a catalogue row belongs to, named as SAB shows it: the
@@ -305,6 +343,7 @@ struct Inner<S: ByteSource> {
     /// Shared with the read tasks, which map their own errors.
     timeouts: Arc<Mutex<TimeoutGate>>,
     scratch: Mutex<HashMap<String, Scratch>>,
+    keep_cache: Mutex<KeepCacheTracker>,
 }
 
 /// Lock `mutex`, carrying on with the data if a panicking request poisoned it:
@@ -339,6 +378,7 @@ impl<S: ByteSource> FuseFs<S> {
                 inodes: Mutex::new(Inodes::new()),
                 timeouts: Arc::new(Mutex::new(TimeoutGate::default())),
                 scratch: Mutex::new(HashMap::new()),
+                keep_cache: Mutex::new(KeepCacheTracker::default()),
             }),
             meta,
         }
@@ -498,6 +538,7 @@ impl<S: ByteSource> Inner<S> {
             release_name: release_name_of(&row.path),
             size: row.size,
             mtime: row.mtime,
+            fingerprint: fingerprint_of(&row),
         };
         Ok(handle)
     }
@@ -603,10 +644,16 @@ impl<S: ByteSource + 'static> Inner<S> {
     }
 
     pub(crate) fn open(&self, ino: u64, flags: i32, reply: ReplyOpen) {
-        let path = match self.path_of(ino) {
-            Some(path) => path,
-            None => return reply.error(libc::ENOENT),
-        };
+        match self.open_inner(ino, flags) {
+            Ok((fh, open_flags)) => reply.opened(fh, open_flags),
+            Err(errno) => reply.error(errno),
+        }
+    }
+
+    /// What `open` replies with: the handle and the `FOPEN_*` flags. Split from
+    /// `open` so tests can check the flags without a FUSE reply.
+    fn open_inner(&self, ino: u64, flags: i32) -> Result<(u64, u32), i32> {
+        let path = self.path_of(ino).ok_or(libc::ENOENT)?;
         let is_scratch = {
             let mut scratch = self.scratch();
             match scratch.get_mut(&path) {
@@ -623,21 +670,16 @@ impl<S: ByteSource + 'static> Inner<S> {
         if is_scratch {
             let fh = self.alloc_fh();
             self.handles().insert(fh, Handle::Scratch(path));
-            return reply.opened(fh, 0);
+            return Ok((fh, 0));
         }
         if flags & libc::O_ACCMODE != libc::O_RDONLY {
-            return reply.error(libc::EROFS);
+            return Err(libc::EROFS);
         }
-        match self.open_member(&path) {
-            Ok(handle) => {
-                let fh = self.alloc_fh();
-                self.handles().insert(fh, Handle::Member(handle));
-                // A catalogue member's bytes never change under a path, so
-                // the page cache may survive re-opens. See `OPEN_FLAGS`.
-                reply.opened(fh, MEMBER_OPEN_FLAGS);
-            }
-            Err(errno) => reply.error(errno),
-        }
+        let handle = self.open_member(&path)?;
+        let open_flags = lock(&self.keep_cache).flags(&path, handle.fingerprint);
+        let fh = self.alloc_fh();
+        self.handles().insert(fh, Handle::Member(handle));
+        Ok((fh, open_flags))
     }
 
     pub(crate) fn read(
@@ -1076,6 +1118,11 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         // max(max_write, max_readahead), so no separate page setter exists.
         // A refused value falls back to that ceiling, and the value that
         // settled is logged.
+        // Drop cached pages when a refreshed attribute shows a new size or
+        // mtime, which FOPEN_KEEP_CACHE alone would not (see MEMBER_OPEN_FLAGS).
+        if let Err(missing) = config.add_capabilities(fuser::consts::FUSE_AUTO_INVAL_DATA) {
+            log::warn!("nzbvfs: kernel lacks FUSE_AUTO_INVAL_DATA (missing {missing:#x})");
+        }
         let requested = self.inner.config.read_ahead_bytes;
         let negotiated = match config.set_max_readahead(requested) {
             Ok(_) => requested,
@@ -1454,6 +1501,57 @@ mod tests {
     fn members_open_with_keep_cache() {
         assert_ne!(MEMBER_OPEN_FLAGS & fuser::consts::FOPEN_KEEP_CACHE, 0);
         assert_eq!(MEMBER_OPEN_FLAGS & fuser::consts::FOPEN_DIRECT_IO, 0);
+    }
+
+    /// A re-open of an unchanged member keeps the cache; the first open after a
+    /// replace or repair (different fingerprint) does not, and the next one does.
+    #[test]
+    fn open_after_a_replace_drops_keep_cache_once() {
+        let mut tracker = KeepCacheTracker::default();
+        assert_eq!(tracker.flags("/a.mkv", 1), MEMBER_OPEN_FLAGS);
+        assert_eq!(tracker.flags("/a.mkv", 1), MEMBER_OPEN_FLAGS);
+        assert_eq!(tracker.flags("/a.mkv", 2), 0, "replaced row: no KEEP_CACHE");
+        assert_eq!(tracker.flags("/a.mkv", 2), MEMBER_OPEN_FLAGS);
+        assert_eq!(tracker.flags("/b.mkv", 9), MEMBER_OPEN_FLAGS);
+    }
+
+    #[test]
+    fn fingerprint_changes_with_id_size_mtime_and_layout() {
+        let row = nzbvfs_catalog::Member {
+            id: 1,
+            path: "/a".into(),
+            nzb_blob: vec![],
+            member_index: 0,
+            size: 10,
+            mtime: 5,
+            layout_json: Some("{}".into()),
+            state: State::Ready,
+            sab_nzo_id: None,
+            category: None,
+            error: None,
+        };
+        let base = fingerprint_of(&row);
+        for changed in [
+            nzbvfs_catalog::Member {
+                id: 2,
+                ..row.clone()
+            },
+            nzbvfs_catalog::Member {
+                size: 11,
+                ..row.clone()
+            },
+            nzbvfs_catalog::Member {
+                mtime: 6,
+                ..row.clone()
+            },
+            nzbvfs_catalog::Member {
+                layout_json: Some("{\"r\":1}".into()),
+                ..row.clone()
+            },
+        ] {
+            assert_ne!(fingerprint_of(&changed), base);
+        }
+        assert_eq!(fingerprint_of(&row.clone()), base);
     }
 
     /// Files get the long attribute TTL and directories the short one, so a
