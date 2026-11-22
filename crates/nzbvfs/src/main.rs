@@ -41,6 +41,11 @@ use nzbvfs_sab::{CacheHealth, Category, PoolHealth, SabConfig, SabService};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 
+/// Default cap on one stream's readahead window, in MiB (`NZBVFS_PREFETCH_MAX_WINDOW_MIB`).
+/// 64 MiB held too many articles per stream for the provider pool to feed
+/// several streams at once; 16 MiB keeps each stream ahead without starving the rest.
+const DEFAULT_PREFETCH_MAX_WINDOW_MIB: u32 = 16;
+
 /// Default decoded-segment cache budget, matching the fixture's config.
 const DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -310,7 +315,13 @@ async fn run() -> io::Result<()> {
     } else {
         0
     };
-    let prefetch_window_mib = u64::from(env_u32("NZBVFS_PREFETCH_MAX_WINDOW_MIB", 64)?.max(1));
+    let prefetch_window_mib = u64::from(
+        env_u32(
+            "NZBVFS_PREFETCH_MAX_WINDOW_MIB",
+            DEFAULT_PREFETCH_MAX_WINDOW_MIB,
+        )?
+        .max(1),
+    );
     let source = Arc::new(source);
     let engine = Arc::new(
         Engine::with_repair(source.clone(), nzbvfs_engine::DEFAULT_MAX_OPEN, repair)
@@ -343,6 +354,14 @@ async fn run() -> io::Result<()> {
     let mut mount_config = MountConfig::new(mountpoint);
     mount_config.uid = fuse.uid;
     mount_config.gid = fuse.gid;
+    // FUSE tuning (WI-4488). Catalogue files are immutable, so their kernel
+    // cache lifetime is long; directories keep the short default.
+    mount_config.attr_ttl = Duration::from_secs(env_u64("NZBVFS_ATTR_TTL_SECS", 300)?);
+    mount_config.dir_ttl = Duration::from_secs(env_u64("NZBVFS_DIR_TTL_SECS", 1)?);
+    mount_config.threads = (env_u32("NZBVFS_FUSE_THREADS", 4)? as usize).max(1);
+    mount_config.read_ahead_bytes = env_u32("NZBVFS_READAHEAD_KIB", 4096)?
+        .max(4)
+        .saturating_mul(1024);
     // `statfs` reports the store the mount actually consumes: the decoded
     // segments live in the cache, and the catalogue beside it when no cache is
     // configured. Left unset the mount would fall back to its parent directory,

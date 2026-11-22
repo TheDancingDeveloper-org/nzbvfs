@@ -2,7 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use fuser::{
@@ -12,15 +13,33 @@ use fuser::{
 use nzbvfs_catalog::{Catalog, CatalogError, EntryKind, Stat, State};
 use nzbvfs_engine::{ArticleError, ByteSource, Engine, Member as EngineMember, ReadError};
 
-use crate::dispatch::ReadPool;
+use crate::dispatch::{MetaPool, ReadPool};
 use crate::mount::MountConfig;
 
 /// A FUSE read slower than this is logged at `warn`.
 const SLOW_READ: Duration = Duration::from_secs(5);
 
-/// Attribute and directory-entry cache lifetime. One second keeps `ls` cheap
-/// without hiding a rename for long; the stored mtime itself never changes.
+/// Default cache lifetime for directories and scratch files: they change when
+/// a release lands or a write arrives, so the kernel revalidates them often.
+/// Catalogue files use the much longer [`MountConfig::attr_ttl`].
 pub const TTL: Duration = Duration::from_secs(1);
+
+/// Default cache lifetime for catalogue file attributes and entries.
+pub const DEFAULT_ATTR_TTL: Duration = Duration::from_secs(300);
+
+/// Flags returned from `open` for a catalogue member: `FOPEN_KEEP_CACHE`, so
+/// the kernel keeps the file's page cache across opens (WI-4488). Plex opens a
+/// file many times to probe and scan it, and without this every open throws
+/// the cached pages away.
+///
+/// This is safe because a member's bytes are fixed by its stored layout: a
+/// repair rebuilds the same bytes, and a replacement is a new row at the
+/// path with a new size or mtime. The kernel compares size and mtime whenever
+/// it refreshes the attributes (`attr_ttl`) and drops the cache if either
+/// moved, so a replaced member is served stale for at most one `attr_ttl`.
+/// Deleting or renaming through the mount drops the inode outright. Scratch
+/// files, which do change, are opened without the flag.
+const MEMBER_OPEN_FLAGS: u32 = fuser::consts::FOPEN_KEEP_CACHE;
 
 const ROOT_INO: u64 = 1;
 const FILE_MODE: u16 = 0o644;
@@ -31,9 +50,10 @@ const BLOCK_SIZE: u32 = 4096;
 /// without bound.
 const MAX_READ: u32 = 16 * 1024 * 1024;
 
-/// Readahead requested in FUSE_INIT: enough for a 1 MiB read to be served as
-/// one kernel request. The kernel's own proposal is the ceiling; see `init`.
-const MAX_READAHEAD: u32 = 4 * 1024 * 1024;
+/// Default readahead requested in FUSE_INIT: enough for a 1 MiB read to be
+/// served as one kernel request. The kernel's own proposal is the ceiling; see
+/// `init`, and `mount::set_bdi_read_ahead` for the other cap.
+pub const DEFAULT_READ_AHEAD: u32 = 4 * 1024 * 1024;
 
 /// The *arr apps validate a root folder by writing one of these files into it
 /// and immediately unlinking it. They are the only names this mount accepts a
@@ -263,17 +283,34 @@ impl Space {
 /// Construct it with [`FuseFs::new`] and hand it to `fuser::mount2` or, as
 /// [`mount`](crate::mount) does, to a `Session` so signals can unmount it.
 pub struct FuseFs<S: ByteSource> {
+    inner: Arc<Inner<S>>,
+    /// Metadata workers (WI-4488). `None` runs every request inline on the
+    /// session thread, the pre-4488 behaviour (`threads = 1`).
+    meta: Option<MetaPool>,
+}
+
+/// Everything a request needs, shared between the session thread and the
+/// metadata workers. Each mutable piece has its own lock, and no lock is held
+/// across a catalogue or engine call, so a slow `stat` never blocks another
+/// request on the mount's own state.
+struct Inner<S: ByteSource> {
     catalog: Catalog,
     engine: Arc<Engine<S>>,
     config: MountConfig,
     /// Member reads run here, off the session thread (WI-4442).
     reads: ReadPool,
-    handles: HashMap<u64, Handle<S>>,
-    next_fh: u64,
-    inodes: Inodes,
+    handles: Mutex<HashMap<u64, Handle<S>>>,
+    next_fh: AtomicU64,
+    inodes: Mutex<Inodes>,
     /// Shared with the read tasks, which map their own errors.
     timeouts: Arc<Mutex<TimeoutGate>>,
-    scratch: HashMap<String, Scratch>,
+    scratch: Mutex<HashMap<String, Scratch>>,
+}
+
+/// Lock `mutex`, carrying on with the data if a panicking request poisoned it:
+/// the maps stay structurally valid, and one panic must not wedge the mount.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl<S: ByteSource> FuseFs<S> {
@@ -281,7 +318,8 @@ impl<S: ByteSource> FuseFs<S> {
     /// keeps its runtime alive for the life of the mount. Member reads are
     /// spawned on it and answered from their task, at most
     /// `config.max_reads` at a time, so the session thread never waits on
-    /// the provider.
+    /// the provider. With `config.threads > 1`, `lookup`, `getattr`, `readdir`
+    /// and `open` run on that many worker threads too.
     pub fn new(
         catalog: Catalog,
         engine: Arc<Engine<S>>,
@@ -289,17 +327,43 @@ impl<S: ByteSource> FuseFs<S> {
         runtime: tokio::runtime::Handle,
     ) -> Self {
         let reads = ReadPool::new(runtime, config.max_reads);
+        let meta = (config.threads > 1).then(|| MetaPool::new(config.threads));
         FuseFs {
-            catalog,
-            engine,
-            config,
-            reads,
-            handles: HashMap::new(),
-            next_fh: 1,
-            inodes: Inodes::new(),
-            timeouts: Arc::new(Mutex::new(TimeoutGate::default())),
-            scratch: HashMap::new(),
+            inner: Arc::new(Inner {
+                catalog,
+                engine,
+                config,
+                reads,
+                handles: Mutex::new(HashMap::new()),
+                next_fh: AtomicU64::new(1),
+                inodes: Mutex::new(Inodes::new()),
+                timeouts: Arc::new(Mutex::new(TimeoutGate::default())),
+                scratch: Mutex::new(HashMap::new()),
+            }),
+            meta,
         }
+    }
+}
+
+impl<S: ByteSource> Inner<S> {
+    fn handles(&self) -> MutexGuard<'_, HashMap<u64, Handle<S>>> {
+        lock(&self.handles)
+    }
+
+    fn inodes(&self) -> MutexGuard<'_, Inodes> {
+        lock(&self.inodes)
+    }
+
+    fn scratch(&self) -> MutexGuard<'_, HashMap<String, Scratch>> {
+        lock(&self.scratch)
+    }
+
+    fn path_of(&self, ino: u64) -> Option<String> {
+        self.inodes().path(ino).map(str::to_string)
+    }
+
+    fn ino_of(&self, path: &str) -> u64 {
+        self.inodes().ino(path)
     }
 
     /// Space to report from `statfs`, measured from the backing directory.
@@ -314,14 +378,17 @@ impl<S: ByteSource> FuseFs<S> {
             .unwrap_or(Space::UNKNOWN)
     }
 
-    fn alloc_fh(&mut self) -> u64 {
-        let fh = self.next_fh;
-        self.next_fh = self.next_fh.wrapping_add(1).max(1);
-        fh
+    fn alloc_fh(&self) -> u64 {
+        loop {
+            let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+            if fh != 0 {
+                return fh;
+            }
+        }
     }
 
     fn child_path(&self, parent: u64, name: &OsStr) -> Result<String, i32> {
-        let parent = self.inodes.path(parent).ok_or(libc::ENOENT)?;
+        let parent = self.path_of(parent).ok_or(libc::ENOENT)?;
         let name = name.to_str().ok_or(libc::EINVAL)?;
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(libc::EINVAL);
@@ -333,8 +400,8 @@ impl<S: ByteSource> FuseFs<S> {
         }
     }
 
-    fn attr(&mut self, stat: &Stat) -> FileAttr {
-        let ino = self.inodes.ino(&stat.path);
+    fn attr(&self, stat: &Stat) -> FileAttr {
+        let ino = self.ino_of(&stat.path);
         attr_from_stat(stat, ino, &self.config)
     }
 
@@ -342,9 +409,10 @@ impl<S: ByteSource> FuseFs<S> {
         SCRATCH_NAMES.contains(&name)
     }
 
-    fn scratch_attr(&mut self, path: &str) -> Option<FileAttr> {
+    fn scratch_attr(&self, path: &str) -> Option<FileAttr> {
         let (size, mtime) = {
-            let file = self.scratch.get(path)?;
+            let scratch = self.scratch();
+            let file = scratch.get(path)?;
             (file.data.len() as u64, file.mtime)
         };
         let stat = Stat {
@@ -353,20 +421,26 @@ impl<S: ByteSource> FuseFs<S> {
             size,
             mtime,
         };
-        let ino = self.inodes.ino(path);
+        let ino = self.ino_of(path);
         Some(attr_from_stat(&stat, ino, &self.config))
     }
 
-    fn attr_for_path(&mut self, path: &str) -> Result<FileAttr, i32> {
+    /// The attributes of `path` and how long the kernel may cache them.
+    ///
+    /// A catalogue file never changes in place (its size and mtime are fixed
+    /// at intake and a rename moves the row), so it gets the long
+    /// `attr_ttl`. Directories change when a release lands beneath them, and
+    /// scratch files change under a write: both get the short `dir_ttl`.
+    fn attr_for_path(&self, path: &str) -> Result<(FileAttr, Duration), i32> {
         if let Some(attr) = self.scratch_attr(path) {
-            return Ok(attr);
+            return Ok((attr, self.config.dir_ttl));
         }
         let stat = self
             .catalog
             .stat(path)
             .map_err(|error| catalog_errno(&error))?
             .ok_or(libc::ENOENT)?;
-        Ok(self.attr(&stat))
+        Ok((self.attr(&stat), self.config.ttl_for(stat.kind)))
     }
 
     fn open_member(&self, path: &str) -> Result<OpenHandle<S>, i32> {
@@ -429,85 +503,55 @@ impl<S: ByteSource> FuseFs<S> {
     }
 }
 
-impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
-    /// Let the kernel keep as many background (readahead) reads outstanding
-    /// as the pool serves at once. fuser's default of 16, congested at 12,
-    /// would leave a dozen streams about one readahead request each.
-    fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
-        let wanted = u16::try_from(self.config.max_reads)
-            .unwrap_or(u16::MAX)
-            .max(1);
-        if let Err(nearest) = config.set_max_background(wanted) {
-            let _ = config.set_max_background(nearest);
-        }
-        // Ask for a readahead window big enough for 1 MiB reads to stay whole.
-        // fuser caps the request at the kernel's own proposal in FUSE_INIT
-        // (`max_max_readahead`), and it derives `max_pages` from
-        // max(max_write, max_readahead), so no separate page setter exists.
-        // A refused value falls back to that ceiling, and the value that
-        // settled is logged.
-        let negotiated = match config.set_max_readahead(MAX_READAHEAD) {
-            Ok(_) => MAX_READAHEAD,
-            Err(nearest) => {
-                let _ = config.set_max_readahead(nearest);
-                nearest
-            }
-        };
-        log::info!(
-            "nzbvfs: FUSE init: max_readahead={negotiated} bytes (requested {MAX_READAHEAD}), max_background={wanted}"
-        );
-        Ok(())
-    }
-
-    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+// The method signatures mirror `fuser::Filesystem`'s, which the lint cannot see.
+#[allow(clippy::too_many_arguments)]
+impl<S: ByteSource + 'static> Inner<S> {
+    pub(crate) fn lookup(&self, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let path = match self.child_path(parent, name) {
             Ok(path) => path,
             Err(errno) => return reply.error(errno),
         };
         match self.attr_for_path(&path) {
-            Ok(attr) => reply.entry(&TTL, &attr, 0),
+            Ok((attr, ttl)) => reply.entry(&ttl, &attr, 0),
             Err(errno) => reply.error(errno),
         }
     }
 
-    fn getattr(&mut self, _req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
+    pub(crate) fn getattr(&self, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
         if let Some(fh) = fh {
-            match self.handles.get(&fh) {
+            // Copy what the answer needs out of the handle table first, so the
+            // lock is not held while the scratch map and inode map are taken.
+            let open = match self.handles().get(&fh) {
                 Some(Handle::Member(handle)) => {
-                    reply.attr(&TTL, &open_handle_attr(handle, ino, &self.config));
-                    return;
+                    Some(Ok(open_handle_attr(handle, ino, &self.config)))
                 }
-                Some(Handle::Scratch(path)) => {
-                    let path = path.clone();
-                    match self.scratch_attr(&path) {
-                        Some(attr) => reply.attr(&TTL, &attr),
+                Some(Handle::Scratch(path)) => Some(Err(path.clone())),
+                None => None,
+            };
+            match open {
+                Some(Ok(attr)) => return reply.attr(&self.config.attr_ttl, &attr),
+                Some(Err(path)) => {
+                    return match self.scratch_attr(&path) {
+                        Some(attr) => reply.attr(&self.config.dir_ttl, &attr),
                         None => reply.error(libc::ENOENT),
-                    }
-                    return;
+                    };
                 }
                 None => {}
             }
         }
-        let path = match self.inodes.path(ino) {
-            Some(path) => path.to_string(),
+        let path = match self.path_of(ino) {
+            Some(path) => path,
             None => return reply.error(libc::ENOENT),
         };
         match self.attr_for_path(&path) {
-            Ok(attr) => reply.attr(&TTL, &attr),
+            Ok((attr, ttl)) => reply.attr(&ttl, &attr),
             Err(errno) => reply.error(errno),
         }
     }
 
-    fn readdir(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
-        mut reply: ReplyDirectory,
-    ) {
-        let path = match self.inodes.path(ino) {
-            Some(path) => path.to_string(),
+    pub(crate) fn readdir(&self, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
+        let path = match self.path_of(ino) {
+            Some(path) => path,
             None => return reply.error(libc::ENOENT),
         };
         let entries = match self.catalog.list_dir(&path) {
@@ -519,7 +563,7 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
             Some(parent) => parent.to_string(),
             None => path.clone(),
         };
-        let parent_ino = self.inodes.ino(&parent_path);
+        let parent_ino = self.ino_of(&parent_path);
 
         let mut all = Vec::with_capacity(entries.len() + 2);
         all.push((".".to_string(), ino, FileType::Directory));
@@ -529,11 +573,11 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
                 EntryKind::File => FileType::RegularFile,
                 EntryKind::Dir => FileType::Directory,
             };
-            let entry_ino = self.inodes.ino(&entry.path);
+            let entry_ino = self.ino_of(&entry.path);
             all.push((entry.name, entry_ino, kind));
         }
         let scratch: Vec<String> = self
-            .scratch
+            .scratch()
             .keys()
             .filter(|candidate| parent_of(candidate) == Some(path.as_str()))
             .filter_map(|candidate| candidate.rsplit('/').next().map(str::to_string))
@@ -544,7 +588,7 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
             } else {
                 format!("{path}/{name}")
             };
-            let entry_ino = self.inodes.ino(&child);
+            let entry_ino = self.ino_of(&child);
             all.push((name, entry_ino, FileType::RegularFile));
         }
 
@@ -558,20 +602,27 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         reply.ok();
     }
 
-    fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        let path = match self.inodes.path(ino) {
-            Some(path) => path.to_string(),
+    pub(crate) fn open(&self, ino: u64, flags: i32, reply: ReplyOpen) {
+        let path = match self.path_of(ino) {
+            Some(path) => path,
             None => return reply.error(libc::ENOENT),
         };
-        if self.scratch.contains_key(&path) {
-            if flags & libc::O_TRUNC != 0
-                && let Some(file) = self.scratch.get_mut(&path)
-            {
-                file.data.clear();
-                file.mtime = unix_now();
+        let is_scratch = {
+            let mut scratch = self.scratch();
+            match scratch.get_mut(&path) {
+                Some(file) => {
+                    if flags & libc::O_TRUNC != 0 {
+                        file.data.clear();
+                        file.mtime = unix_now();
+                    }
+                    true
+                }
+                None => false,
             }
+        };
+        if is_scratch {
             let fh = self.alloc_fh();
-            self.handles.insert(fh, Handle::Scratch(path));
+            self.handles().insert(fh, Handle::Scratch(path));
             return reply.opened(fh, 0);
         }
         if flags & libc::O_ACCMODE != libc::O_RDONLY {
@@ -580,16 +631,17 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         match self.open_member(&path) {
             Ok(handle) => {
                 let fh = self.alloc_fh();
-                self.handles.insert(fh, Handle::Member(handle));
-                reply.opened(fh, 0);
+                self.handles().insert(fh, Handle::Member(handle));
+                // A catalogue member's bytes never change under a path, so
+                // the page cache may survive re-opens. See `OPEN_FLAGS`.
+                reply.opened(fh, MEMBER_OPEN_FLAGS);
             }
             Err(errno) => reply.error(errno),
         }
     }
 
-    fn read(
-        &mut self,
-        _req: &Request<'_>,
+    pub(crate) fn read(
+        &self,
         _ino: u64,
         fh: u64,
         offset: i64,
@@ -598,9 +650,12 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
-        if let Some(Handle::Scratch(path)) = self.handles.get(&fh) {
-            let path = path.clone();
-            let data = match self.scratch.get(&path) {
+        let scratch_path = match self.handles().get(&fh) {
+            Some(Handle::Scratch(path)) => Some(path.clone()),
+            _ => None,
+        };
+        if let Some(path) = scratch_path {
+            let data = match self.scratch().get(&path) {
                 Some(file) => file.data.clone(),
                 None => return reply.error(libc::ENOENT),
             };
@@ -614,14 +669,19 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
             let end = offset.saturating_add(size as usize).min(data.len());
             return reply.data(&data[offset..end]);
         }
-        let Some(Handle::Member(handle)) = self.handles.get(&fh) else {
-            log::debug!("nzbvfs: read fh={fh} offset={offset}: unknown handle");
-            return reply.error(libc::EBADF);
+        let (member, release_id, member_id, release_name) = {
+            let handles = self.handles();
+            let Some(Handle::Member(handle)) = handles.get(&fh) else {
+                log::debug!("nzbvfs: read fh={fh} offset={offset}: unknown handle");
+                return reply.error(libc::EBADF);
+            };
+            (
+                handle.member.clone(),
+                handle.release_id.clone(),
+                handle.member_id,
+                handle.release_name.clone(),
+            )
         };
-        let member = handle.member.clone();
-        let release_id = handle.release_id.clone();
-        let member_id = handle.member_id;
-        let release_name = handle.release_name.clone();
         let catalog = self.catalog.clone();
         let offset = match u64::try_from(offset) {
             Ok(offset) => offset,
@@ -684,9 +744,8 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         );
     }
 
-    fn release(
-        &mut self,
-        _req: &Request<'_>,
+    pub(crate) fn release(
+        &self,
         _ino: u64,
         fh: u64,
         _flags: i32,
@@ -694,10 +753,11 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        if let Some(Handle::Member(closed)) = self.handles.remove(&fh) {
+        let closed = self.handles().remove(&fh);
+        if let Some(Handle::Member(closed)) = closed {
             // Members of one release can share volumes, so the release's
             // readahead stops only once no open handle reads any of it.
-            let still_read = self.handles.values().any(|handle| {
+            let still_read = self.handles().values().any(|handle| {
                 matches!(handle, Handle::Member(open) if open.release_id == closed.release_id)
             });
             if !still_read {
@@ -707,9 +767,8 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         reply.ok();
     }
 
-    fn rename(
-        &mut self,
-        _req: &Request<'_>,
+    pub(crate) fn rename(
+        &self,
         parent: u64,
         name: &OsStr,
         newparent: u64,
@@ -724,7 +783,7 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         // The kernel returns EXDEV before FUSE for a destination on another
         // mount. If a destination inode is not one this mount handed out, it is
         // outside the mount as far as we can tell: refuse it the same way.
-        let Some(new_parent_path) = self.inodes.path(newparent).map(str::to_string) else {
+        let Some(new_parent_path) = self.path_of(newparent) else {
             return reply.error(libc::EXDEV);
         };
         let to = match self.child_path(newparent, newname) {
@@ -736,16 +795,15 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         }
         match self.catalog.rename(&from, &to) {
             Ok(()) => {
-                self.inodes.remap_subtree(&from, &to);
+                self.inodes().remap_subtree(&from, &to);
                 reply.ok();
             }
             Err(error) => reply.error(catalog_errno(&error)),
         }
     }
 
-    fn mkdir(
-        &mut self,
-        _req: &Request<'_>,
+    pub(crate) fn mkdir(
+        &self,
         parent: u64,
         name: &OsStr,
         _mode: u32,
@@ -761,46 +819,45 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
             return reply.error(catalog_errno(&error));
         }
         match self.attr_for_path(&path) {
-            Ok(attr) => reply.entry(&TTL, &attr, 0),
+            Ok((attr, ttl)) => reply.entry(&ttl, &attr, 0),
             Err(errno) => reply.error(errno),
         }
     }
 
-    fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    pub(crate) fn unlink(&self, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let path = match self.child_path(parent, name) {
             Ok(path) => path,
             Err(errno) => return reply.error(errno),
         };
-        if self.scratch.remove(&path).is_some() {
-            self.inodes.remove_subtree(&path);
+        if self.scratch().remove(&path).is_some() {
+            self.inodes().remove_subtree(&path);
             return reply.ok();
         }
         match self.catalog.unlink(&path) {
             Ok(()) => {
-                self.inodes.remove_subtree(&path);
+                self.inodes().remove_subtree(&path);
                 reply.ok();
             }
             Err(error) => reply.error(catalog_errno(&error)),
         }
     }
 
-    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    pub(crate) fn rmdir(&self, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let path = match self.child_path(parent, name) {
             Ok(path) => path,
             Err(errno) => return reply.error(errno),
         };
         match self.catalog.rmdir(&path) {
             Ok(()) => {
-                self.inodes.remove_subtree(&path);
+                self.inodes().remove_subtree(&path);
                 reply.ok();
             }
             Err(error) => reply.error(catalog_errno(&error)),
         }
     }
 
-    fn write(
-        &mut self,
-        _req: &Request<'_>,
+    pub(crate) fn write(
+        &self,
         _ino: u64,
         fh: u64,
         offset: i64,
@@ -810,7 +867,7 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
-        let path = match self.handles.get(&fh) {
+        let path = match self.handles().get(&fh) {
             Some(Handle::Scratch(path)) => path.clone(),
             Some(Handle::Member(_)) => return reply.error(libc::EROFS),
             None => return reply.error(libc::EBADF),
@@ -823,7 +880,8 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         if end > MAX_SCRATCH_BYTES {
             return reply.error(libc::EFBIG);
         }
-        let Some(file) = self.scratch.get_mut(&path) else {
+        let mut scratch = self.scratch();
+        let Some(file) = scratch.get_mut(&path) else {
             return reply.error(libc::ENOENT);
         };
         if file.data.len() < end {
@@ -834,9 +892,8 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         reply.written(data.len() as u32);
     }
 
-    fn create(
-        &mut self,
-        _req: &Request<'_>,
+    pub(crate) fn create(
+        &self,
         parent: u64,
         name: &OsStr,
         _mode: u32,
@@ -847,7 +904,7 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         let Some(name_str) = name.to_str() else {
             return reply.error(libc::EINVAL);
         };
-        if !Self::scratch_allowed(name_str) || self.scratch.len() >= MAX_SCRATCH_FILES {
+        if !Self::scratch_allowed(name_str) || self.scratch().len() >= MAX_SCRATCH_FILES {
             return reply.error(libc::EROFS);
         }
         let path = match self.child_path(parent, name) {
@@ -862,7 +919,7 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
             Ok(_) => return reply.error(libc::ENOENT),
             Err(error) => return reply.error(catalog_errno(&error)),
         }
-        self.scratch.insert(
+        self.scratch().insert(
             path.clone(),
             Scratch {
                 data: Vec::new(),
@@ -870,16 +927,15 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
             },
         );
         let fh = self.alloc_fh();
-        self.handles.insert(fh, Handle::Scratch(path.clone()));
+        self.handles().insert(fh, Handle::Scratch(path.clone()));
         match self.scratch_attr(&path) {
-            Some(attr) => reply.created(&TTL, &attr, 0, fh, 0),
+            Some(attr) => reply.created(&self.config.dir_ttl, &attr, 0, fh, 0),
             None => reply.error(libc::ENOENT),
         }
     }
 
-    fn setattr(
-        &mut self,
-        _req: &Request<'_>,
+    pub(crate) fn setattr(
+        &self,
         ino: u64,
         _mode: Option<u32>,
         _uid: Option<u32>,
@@ -895,10 +951,10 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
-        let Some(path) = self.inodes.path(ino).map(str::to_string) else {
+        let Some(path) = self.path_of(ino) else {
             return reply.error(libc::ENOENT);
         };
-        if !self.scratch.contains_key(&path) {
+        if !self.scratch().contains_key(&path) {
             return reply.error(libc::EROFS);
         }
         if let Some(size) = size {
@@ -906,72 +962,50 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
                 Ok(size) if size <= MAX_SCRATCH_BYTES => size,
                 _ => return reply.error(libc::EFBIG),
             };
-            if let Some(file) = self.scratch.get_mut(&path) {
+            if let Some(file) = self.scratch().get_mut(&path) {
                 file.data.resize(size, 0);
                 file.mtime = unix_now();
             }
         }
         match self.scratch_attr(&path) {
-            Some(attr) => reply.attr(&TTL, &attr),
+            Some(attr) => reply.attr(&self.config.dir_ttl, &attr),
             None => reply.error(libc::ENOENT),
         }
     }
 
-    fn access(&mut self, _req: &Request<'_>, ino: u64, mask: i32, reply: ReplyEmpty) {
+    pub(crate) fn access(&self, ino: u64, mask: i32, reply: ReplyEmpty) {
         if mask & libc::W_OK != 0 {
             let scratch = self
-                .inodes
-                .path(ino)
-                .map(|path| self.scratch.contains_key(path))
+                .path_of(ino)
+                .map(|path| self.scratch().contains_key(&path))
                 .unwrap_or(false);
             if !scratch {
                 return reply.error(libc::EROFS);
             }
         }
-        if self.inodes.path(ino).is_none() {
+        if self.path_of(ino).is_none() {
             return reply.error(libc::ENOENT);
         }
         reply.ok();
     }
 
-    fn flush(
-        &mut self,
-        _req: &Request<'_>,
-        _ino: u64,
-        _fh: u64,
-        _lock_owner: u64,
-        reply: ReplyEmpty,
-    ) {
+    pub(crate) fn flush(&self, _ino: u64, _fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
         reply.ok();
     }
 
-    fn fsync(
-        &mut self,
-        _req: &Request<'_>,
-        _ino: u64,
-        _fh: u64,
-        _datasync: bool,
-        reply: ReplyEmpty,
-    ) {
+    pub(crate) fn fsync(&self, _ino: u64, _fh: u64, _datasync: bool, reply: ReplyEmpty) {
         reply.ok();
     }
 
-    fn opendir(&mut self, _req: &Request<'_>, _ino: u64, _flags: i32, reply: ReplyOpen) {
+    pub(crate) fn opendir(&self, _ino: u64, _flags: i32, reply: ReplyOpen) {
         reply.opened(0, 0);
     }
 
-    fn releasedir(
-        &mut self,
-        _req: &Request<'_>,
-        _ino: u64,
-        _fh: u64,
-        _flags: i32,
-        reply: ReplyEmpty,
-    ) {
+    pub(crate) fn releasedir(&self, _ino: u64, _fh: u64, _flags: i32, reply: ReplyEmpty) {
         reply.ok();
     }
 
-    fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
+    pub(crate) fn statfs(&self, _ino: u64, reply: ReplyStatfs) {
         let space = self.backing_space();
         reply.statfs(
             space.blocks,
@@ -985,20 +1019,12 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         );
     }
 
-    fn link(
-        &mut self,
-        _req: &Request<'_>,
-        _ino: u64,
-        _newparent: u64,
-        _newname: &OsStr,
-        reply: ReplyEntry,
-    ) {
+    pub(crate) fn link(&self, _ino: u64, _newparent: u64, _newname: &OsStr, reply: ReplyEntry) {
         reply.error(libc::EROFS);
     }
 
-    fn symlink(
-        &mut self,
-        _req: &Request<'_>,
+    pub(crate) fn symlink(
+        &self,
         _parent: u64,
         _link_name: &OsStr,
         _target: &std::path::Path,
@@ -1007,9 +1033,8 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         reply.error(libc::EROFS);
     }
 
-    fn mknod(
-        &mut self,
-        _req: &Request<'_>,
+    pub(crate) fn mknod(
+        &self,
         _parent: u64,
         _name: &OsStr,
         _mode: u32,
@@ -1018,6 +1043,249 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         reply: ReplyEntry,
     ) {
         reply.error(libc::EROFS);
+    }
+}
+
+impl<S: ByteSource + 'static> FuseFs<S> {
+    /// Run `job` on a metadata worker, or inline when `threads = 1`.
+    fn spawn(&self, job: impl FnOnce(&Inner<S>) + Send + 'static) {
+        match &self.meta {
+            Some(pool) => {
+                let inner = self.inner.clone();
+                pool.execute(move || job(&inner));
+            }
+            None => job(&self.inner),
+        }
+    }
+}
+
+impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
+    /// Let the kernel keep as many background (readahead) reads outstanding
+    /// as the pool serves at once. fuser's default of 16, congested at 12,
+    /// would leave a dozen streams about one readahead request each.
+    fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
+        let wanted = u16::try_from(self.inner.config.max_reads)
+            .unwrap_or(u16::MAX)
+            .max(1);
+        if let Err(nearest) = config.set_max_background(wanted) {
+            let _ = config.set_max_background(nearest);
+        }
+        // Ask for a readahead window big enough for 1 MiB reads to stay whole.
+        // fuser caps the request at the kernel's own proposal in FUSE_INIT
+        // (`max_max_readahead`), and it derives `max_pages` from
+        // max(max_write, max_readahead), so no separate page setter exists.
+        // A refused value falls back to that ceiling, and the value that
+        // settled is logged.
+        let requested = self.inner.config.read_ahead_bytes;
+        let negotiated = match config.set_max_readahead(requested) {
+            Ok(_) => requested,
+            Err(nearest) => {
+                let _ = config.set_max_readahead(nearest);
+                nearest
+            }
+        };
+        log::info!(
+            "nzbvfs: FUSE init: max_readahead={negotiated} bytes (requested {requested}), max_background={wanted}"
+        );
+        Ok(())
+    }
+
+    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let name = name.to_os_string();
+        self.spawn(move |inner| inner.lookup(parent, &name, reply));
+    }
+
+    fn getattr(&mut self, _req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
+        self.spawn(move |inner| inner.getattr(ino, fh, reply));
+    }
+
+    fn readdir(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        reply: ReplyDirectory,
+    ) {
+        self.spawn(move |inner| inner.readdir(ino, fh, offset, reply));
+    }
+
+    fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+        self.spawn(move |inner| inner.open(ino, flags, reply));
+    }
+
+    fn read(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        size: u32,
+        flags: i32,
+        lock_owner: Option<u64>,
+        reply: ReplyData,
+    ) {
+        self.inner
+            .read(ino, fh, offset, size, flags, lock_owner, reply);
+    }
+
+    fn release(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        flags: i32,
+        lock_owner: Option<u64>,
+        flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.inner.release(ino, fh, flags, lock_owner, flush, reply);
+    }
+
+    fn rename(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        self.inner
+            .rename(parent, name, newparent, newname, flags, reply);
+    }
+
+    fn mkdir(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        reply: ReplyEntry,
+    ) {
+        self.inner.mkdir(parent, name, mode, umask, reply);
+    }
+
+    fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        self.inner.unlink(parent, name, reply);
+    }
+
+    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        self.inner.rmdir(parent, name, reply);
+    }
+
+    fn write(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        data: &[u8],
+        write_flags: u32,
+        flags: i32,
+        lock_owner: Option<u64>,
+        reply: ReplyWrite,
+    ) {
+        self.inner
+            .write(ino, fh, offset, data, write_flags, flags, lock_owner, reply);
+    }
+
+    fn create(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        reply: ReplyCreate,
+    ) {
+        self.inner.create(parent, name, mode, umask, flags, reply);
+    }
+
+    fn setattr(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<fuser::TimeOrNow>,
+        mtime: Option<fuser::TimeOrNow>,
+        ctime: Option<SystemTime>,
+        fh: Option<u64>,
+        crtime: Option<SystemTime>,
+        chgtime: Option<SystemTime>,
+        bkuptime: Option<SystemTime>,
+        flags: Option<u32>,
+        reply: ReplyAttr,
+    ) {
+        self.inner.setattr(
+            ino, mode, uid, gid, size, atime, mtime, ctime, fh, crtime, chgtime, bkuptime, flags,
+            reply,
+        );
+    }
+
+    fn access(&mut self, _req: &Request<'_>, ino: u64, mask: i32, reply: ReplyEmpty) {
+        self.inner.access(ino, mask, reply);
+    }
+
+    fn flush(&mut self, _req: &Request<'_>, ino: u64, fh: u64, lock_owner: u64, reply: ReplyEmpty) {
+        self.inner.flush(ino, fh, lock_owner, reply);
+    }
+
+    fn fsync(&mut self, _req: &Request<'_>, ino: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+        self.inner.fsync(ino, fh, datasync, reply);
+    }
+
+    fn opendir(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+        self.inner.opendir(ino, flags, reply);
+    }
+
+    fn releasedir(&mut self, _req: &Request<'_>, ino: u64, fh: u64, flags: i32, reply: ReplyEmpty) {
+        self.inner.releasedir(ino, fh, flags, reply);
+    }
+
+    fn statfs(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyStatfs) {
+        self.inner.statfs(ino, reply);
+    }
+
+    fn link(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        newparent: u64,
+        newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        self.inner.link(ino, newparent, newname, reply);
+    }
+
+    fn symlink(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        link_name: &OsStr,
+        target: &std::path::Path,
+        reply: ReplyEntry,
+    ) {
+        self.inner.symlink(parent, link_name, target, reply);
+    }
+
+    fn mknod(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        rdev: u32,
+        reply: ReplyEntry,
+    ) {
+        self.inner.mknod(parent, name, mode, umask, rdev, reply);
     }
 }
 
@@ -1178,6 +1446,27 @@ mod tests {
             ),
             libc::EINVAL
         );
+    }
+
+    /// Catalogue members are opened with `FOPEN_KEEP_CACHE` and never with
+    /// direct I/O, so the page cache survives re-opens.
+    #[test]
+    fn members_open_with_keep_cache() {
+        assert_ne!(MEMBER_OPEN_FLAGS & fuser::consts::FOPEN_KEEP_CACHE, 0);
+        assert_eq!(MEMBER_OPEN_FLAGS & fuser::consts::FOPEN_DIRECT_IO, 0);
+    }
+
+    /// Files get the long attribute TTL and directories the short one, so a
+    /// new release shows up in a directory within `dir_ttl`.
+    #[test]
+    fn ttls_are_long_for_files_and_short_for_directories() {
+        let mut config = MountConfig::new("/mnt/unused");
+        assert_eq!(config.ttl_for(EntryKind::File), Duration::from_secs(300));
+        assert_eq!(config.ttl_for(EntryKind::Dir), TTL);
+        config.attr_ttl = Duration::from_secs(42);
+        config.dir_ttl = Duration::from_millis(250);
+        assert_eq!(config.ttl_for(EntryKind::File), Duration::from_secs(42));
+        assert_eq!(config.ttl_for(EntryKind::Dir), Duration::from_millis(250));
     }
 
     #[test]
