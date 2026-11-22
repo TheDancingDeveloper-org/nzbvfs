@@ -31,6 +31,10 @@ const BLOCK_SIZE: u32 = 4096;
 /// without bound.
 const MAX_READ: u32 = 16 * 1024 * 1024;
 
+/// Readahead requested in FUSE_INIT: enough for a 1 MiB read to be served as
+/// one kernel request. The kernel's own proposal is the ceiling; see `init`.
+const MAX_READAHEAD: u32 = 4 * 1024 * 1024;
+
 /// The *arr apps validate a root folder by writing one of these files into it
 /// and immediately unlinking it. They are the only names this mount accepts a
 /// write for, the bytes live in memory only, and nothing is ever persisted.
@@ -436,6 +440,22 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         if let Err(nearest) = config.set_max_background(wanted) {
             let _ = config.set_max_background(nearest);
         }
+        // Ask for a readahead window big enough for 1 MiB reads to stay whole.
+        // fuser caps the request at the kernel's own proposal in FUSE_INIT
+        // (`max_max_readahead`), and it derives `max_pages` from
+        // max(max_write, max_readahead), so no separate page setter exists.
+        // A refused value falls back to that ceiling, and the value that
+        // settled is logged.
+        let negotiated = match config.set_max_readahead(MAX_READAHEAD) {
+            Ok(_) => MAX_READAHEAD,
+            Err(nearest) => {
+                let _ = config.set_max_readahead(nearest);
+                nearest
+            }
+        };
+        log::info!(
+            "nzbvfs: FUSE init: max_readahead={negotiated} bytes (requested {MAX_READAHEAD}), max_background={wanted}"
+        );
         Ok(())
     }
 
