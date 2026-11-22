@@ -61,9 +61,11 @@ jobs:
           context: .
           file: deploy/Dockerfile
           # BuildKit secret, mounted into the one RUN that fetches git
-          # dependencies; it is never written into an image layer.
+          # dependencies; it is never written into an image layer. The form is
+          # ID=ENV (the secret id the Dockerfile mounts, and the runner variable
+          # it is read from); a bare name is not a documented form.
           secret-envs: |
-            APPZ4FUN_CI_READ_TOKEN
+            APPZ4FUN_CI_READ_TOKEN=APPZ4FUN_CI_READ_TOKEN
           push: true
           tags: |
             ${{ steps.name.outputs.image }}:sha-${{ github.sha }}
