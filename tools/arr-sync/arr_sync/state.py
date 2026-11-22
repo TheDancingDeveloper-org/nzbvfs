@@ -60,7 +60,7 @@ DONE = "done"
 CANCELLED = "cancelled"
 
 # Columns added after the first release. An existing database gets them with ALTER TABLE.
-_ADDED_COLUMNS = {"gates_at": "REAL"}
+_ADDED_COLUMNS = {"gates_at": "REAL", "swap_at": "REAL"}
 
 _SWAP_COLUMNS = (
     "key",
@@ -83,6 +83,7 @@ _SWAP_COLUMNS = (
     "started_at",
     "updated_at",
     "gates_at",
+    "swap_at",
 )
 
 
@@ -109,6 +110,9 @@ class SwapRow:
     updated_at: float
     # Probe only (WI-4453): when every probe gate first passed.
     gates_at: float | None = None
+    # Probe only (WI-4453): when the swap was let through by the recycle and cap check.
+    # The delete waits for a healthy audit checked at or after this time.
+    swap_at: float | None = None
 
 
 def day_of(now: float) -> str:
@@ -143,6 +147,14 @@ class SwapStore:
             for name, kind in _ADDED_COLUMNS.items():
                 if name not in present:
                     self._db.execute(f"ALTER TABLE swaps ADD COLUMN {name} {kind}")
+            if "swap_at" not in present:
+                # Probes already past recycle_check predate swap_at. Their last write set the
+                # step that follows it, so updated_at stands in; without it they would wait forever.
+                self._db.execute(
+                    "UPDATE swaps SET swap_at = updated_at WHERE swap_at IS NULL "
+                    "AND direction = 'to_nzb' AND step IN "
+                    "('swap_disk_unmonitor', 'swap_nzb_monitor', 'swap_delete')"
+                )
 
     def get(self, key: str, season: int, episode: int) -> SwapRow | None:
         row = self._db.execute(

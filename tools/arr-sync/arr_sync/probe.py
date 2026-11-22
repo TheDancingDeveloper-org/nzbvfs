@@ -348,7 +348,8 @@ class ProbeCycle:
             )
             return None
         self.store.count_start(DIRECTION, now)
-        return self._set(row, step="swap_disk_unmonitor")
+        # The delete must see an audit checked after this moment, not one from before a hold.
+        return self._set(row, step="swap_disk_unmonitor", swap_at=now)
 
     def _swap_disk_unmonitor(self, row: SwapRow) -> SwapRow:
         episode = _find_by_id(
@@ -369,12 +370,16 @@ class ProbeCycle:
         return self._set(row, step="swap_delete")
 
     def _swap_delete(self, row: SwapRow, snapshot: HealthSnapshot) -> SwapRow | None:
-        """Delete the disk file in the same cycle as a fresh, healthy sample audit."""
+        """Delete the probed disk file, after an audit checked since swap_at is healthy.
+
+        An audit from before swap_at does not count: the recycle and cap check may have held
+        the swap for days, and the delete must follow a fresh audit (WI-4453 done-when 3).
+        """
         nzb_file = self._nzb_file(row)
         if nzb_file is None:
             return self._cancel(row, "nzb file gone before the delete")
         member = snapshot.get(str(nzb_file.get("path") or ""))
-        if member is None or not _checked_since(member, row.gates_at):
+        if member is None or not _checked_since(member, row.swap_at):
             return None
         if member.state != STATE_HEALTHY:
             return self._cancel(row, f"sample audit in the delete cycle is {member.state}")
@@ -385,6 +390,14 @@ class ProbeCycle:
         if disk_episode is None:
             raise SwapError("sonarr-disk episode vanished before its file was deleted")
         file_id = int(disk_episode.get("episodeFileId") or 0)
+        # 0 is a restart after the delete ran but before it was recorded: the probed file is gone.
+        if file_id not in (0, row.original_file_id):
+            # Another file (replaced since the probe) was never judged by the gates. Delete
+            # nothing; restore the disk monitor instead.
+            return self._cancel(
+                row,
+                f"disk file is {file_id}, not the probed {row.original_file_id}; not deleting",
+            )
         disk_files = {
             int(item["id"]) for item in self.disk.list_episode_files(int(row.disk_series_id or 0))
         }

@@ -244,6 +244,11 @@ the mount, as Sonarr sees it), `state`, `confirmed`, `checked_at`,
 `segments_missing` and `reason`. Times are RFC 3339 UTC. A missing or wrong
 key is HTTP 401; a bad filter is HTTP 400.
 
+Health entries are matched to Sonarr files by exact `path`. So nzbvfs and
+`sonarr-nzb` must see the share at the same path (`/mnt/nzbvfs`, as above).
+If the two paths differ, no entry ever matches, and arr-sync probes and swaps
+(WI-4453) wait forever without an error.
+
 Metrics (on `/metrics`): `nzbvfs_audit_members{state}`,
 `nzbvfs_audit_checks_total{outcome="present|missing|unknown"}`,
 `nzbvfs_audit_tripped` and `nzbvfs_audit_paused`.
