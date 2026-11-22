@@ -153,6 +153,7 @@ below. All counters are per process and reset on restart.
 The cache counters stay at zero when no cache is configured, and the
 prefetch gauges do too, since readahead runs only with a cache.
 
+`NZBVFS_PREFETCH_MAX_WINDOW_MIB` (default 16) caps each stream's window.
 `NZBVFS_PREFETCH_CONCURRENCY` (default 16) is one budget shared by every
 open stream. Each stream queues its own readahead and holds at most one
 place in line for the next permit, so N streams each get about 1/N of the
@@ -160,6 +161,50 @@ budget and a stream reading alone gets all of it. `queued` divided by
 `streams_waiting` is the average backlog per stream; a stream that seeks
 drops its old backlog (`dropped_total`). FUSE reads themselves are served
 concurrently, up to 64 at once, and do not use this budget.
+
+## FUSE tuning
+
+Set in the container environment; all optional (WI-4488).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NZBVFS_ATTR_TTL_SECS` | 300 | How long the kernel caches attributes and entries of catalogue files. A member's size and mtime are fixed at intake and a rename through the mount drops the entry, so this is long. A file removed from the catalogue behind the mount's back stays visible for up to this long (opening it fails `ENOENT`). |
+| `NZBVFS_DIR_TTL_SECS` | 1 | The same for directories, which change when a release lands. A new release is visible within this time. New names are visible at once: a failed lookup is never cached. |
+| `NZBVFS_FUSE_THREADS` | 4 | Worker threads for `lookup`, `getattr`, `readdir` and `open`. `1` serves them on the FUSE session thread, as before. |
+| `NZBVFS_READAHEAD_KIB` | 4096 | Kernel readahead, in KiB. |
+| `NZBVFS_PREFETCH_MAX_WINDOW_MIB` | 16 | Cap on one stream's readahead window (was 64). |
+
+**Page cache.** Members are opened with `FOPEN_KEEP_CACHE`, so the kernel
+keeps a file's pages across opens. That is safe because a member's bytes are
+fixed by its stored layout. A repair rebuilds the same bytes; a replacement is
+a new row at the path with a new size or mtime, and the kernel drops the cache
+when it sees either change at the next attribute refresh (at most
+`NZBVFS_ATTR_TTL_SECS` later). Scratch files (the *arr write probes) are
+opened without the flag.
+
+**Threads.** `fuser` 0.16 has one request loop and no cloned `/dev/fuse` worker
+loops, so metadata requests are handed to a small worker pool and answered from
+there, the way reads already are (WI-4442). The catalogue is one SQLite
+connection behind a mutex and `stat`/`list_dir` rebuild the namespace per call,
+so parallel catalogue calls still take turns inside the catalogue; the pool
+stops one slow call parking the session thread, and the long attribute TTL
+keeps most calls from reaching the catalogue at all. Making the catalogue read
+concurrently is separate work.
+
+**Kernel readahead cap.** The kernel caps a FUSE mount's readahead at the
+mount's `read_ahead_kb` in `/sys/class/bdi/<major:minor>/read_ahead_kb`, 128
+by default, whatever `FUSE_INIT` asked for (the log showed `max_readahead`
+negotiated at 128 KiB against 4 MiB requested). After mounting, nzbvfs writes
+`NZBVFS_READAHEAD_KIB` there and logs `bdi <dev> read_ahead_kb <old> -> <new>`.
+Docker usually mounts `/sys` read-only, and then the write fails with a
+warning (`cannot set /sys/class/bdi/.../read_ahead_kb`) and the mount carries
+on at 128 KiB. Either mount `/sys` writable for the container, or set it from
+the host after the container is up, with a one-shot like `mount-guard`:
+
+```sh
+dev=$(findmnt -no MAJ:MIN /mnt/nzbvfs)   # the host path of the mount
+echo 4096 > /sys/class/bdi/$dev/read_ahead_kb
+```
 
 ## Image pins
 

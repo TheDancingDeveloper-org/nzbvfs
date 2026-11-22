@@ -54,6 +54,6 @@ mod dispatch;
 mod fs;
 mod mount;
 
-pub use dispatch::{DEFAULT_MAX_READS, ReadPool};
-pub use fs::{FuseFs, TTL};
+pub use dispatch::{DEFAULT_MAX_READS, MetaPool, ReadPool};
+pub use fs::{DEFAULT_ATTR_TTL, DEFAULT_READ_AHEAD, FuseFs, TTL};
 pub use mount::{MountConfig, mount};

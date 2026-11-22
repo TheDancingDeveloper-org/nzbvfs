@@ -23,6 +23,11 @@ environment, writes it to `$NZBVFS_CONFIG` with mode 0600, and then execs
 | `NZBVFS_CATALOGUE` | no | `/var/lib/nzbvfs/catalogue.sqlite` | SQLite catalogue |
 | `NZBVFS_API_KEY` | no | — | enables the SAB API; read by the binary, never written to the config |
 | `NZBVFS_LISTEN` | no | `0.0.0.0:8080` | SAB API listen address |
+| `NZBVFS_PREFETCH_MAX_WINDOW_MIB` | no | `16` | cap on one stream's readahead window, in MiB (was 64) |
+| `NZBVFS_ATTR_TTL_SECS` | no | `300` | kernel cache lifetime of catalogue file attributes and entries |
+| `NZBVFS_DIR_TTL_SECS` | no | `1` | kernel cache lifetime of directories; a new release is visible within this |
+| `NZBVFS_FUSE_THREADS` | no | `4` | threads serving `lookup`/`getattr`/`readdir`/`open`; `1` = session thread only |
+| `NZBVFS_READAHEAD_KIB` | no | `4096` | kernel readahead requested at mount and written to the mount's `read_ahead_kb` |
 
 `NZBVFS_USENET_SERVERS` must be a JSON array whose entries carry `host`,
 `port`, `username` and `password`; anything else is refused at startup. The
