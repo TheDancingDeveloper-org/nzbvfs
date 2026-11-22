@@ -93,10 +93,23 @@ are dropped, `..` and NUL are refused with `400`.
 - `NZBVFS_HTTP_TOKEN` set: every request, `OPTIONS` included, needs
   `Authorization: Bearer <token>` or HTTP Basic with the token as the
   password (any user name). Compared in constant time. `401` otherwise.
-- Unset: **LAN-only.** Peers outside loopback, RFC 1918, link-local, the
-  tailnet range (100.64.0.0/10) and IPv6 ULA/link-local get `403`, and the
-  server logs a warning at start. Binding `0.0.0.0` inside a container is safe
-  on that basis, but set a token anyway when the port is published.
+- **No peer-IP trust.** An address is not authentication: nothing is served
+  because the client "looks like" the LAN, so a published port is never open
+  by accident. With a token every request needs it, from loopback or
+  anywhere else.
+- Unset or empty, and `NZBVFS_HTTP_LISTEN` **not a loopback address**
+  (`0.0.0.0`, a LAN IP, `[::]`): nzbvfs **refuses to start** with an error
+  naming `NZBVFS_HTTP_LISTEN` and `NZBVFS_HTTP_TOKEN`.
+- Unset or empty, and a loopback listener (`127.0.0.1`, `[::1]`): it serves
+  without authentication and logs once that it is unauthenticated, loopback
+  only. Any local process can read the catalogue, which is the point of that
+  mode (a same-host rclone).
+- In a container, bind `0.0.0.0` and set a token, e.g.
+  `NZBVFS_HTTP_LISTEN=0.0.0.0:8081 NZBVFS_HTTP_TOKEN=<secret>`. rclone passes
+  it with `--webdav-bearer-token` (as in section 6) or as basic auth
+  (`--webdav-user x --webdav-pass "$(rclone obscure "$TOKEN")"`; the token is
+  the password, any user name). The token is never logged. There is no TLS:
+  use the tailnet or a reverse proxy off the host.
 
 ## 5. How a read reaches the engine
 
@@ -188,7 +201,7 @@ are confirmed or changed; treat them as a starting point until then, and check
 ## 7. Try the POC
 
 ```sh
-NZBVFS_HTTP_LISTEN=127.0.0.1:8081 NZBVFS_HTTP_TOKEN=secret nzbvfs
+NZBVFS_HTTP_LISTEN=0.0.0.0:8081 NZBVFS_HTTP_TOKEN=secret nzbvfs
 curl -s -u x:secret -X PROPFIND -H 'Depth: 1' http://127.0.0.1:8081/complete/
 curl -s -u x:secret -r 1000000-1000099 http://127.0.0.1:8081/complete/tv/Show/ep1.mkv | wc -c
 ```
