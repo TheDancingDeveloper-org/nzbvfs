@@ -175,12 +175,22 @@ Set in the container environment; all optional (WI-4488).
 | `NZBVFS_PREFETCH_MAX_WINDOW_MIB` | 16 | Cap on one stream's readahead window (was 64). |
 
 **Page cache.** Members are opened with `FOPEN_KEEP_CACHE`, so the kernel
-keeps a file's pages across opens. That is safe because a member's bytes are
-fixed by its stored layout. A repair rebuilds the same bytes; a replacement is
-a new row at the path with a new size or mtime, and the kernel drops the cache
-when it sees either change at the next attribute refresh (at most
-`NZBVFS_ATTR_TTL_SECS` later). Scratch files (the *arr write probes) are
-opened without the flag.
+keeps a file's pages across opens. A member can change under its path (a
+re-grab of the same release replaces the row; a repair rewrites its layout) and
+the inode is keyed by path, so the mount guards against stale pages three ways:
+
+1. `FUSE_AUTO_INVAL_DATA` is requested at init, so the kernel drops the pages
+   when a refreshed attribute shows a different size or mtime.
+2. `open` remembers a fingerprint of each member row (id, size, mtime, layout).
+   The first open after it changes is answered *without* `FOPEN_KEEP_CACHE`,
+   which makes the kernel drop the pages. This also catches a same-size,
+   same-mtime replacement.
+3. Scratch files (the *arr write probes) are opened without the flag.
+
+Not covered: a member replaced while a handle is held open and its attributes
+are still cached keeps its old pages until the next attribute refresh (at most
+`NZBVFS_ATTR_TTL_SECS`) or re-open. The mount sends no `notify_inval_inode`:
+the catalogue is changed by other components that have no hook into it.
 
 **Threads.** `fuser` 0.16 has one request loop and no cloned `/dev/fuse` worker
 loops, so metadata requests are handed to a small worker pool and answered from
