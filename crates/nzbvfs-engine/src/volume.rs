@@ -40,7 +40,7 @@ struct State {
 /// The window a fresh, or freshly seeked, reader prefetches.
 pub const PREFETCH_MIN_BYTES: u64 = 4 * 1024 * 1024;
 /// The window sequential reads grow to.
-pub const PREFETCH_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const PREFETCH_MAX_BYTES: u64 = crate::prefetch::DEFAULT_MAX_WINDOW;
 /// Started indices remembered per volume before the set is reset.
 const PREFETCH_TRACKED: usize = 4096;
 /// Read runs tracked per volume: concurrent readers of one member (two
@@ -61,6 +61,8 @@ struct Run {
     window: u64,
     /// When the run was last read, in `Prefetch::tick` units.
     used: u64,
+    /// Bytes the reader has consumed in the run; the window grows with them.
+    consumed: u64,
 }
 
 impl Run {
@@ -99,6 +101,13 @@ struct Prefetch {
     tick: u64,
     /// Article indices already started in the current runs.
     started: HashSet<usize>,
+    /// Queued or started articles no reader has read yet: each is either
+    /// counted useful when read or wasted when the run is abandoned.
+    pending: HashSet<usize>,
+    /// The window ceiling, in bytes.
+    max_window: u64,
+    /// The pool, for the read-priority gate.
+    read_pool: Option<PrefetchPool>,
 }
 
 impl Prefetch {
@@ -107,8 +116,34 @@ impl Prefetch {
         self.lane.clear();
         self.runs.clear();
         self.started.clear();
+        self.abandon_pending();
+    }
+
+    /// Articles prefetched and never read, when their run is abandoned.
+    fn abandon_pending(&mut self) {
+        let wasted = self.pending.len() as u64;
+        self.pending.clear();
+        if wasted > 0 {
+            nzbvfs_article::telemetry::global().prefetch_wasted(wasted);
+        }
     }
 }
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        self.abandon_pending();
+    }
+}
+
+/// The window after `consumed` bytes of a run: the minimum plus the bytes
+/// the reader has actually taken, up to `max`.
+fn window_for(consumed: u64, max: u64) -> u64 {
+    PREFETCH_MIN_BYTES.saturating_add(consumed).min(max)
+}
+
+/// Recently located articles kept decoded, so reads inside one article do
+/// not go back to the source for it.
+const HOT_ARTICLES: usize = 2;
 
 pub(crate) struct Volume<S: ByteSource> {
     pub name: String,
@@ -122,6 +157,9 @@ pub(crate) struct Volume<S: ByteSource> {
     /// repair the same article again when no cache is configured.
     repaired: Arc<Mutex<HashMap<usize, Decoded>>>,
     prefetch: OnceLock<Mutex<Prefetch>>,
+    hot: Mutex<Vec<(usize, Span, Decoded)>>,
+    /// Articles fetched by `locate` (steps), for tests and diagnosis.
+    locate_steps: std::sync::atomic::AtomicU64,
 }
 
 impl<S: ByteSource> Volume<S> {
@@ -145,6 +183,8 @@ impl<S: ByteSource> Volume<S> {
             repair: OnceLock::new(),
             repaired: Arc::new(Mutex::new(HashMap::new())),
             prefetch: OnceLock::new(),
+            hot: Mutex::new(Vec::new()),
+            locate_steps: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -164,6 +204,9 @@ impl<S: ByteSource> Volume<S> {
             runs: Vec::new(),
             tick: 0,
             started: HashSet::new(),
+            pending: HashSet::new(),
+            max_window: pool.max_window(),
+            read_pool: Some(pool.clone()),
         }));
     }
 
@@ -195,10 +238,13 @@ impl<S: ByteSource> Volume<S> {
         };
         prefetch.tick += 1;
         let tick = prefetch.tick;
+        let max_window = prefetch.max_window;
         let (plan_end, seek) = match prefetch.runs.iter_mut().find(|run| run.covers(offset)) {
             Some(run) => {
                 if end > run.expected {
-                    run.window = run.window.saturating_mul(2).min(PREFETCH_MAX_BYTES);
+                    // Grow with the bytes taken, not with the reads made.
+                    run.consumed = run.consumed.saturating_add(end - run.expected);
+                    run.window = window_for(run.consumed, max_window);
                     run.expected = end;
                 }
                 run.used = tick;
@@ -209,6 +255,7 @@ impl<S: ByteSource> Volume<S> {
                 // the read at this one is not queued behind it.
                 prefetch.started.clear();
                 prefetch.lane.clear();
+                prefetch.abandon_pending();
                 if prefetch.runs.len() >= PREFETCH_RUNS
                     && let Some(oldest) = prefetch
                         .runs
@@ -222,10 +269,11 @@ impl<S: ByteSource> Volume<S> {
                 prefetch.runs.push(Run {
                     start: offset,
                     expected: end,
-                    window: PREFETCH_MIN_BYTES,
+                    window: PREFETCH_MIN_BYTES.min(max_window),
                     used: tick,
+                    consumed: 0,
                 });
-                (end.saturating_add(PREFETCH_MIN_BYTES), true)
+                (end.saturating_add(PREFETCH_MIN_BYTES.min(max_window)), true)
             }
         };
         let length = self.length().unwrap_or(0);
@@ -233,8 +281,8 @@ impl<S: ByteSource> Volume<S> {
         let (Ok(first), Ok(last)) = (self.index_for(offset), self.index_for(last_byte)) else {
             return None;
         };
-        // An estimate can land one article off either way; widen by one.
-        let first = first.saturating_sub(1);
+        // The read's own article is fetched by the read; an estimate can land
+        // one article short at the far end, so widen by one there only.
         let last = (last + 1).min(self.segments.len().saturating_sub(1));
         Some(Readahead { first, last, seek })
     }
@@ -262,7 +310,8 @@ impl<S: ByteSource> Volume<S> {
                 continue;
             };
             let hint = SizeHint::encoded(segment.encoded_bytes);
-            prefetch.lane.push((id, hint), &self.source, &handle);
+            prefetch.pending.insert(index);
+            prefetch.lane.push(index, (id, hint), &self.source, &handle);
         }
         // A long sequential run must not grow the set without bound; losing
         // it only means a later read may start an already-cached fetch.
@@ -389,6 +438,7 @@ impl<S: ByteSource> Volume<S> {
             if let Some(plan) = deferred.take() {
                 self.queue_readahead(plan);
             }
+            self.note_read(index);
             let from = offset.max(span.begin);
             let to = end.min(span.end);
             if to <= from {
@@ -620,6 +670,9 @@ impl<S: ByteSource> Volume<S> {
     /// stepping one index toward the offset converges without re-guessing the
     /// same article forever (the failure mode at an article boundary).
     async fn locate(&self, offset: u64) -> Result<(usize, Span, Decoded), ReadError> {
+        if let Some(hit) = self.hot_article(offset) {
+            return Ok(hit);
+        }
         let known = {
             let state = self.lock_state()?;
             state
@@ -632,8 +685,14 @@ impl<S: ByteSource> Volume<S> {
         let mut last_error = None;
         for _ in 0..self.segments.len().saturating_add(2) {
             nzbvfs_article::telemetry::global().locate_fetch();
+            self.locate_steps
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // An article no prefetch has started is fetched by this read
+            // alone: it goes ahead of new prefetches until it arrives.
+            let _priority = self.read_priority(index);
             let (span, decoded) = self.fetch_with_repair(index).await?;
             if span.begin <= offset && offset < span.end {
+                self.remember_hot(index, span, &decoded);
                 return Ok((index, span, decoded));
             }
             last_error = Some(format!(
@@ -655,24 +714,128 @@ impl<S: ByteSource> Volume<S> {
         })
     }
 
+    fn hot_article(&self, offset: u64) -> Option<(usize, Span, Decoded)> {
+        let hot = self.hot.lock().ok()?;
+        hot.iter()
+            .find(|(_, span, _)| span.begin <= offset && offset < span.end)
+            .map(|(index, span, decoded)| (*index, *span, decoded.clone()))
+    }
+
+    fn remember_hot(&self, index: usize, span: Span, decoded: &Decoded) {
+        if let Ok(mut hot) = self.hot.lock() {
+            hot.retain(|(known, _, _)| *known != index);
+            if hot.len() >= HOT_ARTICLES {
+                hot.remove(0);
+            }
+            hot.push((index, span, decoded.clone()));
+        }
+    }
+
+    /// A reader took article `index`: a prefetched one was useful.
+    fn note_read(&self, index: usize) {
+        if let Some(prefetch) = self.prefetch.get()
+            && let Ok(mut prefetch) = prefetch.lock()
+            && prefetch.pending.remove(&index)
+        {
+            nzbvfs_article::telemetry::global().prefetch_useful();
+        }
+    }
+
+    /// The read-priority guard, when the read's article is one no prefetch
+    /// has started.
+    fn read_priority(&self, index: usize) -> Option<crate::prefetch::ReadWait> {
+        let prefetch = self.prefetch.get()?.lock().ok()?;
+        if prefetch.started.contains(&index) {
+            return None;
+        }
+        prefetch.read_pool.as_ref().map(PrefetchPool::read_wait)
+    }
+
+    /// Estimate the article covering `offset`, interpolating from the
+    /// nearest article whose extent is known. Between two known spans the
+    /// bytes-per-encoded-byte of the gap itself is used, so an estimate is
+    /// exact for the article right after a known one (a sequential read) and
+    /// close for a seek between known spans; the volume-wide ratio is only
+    /// the fallback when nothing is known.
     fn estimate_index(&self, offset: u64) -> Result<usize, ReadError> {
         if self.segments.is_empty() {
             return Err(ReadError::InvalidLayout {
                 detail: format!("volume {:?} has no segments", self.name),
             });
         }
-        let ratio = {
-            let state = self.lock_state()?;
-            state.ratio.unwrap_or_else(|| {
+        let state = self.lock_state()?;
+        let global = state
+            .ratio
+            .unwrap_or_else(|| {
                 if self.total_encoded > 0 && state.length > 0 {
                     state.length as f64 / self.total_encoded as f64
                 } else {
                     1.0
                 }
             })
+            .max(f64::MIN_POSITIVE);
+        let encoded = |index: usize| {
+            self.segments
+                .get(index)
+                .map_or(1, |segment| segment.encoded_bytes.max(1)) as f64
+        };
+        // Nearest known span at or before the offset, and the nearest after.
+        let mut below: Option<(usize, Span)> = None;
+        let mut above: Option<(usize, Span)> = None;
+        for (index, span) in &state.spans {
+            if span.begin <= offset {
+                if below.is_none_or(|(_, b)| span.begin >= b.begin) {
+                    below = Some((*index, *span));
+                }
+            } else if above.is_none_or(|(_, a)| span.begin < a.begin) {
+                above = Some((*index, *span));
+            }
         }
-        .max(f64::MIN_POSITIVE);
-        let target = (offset as f64 / ratio) as u64;
+        let last = self.segments.len() - 1;
+        let anchored = match (below, above) {
+            (Some((lo_index, lo)), above) => {
+                // Local ratio across the gap to the next known span.
+                let ratio = above
+                    .and_then(|(hi_index, hi)| {
+                        let encoded_gap: f64 = (lo_index + 1..hi_index).map(encoded).sum();
+                        let bytes_gap = hi.begin.saturating_sub(lo.end) as f64;
+                        (encoded_gap > 0.0 && bytes_gap > 0.0).then(|| bytes_gap / encoded_gap)
+                    })
+                    .unwrap_or(global)
+                    .max(f64::MIN_POSITIVE);
+                let want = offset.saturating_sub(lo.end) as f64;
+                let mut acc = 0f64;
+                let mut index = lo_index + 1;
+                while index < last {
+                    acc += encoded(index) * ratio;
+                    if acc > want {
+                        break;
+                    }
+                    index += 1;
+                }
+                let ceiling = above.map_or(last, |(hi_index, _)| hi_index.saturating_sub(1));
+                Some(index.min(ceiling.max(lo_index)).min(last))
+            }
+            (None, Some((hi_index, hi))) => {
+                // Walk back from the next known span.
+                let want = hi.begin.saturating_sub(offset) as f64;
+                let mut acc = 0f64;
+                let mut index = hi_index;
+                while index > 0 {
+                    index -= 1;
+                    acc += encoded(index) * global;
+                    if acc >= want {
+                        break;
+                    }
+                }
+                Some(index)
+            }
+            (None, None) => None,
+        };
+        if let Some(index) = anchored {
+            return Ok(index);
+        }
+        let target = (offset as f64 / global) as u64;
         let mut seen = 0u64;
         for (index, segment) in self.segments.iter().enumerate() {
             seen = seen.saturating_add(segment.encoded_bytes.max(1));
@@ -1102,5 +1265,159 @@ mod prefetch_tests {
         volume.read_at(ARTICLE, &mut buf).await.unwrap();
         assert_eq!(buf[0], 1);
         assert_eq!(runs(&volume).len(), 1);
+    }
+
+    /// Articles whose decoded sizes differ from their (uniform) encoded
+    /// sizes, as real yEnc posts do: the NZB estimate is off by a varying
+    /// amount, so only interpolation from known spans converges.
+    struct Varied {
+        begins: Vec<u64>,
+    }
+
+    impl Varied {
+        fn new(articles: usize) -> Self {
+            let mut begins = vec![0u64];
+            for n in 0..articles {
+                let size = 65_536 + (n as u64 * 7_919) % 4_001 - 2_000;
+                begins.push(begins[n] + size);
+            }
+            Varied { begins }
+        }
+    }
+
+    impl ArticleSource for Varied {
+        async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            let n: usize = id
+                .as_str()
+                .trim_start_matches(|c: char| !c.is_ascii_digit())
+                .split('@')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let (begin, end) = (self.begins[n], self.begins[n + 1]);
+            Ok(Decoded {
+                begin,
+                end,
+                data: Bytes::from(vec![n as u8; (end - begin) as usize]),
+                crc_ok: Some(true),
+                meta: Default::default(),
+            })
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
+        }
+    }
+
+    /// WI-4485 item 4: 500 sequential 128 KiB reads from a cold mid-file
+    /// start walk at most one article per article touched, however far the
+    /// NZB's encoded sizes are from the decoded extents.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sequential_reads_locate_at_most_one_step_per_article() {
+        const COUNT: usize = 2_000;
+        let source = Arc::new(Varied::new(COUNT));
+        let segments = (0..COUNT)
+            .map(|n| SegmentRef {
+                message_id: format!("<v{n}@locate.test>"),
+                number: n as u32 + 1,
+                encoded_bytes: 70_000,
+            })
+            .collect();
+        let volume = Volume::new("v".into(), segments, source.clone()).unwrap();
+        volume.init().await.unwrap();
+        let start = source.begins[400] + 12_345;
+        let read = 128 * 1024usize;
+        let mut buf = vec![0u8; read];
+        for n in 0..500u64 {
+            let offset = start + n * read as u64;
+            volume.read_at(offset, &mut buf).await.unwrap();
+        }
+        let first = volume.index_for(start).unwrap();
+        let last = volume.index_for(start + 500 * read as u64 - 1).unwrap();
+        let touched = (last - first + 1) as u64;
+        let steps = volume.locate_steps.load(Ordering::Relaxed);
+        // init() fetches two articles outside locate; the cold first read may
+        // walk a few articles to land, every later one is exact.
+        assert!(
+            steps <= touched + 3,
+            "{steps} locate steps for {touched} articles"
+        );
+    }
+
+    /// WI-4485 item 2: the window grows with the bytes consumed, not with the
+    /// number of reads, and never past the configured ceiling.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_window_grows_per_byte_consumed_up_to_the_configured_max() {
+        let source = Arc::new(SlowSource::default());
+        let volume = sized_volume(source.clone(), 'a', 200);
+        volume.attach_prefetch(&PrefetchPool::new(2));
+        let mut buf = [0u8; 16];
+        for n in 0..10u64 {
+            volume.read_at(n * 16, &mut buf).await.unwrap();
+        }
+        let window = runs(&volume)[0].window;
+        assert!(
+            window <= PREFETCH_MIN_BYTES + 160,
+            "ten tiny reads doubled the window to {window}"
+        );
+
+        let capped = sized_volume(source, 'b', 200);
+        capped.attach_prefetch(&PrefetchPool::new(2).with_max_window(2 * 1024 * 1024));
+        for n in 0..40u64 {
+            capped.read_at(n * ARTICLE, &mut buf).await.unwrap();
+        }
+        let window = runs(&capped)[0].window;
+        assert!(window <= 2 * 1024 * 1024, "window {window} past the max");
+    }
+
+    /// WI-4485 item 2: a sequential read of 2 MiB fetches about what it
+    /// consumed plus the window, not the volume.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn readahead_stays_bounded_by_the_bytes_consumed() {
+        let source = Arc::new(SlowSource::default());
+        let volume = sized_volume(source.clone(), 'a', 1_000);
+        volume.attach_prefetch(&PrefetchPool::new(8));
+        let mut buf = vec![0u8; 128 * 1024];
+        for n in 0..16u64 {
+            volume.read_at(n * 128 * 1024, &mut buf).await.unwrap();
+        }
+        settle(&source, 1).await;
+        let consumed = 2 * 1024 * 1024u64;
+        // The test source is not single-flight, so each read's own article
+        // is fetched once more beside its prefetch.
+        let bound = (2 * consumed + window_for(consumed, PREFETCH_MAX_BYTES)) / ARTICLE + 4;
+        let calls = source.calls.load(Ordering::SeqCst) as u64;
+        assert!(calls <= bound, "{calls} fetches for a bound of {bound}");
+        assert!(calls < 200, "the window ran away: {calls}");
+    }
+
+    /// Reads mark the articles they take as no longer pending: they were
+    /// useful, and only the unread rest is wasted when the run stops.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_articles_leave_the_pending_set() {
+        let source = Arc::new(SlowSource::default());
+        let volume = sized_volume(source, 'a', 100);
+        volume.attach_prefetch(&PrefetchPool::new(4));
+        let mut buf = [0u8; 16];
+        for n in 0..4u64 {
+            volume.read_at(n * ARTICLE, &mut buf).await.unwrap();
+        }
+        {
+            let prefetch = volume.prefetch.get().unwrap().lock().unwrap();
+            assert!((0..4).all(|n| !prefetch.pending.contains(&n)));
+            assert!(prefetch.pending.contains(&10));
+        }
+        volume.stop_prefetch();
+        assert!(
+            volume
+                .prefetch
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .pending
+                .is_empty()
+        );
     }
 }
