@@ -2658,6 +2658,7 @@ version = "0.2.0"
 source = "git+https://github.com/Appz4Fun/par-rs?rev=13fba5deb6ffba8bd06930ae4d5ed25dcb821373#13fba5deb6ffba8bd06930ae4d5ed25dcb821373"
 dependencies = [
  "crc32fast",
+ "libc",
  "md-5 0.10.6",
  "memchr",
  "thiserror 2.0.21",
