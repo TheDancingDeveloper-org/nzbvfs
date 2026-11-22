@@ -1695,6 +1695,10 @@ mod prefetch_tests {
         wire: tokio::sync::Mutex<()>,
         requested: AtomicUsize,
         size: u64,
+        /// Every `fast_every`th article answers in 20 ms (a cache hit); 0 = none.
+        fast_every: u64,
+        /// The ordinary article latency.
+        latency: Duration,
         cells: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Decoded>>>>,
     }
 
@@ -1722,7 +1726,13 @@ mod prefetch_tests {
             let decoded = cell
                 .get_or_init(|| async move {
                     self.requested.fetch_add(size as usize, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let fast = self.fast_every != 0 && n % self.fast_every == 3;
+                    tokio::time::sleep(if fast {
+                        Duration::from_millis(20)
+                    } else {
+                        self.latency
+                    })
+                    .await;
                     {
                         let _wire = self.wire.lock().await;
                         // A 24 MB/s provider ceiling shared by every stream.
@@ -1751,13 +1761,38 @@ mod prefetch_tests {
     /// the bytes it delivers (window overshoot and the open burst included).
     #[tokio::test(start_paused = true)]
     async fn twelve_readers_share_fairly_and_over_fetch_little() {
+        twelve_readers(Duration::from_secs(1), 0).await;
+    }
+
+    /// The same defaults at 50 ms and at 3 s article latency: scheduling does
+    /// not hinge on the latency being what the estimate expects.
+    #[tokio::test(start_paused = true)]
+    async fn twelve_readers_stay_fair_at_50ms_latency() {
+        twelve_readers(Duration::from_millis(50), 0).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn twelve_readers_stay_fair_at_3s_latency() {
+        twelve_readers(Duration::from_secs(3), 0).await;
+    }
+
+    /// The same with one article in ten answering in 20 ms, as a proxy cache
+    /// hit or a joined fetch would: the fast samples must not starve anyone.
+    #[tokio::test(start_paused = true)]
+    async fn twelve_readers_stay_fair_with_fast_samples_mixed_in() {
+        twelve_readers(Duration::from_secs(1), 10).await;
+    }
+
+    async fn twelve_readers(latency: Duration, fast_every: u64) {
         const SIZE: u64 = 750_000;
         const READERS: usize = 12;
-        const BYTES: u64 = 32 * 1024 * 1024;
+        const BYTES: u64 = 85 * 1024 * 1024;
         let source = Arc::new(Capped {
             wire: tokio::sync::Mutex::new(()),
             requested: AtomicUsize::new(0),
             size: SIZE,
+            fast_every,
+            latency,
             cells: Mutex::new(HashMap::new()),
         });
         let pool = PrefetchPool::new(192);
