@@ -61,7 +61,7 @@ impl Member {
         if let Some(name) = self.release_name.as_deref().filter(|name| !name.is_empty()) {
             return name.to_string();
         }
-        parent_dir_name(&self.path)
+        release_dir_name(&self.path)
     }
 
     /// Parse the stored layout. A ready row always has one; pending and failed
@@ -126,13 +126,28 @@ impl NewMember {
     }
 }
 
-/// The name of the directory a path sits in: the last component above the
-/// file. `/` and paths with no parent give `download`, as SAB's default does.
-pub(crate) fn parent_dir_name(path: &str) -> String {
+/// True for a directory name that sits inside a release rather than naming
+/// one: `Season 1`, `Season_02`, `Series 3`, `S01`, `Specials`.
+fn is_season_dir(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower == "specials" {
+        return true;
+    }
+    let rest = ["season", "series", "s"]
+        .iter()
+        .find_map(|p| lower.strip_prefix(p))
+        .map(|r| r.trim_start_matches([' ', '_', '.', '-']));
+    matches!(rest, Some(r) if !r.is_empty() && r.len() <= 3 && r.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The release directory a path sits under: the nearest ancestor that is not
+/// a season subfolder. Never returns `Season 1` for a season pack.
+pub(crate) fn release_dir_name(path: &str) -> String {
     std::path::Path::new(path)
-        .parent()
-        .and_then(|dir| dir.file_name())
-        .and_then(|name| name.to_str())
+        .ancestors()
+        .skip(1)
+        .filter_map(|dir| dir.file_name().and_then(|n| n.to_str()))
+        .find(|name| !is_season_dir(name))
         .unwrap_or("download")
         .to_string()
 }
@@ -172,4 +187,20 @@ pub struct DirEntry {
     pub kind: EntryKind,
     pub size: u64,
     pub mtime: i64,
+}
+
+#[cfg(test)]
+mod release_dir_tests {
+    use super::release_dir_name;
+
+    #[test]
+    fn season_subfolders_are_walked_past() {
+        assert_eq!(
+            release_dir_name("/tv/Show.S01.1080p/Season 1/e01.mkv"),
+            "Show.S01.1080p"
+        );
+        assert_eq!(release_dir_name("/tv/Rel/S02/e01.mkv"), "Rel");
+        assert_eq!(release_dir_name("/tv/Rel/e01.mkv"), "Rel");
+        assert_eq!(release_dir_name("/e01.mkv"), "download");
+    }
 }

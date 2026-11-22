@@ -1680,6 +1680,49 @@ mod prefetch_tests {
         assert_eq!(stats.ttfb_buckets[TTFB_COUNT], 1, "{stats:?}");
     }
 
+    /// WI-4490 review: with the default burst on, a first read at a mid offset
+    /// (resume, seek-on-open) is not queued behind the burst, on a roomy pool
+    /// and on one the burst alone could fill.
+    #[tokio::test(start_paused = true)]
+    async fn a_mid_offset_first_read_is_not_queued_behind_the_burst() {
+        const SIZE: u64 = 750_000;
+        for capacity in [192usize, 4] {
+            let source = Link::new(SIZE);
+            let volume = link_volume(source, 'a', 400, SIZE);
+            volume.attach_prefetch(&PrefetchPool::new(capacity));
+            let mut buf = vec![0u8; 4096];
+            let started = tokio::time::Instant::now();
+            volume.read_at(200 * SIZE + 10, &mut buf).await.unwrap();
+            let ttfb = started.elapsed();
+            assert!(
+                ttfb < LATENCY * 2,
+                "capacity {capacity}: mid-offset TTFB {ttfb:?}"
+            );
+        }
+    }
+
+    /// WI-4490 review: a seek while the tail burst is still running gets its
+    /// own article in about one latency.
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_during_the_tail_burst_is_not_queued_behind_it() {
+        const SIZE: u64 = 750_000;
+        for capacity in [192usize, 4] {
+            let source = Link::new(SIZE);
+            let volume = link_volume(source, 'a', 400, SIZE);
+            volume.attach_prefetch(&PrefetchPool::new(capacity));
+            let mut buf = vec![0u8; 4096];
+            volume.read_at(0, &mut buf).await.unwrap();
+            // The burst is still in flight; seek far away.
+            let started = tokio::time::Instant::now();
+            volume.read_at(250 * SIZE + 10, &mut buf).await.unwrap();
+            let ttfb = started.elapsed();
+            assert!(
+                ttfb < LATENCY * 2,
+                "capacity {capacity}: seek TTFB {ttfb:?}"
+            );
+        }
+    }
+
     /// WI-4490: two sequential streams split the in-flight budget fairly.
     #[tokio::test(start_paused = true)]
     async fn two_streams_split_the_budget_fairly() {

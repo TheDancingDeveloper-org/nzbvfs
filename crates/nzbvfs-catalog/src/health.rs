@@ -309,6 +309,6 @@ impl AuditStore for Catalog {
 fn release_of_row(path: &str, stored: Option<String>) -> String {
     match stored.filter(|name| !name.is_empty()) {
         Some(name) => name,
-        None => crate::model::parent_dir_name(path),
+        None => crate::model::release_dir_name(path),
     }
 }

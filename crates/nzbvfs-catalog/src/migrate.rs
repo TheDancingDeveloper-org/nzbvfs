@@ -48,12 +48,45 @@ pub(crate) fn apply(conn: &mut Connection) -> Result<u32> {
         tx.commit()?;
     }
 
+    backfill_release_names(conn)?;
+
     let found: i64 = conn.query_row(
         "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
         [],
         |row| row.get(0),
     )?;
     u32::try_from(found).map_err(|_| CatalogError::Corrupt("negative schema version".into()))
+}
+
+/// Fill `release_name` on rows written before it existed (WI-4486). Idempotent:
+/// copies a sibling's name within the same SAB job, else derives it from the
+/// path, walking past `Season N` subfolders. Touches only NULL/empty rows.
+fn backfill_release_names(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE members SET release_name = (
+             SELECT s.release_name FROM members s
+             WHERE s.sab_nzo_id = members.sab_nzo_id
+               AND s.release_name IS NOT NULL AND s.release_name != ''
+             LIMIT 1)
+         WHERE (release_name IS NULL OR release_name = '') AND sab_nzo_id IS NOT NULL",
+        [],
+    )?;
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, path FROM members WHERE release_name IS NULL OR release_name = ''",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    for (id, path) in rows {
+        tx.execute(
+            "UPDATE members SET release_name = ?1 WHERE id = ?2",
+            rusqlite::params![crate::model::release_dir_name(&path), id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub(crate) fn version(conn: &Connection) -> Result<u32> {
@@ -73,6 +106,47 @@ mod tests {
 
     /// A catalogue written by the v3 binary, then opened by this one: the
     /// v4 migration runs on the existing rows and adds `member_health`.
+    #[test]
+    fn season_pack_rows_are_backfilled_with_the_release_dir() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for (version, sql) in MIGRATIONS.iter().take(4) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+        for (path, nzo) in [
+            ("/tv/Show.S01.1080p/Season 1/e01.mkv", "n1"),
+            ("/tv/Show.S01.1080p/Season 1/e02.mkv", "n1"),
+            ("/tv/Other.S02/Season 2/e01.mkv", "n2"),
+        ] {
+            conn.execute(
+                "INSERT INTO members (path, nzb_blob, member_index, size, mtime, state, sab_nzo_id)
+                 VALUES (?1, x'00', 0, 1, 1, 'pending', ?2)",
+                rusqlite::params![path, nzo],
+            )
+            .unwrap();
+        }
+        apply(&mut conn).unwrap();
+        let names: Vec<String> = conn
+            .prepare("SELECT release_name FROM members ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(names, ["Show.S01.1080p", "Show.S01.1080p", "Other.S02"]);
+        // Idempotent.
+        apply(&mut conn).unwrap();
+    }
+
     #[test]
     fn a_version_three_catalogue_gains_member_health() {
         let mut conn = Connection::open_in_memory().unwrap();

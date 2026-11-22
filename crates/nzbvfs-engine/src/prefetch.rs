@@ -342,14 +342,19 @@ impl PrefetchPool {
     pub fn lane(&self) -> Lane {
         let state = LaneState::default();
         let delivered = Arc::new(AtomicU64::new(0));
-        self.lanes
+        let mut lanes = self
+            .lanes
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(LaneMeta {
-                inflight: Arc::downgrade(&state.inflight),
-                delivered: Arc::downgrade(&delivered),
-                since: std::time::Instant::now(),
-            });
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Prune dead lanes here too, so the list stays bounded without a
+        // /metrics scrape.
+        lanes.retain(|l| l.inflight.strong_count() > 0);
+        lanes.push(LaneMeta {
+            inflight: Arc::downgrade(&state.inflight),
+            delivered: Arc::downgrade(&delivered),
+            since: std::time::Instant::now(),
+        });
+        drop(lanes);
         Lane {
             pool: self.clone(),
             state: Arc::new(Mutex::new(state)),
@@ -646,6 +651,18 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the lane did not settle within 2 s");
+    }
+
+    /// Opening and dropping many lanes keeps the registry bounded, with no
+    /// metrics scrape to prune it.
+    #[tokio::test]
+    async fn dead_lanes_are_pruned_without_a_scrape() {
+        let pool = PrefetchPool::new(2);
+        for _ in 0..1000 {
+            drop(pool.lane());
+        }
+        let len = pool.lanes.lock().unwrap().len();
+        assert!(len <= 1, "{len} lane entries kept");
     }
 
     /// Aborting a lane's running fetches gives their permits back and drops
