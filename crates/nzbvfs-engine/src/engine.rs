@@ -10,6 +10,9 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+
 use nzbvfs_nzb::Nzb;
 
 use crate::error::{OpenError, invalid};
@@ -24,12 +27,17 @@ use crate::volume::Volume;
 
 pub const DEFAULT_MAX_OPEN: usize = 64;
 
+/// Members probed at once by the background intake pass, engine-wide.
+pub const DEFAULT_PROBE_CONCURRENCY: usize = 4;
+
 pub struct Engine<S: ByteSource> {
     source: Arc<S>,
     max_open: usize,
     repair: Option<RepairPolicy>,
     prefetch: Option<PrefetchPool>,
     probe: Option<Arc<ProbeStore>>,
+    probe_limit: Arc<Semaphore>,
+    probe_jobs: Mutex<Vec<JoinHandle<()>>>,
     cache: Mutex<Cache<S>>,
 }
 
@@ -98,6 +106,8 @@ impl<S: ByteSource> Engine<S> {
             repair: None,
             prefetch: None,
             probe: None,
+            probe_limit: Arc::new(Semaphore::new(DEFAULT_PROBE_CONCURRENCY)),
+            probe_jobs: Mutex::new(Vec::new()),
             cache: Mutex::new(Cache::new(max_open)),
         }
     }
@@ -112,6 +122,8 @@ impl<S: ByteSource> Engine<S> {
             repair: Some(repair),
             prefetch: None,
             probe: None,
+            probe_limit: Arc::new(Semaphore::new(DEFAULT_PROBE_CONCURRENCY)),
+            probe_jobs: Mutex::new(Vec::new()),
             cache: Mutex::new(Cache::new(max_open)),
         }
     }
@@ -132,7 +144,7 @@ impl<S: ByteSource> Engine<S> {
     /// Cap each stream's readahead window at `bytes` (default 64 MiB). Call
     /// after [`Self::with_prefetch`]; without prefetch it does nothing.
     pub fn with_prefetch_window(mut self, bytes: u64) -> Self {
-        self.prefetch = self.prefetch.map(|pool| pool.with_max_window(bytes));
+        self.prefetch = self.prefetch.take().map(|pool| pool.with_max_window(bytes));
         self
     }
 
@@ -146,7 +158,7 @@ impl<S: ByteSource> Engine<S> {
         burst_head: u64,
         burst_tail: u64,
     ) -> Self {
-        self.prefetch = self.prefetch.map(|pool| {
+        self.prefetch = self.prefetch.take().map(|pool| {
             pool.with_stream_inflight(stream_inflight)
                 .with_window_floor(window_floor)
                 .with_burst(burst_head, burst_tail)
@@ -159,6 +171,42 @@ impl<S: ByteSource> Engine<S> {
     pub fn with_probe_store(mut self, store: Arc<ProbeStore>) -> Self {
         self.probe = Some(store);
         self
+    }
+
+    /// Probe at most `n` members at once in the background intake pass
+    /// (default 4, at least 1). Call before any release is opened.
+    pub fn with_probe_concurrency(mut self, n: usize) -> Self {
+        self.probe_limit = Arc::new(Semaphore::new(n.max(1)));
+        self
+    }
+
+    /// Wait for every background probe pass started so far to finish.
+    /// Shutdown calls this (or [`Self::cancel_probes`]); reads never need it.
+    pub async fn wait_probes(&self) {
+        loop {
+            let jobs = self.take_probe_jobs();
+            if jobs.is_empty() {
+                return;
+            }
+            for job in jobs {
+                let _ = job.await;
+            }
+        }
+    }
+
+    /// Abort every background probe pass. A member whose pass is cut short
+    /// simply keeps reading articles; nothing partial is stored.
+    pub fn cancel_probes(&self) {
+        for job in self.take_probe_jobs() {
+            job.abort();
+        }
+    }
+
+    fn take_probe_jobs(&self) -> Vec<JoinHandle<()>> {
+        self.probe_jobs
+            .lock()
+            .map(|mut jobs| std::mem::take(&mut *jobs))
+            .unwrap_or_default()
     }
 
     /// Attribute fetched bytes to the current in-flight level; call about
@@ -223,7 +271,7 @@ impl<S: ByteSource> Engine<S> {
             release: release_name,
         });
         let (layout, members) = open::build(self.source.clone(), nzb, context).await?;
-        self.attach_probe(release_id, &members, true).await;
+        self.attach_probe_sync(release_id, &members);
         let release = Arc::new(Release {
             id: release_id.to_string(),
             layout: layout.clone(),
@@ -231,6 +279,9 @@ impl<S: ByteSource> Engine<S> {
             repair_status: status,
         });
         self.store(&release)?;
+        // Published: the caller can serve the release now. The probe pass
+        // runs behind it, so intake time does not grow with the member count.
+        self.spawn_probe_pass(release_id, &members);
         Ok(release)
     }
 
@@ -320,32 +371,42 @@ impl<S: ByteSource> Engine<S> {
         }
     }
 
-    /// Attach the probe cache to a release's members and, at intake, record
-    /// the ranges of any member that has none. A failed pass is logged and
-    /// leaves the member reading articles as before.
-    async fn attach_probe(&self, release_id: &str, members: &[Arc<Member<S>>], record: bool) {
+    /// Record, in the background, the ranges of every member that has none.
+    /// Each member is one task; a shared semaphore bounds how many run at
+    /// once. Reads that arrive first take the normal path. A failed pass is
+    /// logged and leaves the member reading articles as before.
+    fn spawn_probe_pass(&self, release_id: &str, members: &[Arc<Member<S>>]) {
         let Some(store) = &self.probe else { return };
-        self.attach_probe_sync(release_id, members);
-        if !record {
-            return;
-        }
+        let mut spawned = Vec::new();
         for (index, member) in members.iter().enumerate() {
             let key = probe::member_key(release_id, index, member.name(), member.size());
             if store.has(&key) {
                 continue;
             }
-            let result = async {
-                let ranges =
-                    probe::plan_ranges(member.as_ref(), member.size(), store.member_cap()).await?;
-                store.put(&key, ranges)
-            }
-            .await;
-            if let Err(error) = result {
-                log::warn!(
-                    "nzbvfs: probe pass for {release_id} member {:?} failed: {error}",
-                    member.name()
-                );
-            }
+            let (store, member, limit) = (store.clone(), member.clone(), self.probe_limit.clone());
+            let release_id = release_id.to_string();
+            spawned.push(tokio::spawn(async move {
+                let Ok(_permit) = limit.acquire_owned().await else {
+                    return;
+                };
+                let result = async {
+                    let ranges =
+                        probe::plan_ranges(member.as_ref(), member.size(), store.member_cap())
+                            .await?;
+                    store.put(&key, ranges)
+                }
+                .await;
+                if let Err(error) = result {
+                    log::warn!(
+                        "nzbvfs: probe pass for {release_id} member {:?} failed: {error}",
+                        member.name()
+                    );
+                }
+            }));
+        }
+        if let Ok(mut jobs) = self.probe_jobs.lock() {
+            jobs.retain(|job| !job.is_finished());
+            jobs.extend(spawned);
         }
     }
 
@@ -392,6 +453,12 @@ impl<S: ByteSource> Engine<S> {
             .states
             .put(release.id.clone(), release.repair_status.clone());
         Ok(())
+    }
+}
+
+impl<S: ByteSource> Drop for Engine<S> {
+    fn drop(&mut self) {
+        self.cancel_probes();
     }
 }
 

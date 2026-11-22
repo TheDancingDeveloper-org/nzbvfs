@@ -121,6 +121,7 @@ async fn probe_shaped_reads_after_intake_fetch_nothing_and_survive_restart() {
     let store = Arc::new(ProbeStore::open(&probe_dir, 2 * 1024 * 1024, 64 * 1024 * 1024).unwrap());
     let engine = Engine::with_default_capacity(source.clone()).with_probe_store(store.clone());
     let opened = engine.open("rel", &nzb).await.unwrap();
+    engine.wait_probes().await;
     let after_intake = source.fetches.load(Ordering::SeqCst);
     assert!(after_intake > 0, "intake read the articles once");
     assert!(
