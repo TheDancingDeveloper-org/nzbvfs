@@ -61,8 +61,21 @@ struct OpenHandle<S: ByteSource> {
     /// The catalogue row, so a read that finds an article missing can mark it
     /// suspect for the auditor (WI-4450).
     member_id: i64,
+    /// The release directory's name, the `release=` key on every log line.
+    release_name: String,
     size: u64,
     mtime: i64,
+}
+
+/// The release a catalogue row belongs to, named as SAB shows it: the
+/// directory above the member file (`release=` in the log lines).
+fn release_name_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("download")
+        .to_string()
 }
 
 /// Whether a read ended because an article is gone from every server. Such a
@@ -365,8 +378,9 @@ impl<S: ByteSource> FuseFs<S> {
             .layout()
             .map_err(|error| {
                 log::debug!(
-                    "nzbvfs: open {}: stored layout is unreadable: {error}",
-                    row.path
+                    "nzbvfs: open title_id={} release={}: stored layout is unreadable: {error}",
+                    row.id,
+                    release_name_of(&row.path)
                 );
                 libc::EIO
             })?
@@ -386,9 +400,9 @@ impl<S: ByteSource> FuseFs<S> {
             .reopen(&release_id, layout, password.as_deref())
             .map_err(|error| {
                 log::debug!(
-                    "nzbvfs: open {} release={}: reopen failed: {error}",
-                    row.path,
-                    release_id
+                    "nzbvfs: open title_id={} release={}: reopen failed: {error}",
+                    row.id,
+                    release_name_of(&row.path)
                 );
                 libc::EIO
             })?;
@@ -398,6 +412,7 @@ impl<S: ByteSource> FuseFs<S> {
             member,
             release_id,
             member_id: row.id,
+            release_name: release_name_of(&row.path),
             size: row.size,
             mtime: row.mtime,
         };
@@ -581,17 +596,20 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         let member = handle.member.clone();
         let release_id = handle.release_id.clone();
         let member_id = handle.member_id;
+        let release_name = handle.release_name.clone();
         let catalog = self.catalog.clone();
         let offset = match u64::try_from(offset) {
             Ok(offset) => offset,
             Err(_) => {
-                log::debug!("nzbvfs: read release={release_id} offset={offset}: negative offset");
+                log::debug!(
+                    "nzbvfs: read title_id={member_id} release={release_name} offset={offset}: negative offset"
+                );
                 return reply.error(libc::EINVAL);
             }
         };
         if size > MAX_READ {
             log::debug!(
-                "nzbvfs: read release={release_id} offset={offset} len={size}: request too large"
+                "nzbvfs: read title_id={member_id} release={release_name} offset={offset} len={size}: request too large"
             );
             return reply.error(libc::EINVAL);
         }
@@ -604,19 +622,19 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
             move |outcome, elapsed| {
                 if elapsed >= SLOW_READ {
                     log::warn!(
-                        "nzbvfs: slow read release={release_id} offset={offset} len={size} took {elapsed:?} ok={}",
+                        "nzbvfs: slow read title_id={member_id} release={release_name} offset={offset} len={size} took {elapsed:?} ok={}",
                         outcome.is_ok()
                     );
                 } else {
                     log::trace!(
-                        "nzbvfs: read release={release_id} offset={offset} len={size} took {elapsed:?}"
+                        "nzbvfs: read title_id={member_id} release={release_name} offset={offset} len={size} took {elapsed:?}"
                     );
                 }
                 match outcome {
                     Ok(data) => reply.data(&data),
                     Err(error) => {
                         log::debug!(
-                            "nzbvfs: read release={release_id} offset={offset} len={size} failed: {error}"
+                            "nzbvfs: read title_id={member_id} release={release_name} offset={offset} len={size} failed: {error}"
                         );
                         if is_missing_article(&error) {
                             // A playback read found an article gone: the title
@@ -625,7 +643,9 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
                             if let Err(mark) =
                                 catalog.mark_suspect(member_id, now, "playback read: article missing")
                             {
-                                log::warn!("nzbvfs: cannot mark member {member_id} suspect: {mark}");
+                                log::warn!(
+                                    "nzbvfs: cannot mark title_id={member_id} release={release_name} suspect: {mark}"
+                                );
                             }
                         }
                         let errno = match timeouts.lock() {
