@@ -672,3 +672,16 @@ may consider it more useful to permit linking proprietary applications with
 the library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.  But first, please read
 <https://www.gnu.org/licenses/why-not-lgpl.html>.
+
+------------------------------------------------------------------------
+
+Additional Permission under GNU GPL version 3 section 7 (Linking Exception):
+
+As a special exception to the GNU General Public License v3.0, the copyright
+holder of `nzbvfs` gives permission to link this program with the `zipfast`
+and `zip-container` libraries (`Appz4Fun/zipfast`, owned by Allen Swackhamer /
+`xbmc4lyfe`) and to distribute the resulting compiled executables without
+distributing the source code for `zipfast` or `zip-container`. This exception
+applies only to `zipfast` and `zip-container` when used under a separate
+license grant from their copyright holder, and does not grant any third party
+a license to use, copy, or obtain `zipfast` or `zip-container`.
