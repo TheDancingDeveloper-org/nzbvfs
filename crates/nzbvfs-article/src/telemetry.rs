@@ -50,10 +50,11 @@ impl Phase {
 pub enum Client {
     Atlas,
     A4f,
+    NzbNntp,
 }
 
 impl Client {
-    const ALL: [Client; 2] = [Client::Atlas, Client::A4f];
+    const ALL: [Client; 3] = [Client::Atlas, Client::A4f, Client::NzbNntp];
 
     fn index(self) -> usize {
         self as usize
@@ -63,6 +64,7 @@ impl Client {
         match self {
             Client::Atlas => "atlas",
             Client::A4f => "a4f",
+            Client::NzbNntp => "nzb-nntp",
         }
     }
 }
@@ -151,7 +153,8 @@ pub struct TelemetrySnapshot {
 }
 
 pub struct Telemetry {
-    clients: [ClientStats; 2],
+    clients: [ClientStats; 3],
+    pipeline_depths: Mutex<BTreeMap<u64, (String, usize)>>,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     cache_evictions: AtomicU64,
@@ -186,7 +189,8 @@ impl Drop for InflightGuard {
 impl Telemetry {
     fn new() -> Self {
         Telemetry {
-            clients: [ClientStats::new(), ClientStats::new()],
+            clients: [ClientStats::new(), ClientStats::new(), ClientStats::new()],
+            pipeline_depths: Mutex::new(BTreeMap::new()),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             cache_evictions: AtomicU64::new(0),
@@ -201,6 +205,34 @@ impl Telemetry {
             read_wait_count: AtomicU64::new(0),
             providers: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The pipelined connection `connection` of `provider` has `depth`
+    /// requests in flight now (`NZBVFS_NNTP_CLIENT=nzb-nntp`, WI-4496).
+    pub fn pipeline_depth(&self, connection: u64, provider: &str, depth: usize) {
+        let mut map = self
+            .pipeline_depths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(connection, (provider.to_string(), depth));
+    }
+
+    /// The pipelined connection `connection` closed.
+    pub fn pipeline_closed(&self, connection: u64) {
+        let mut map = self
+            .pipeline_depths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&connection);
+    }
+
+    /// Requests in flight on pipelined connection `connection`, if it is open.
+    pub fn pipeline_depth_of(&self, connection: u64) -> Option<usize> {
+        let map = self
+            .pipeline_depths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&connection).map(|(_, depth)| *depth)
     }
 
     /// One pass through `phase` took `elapsed`.
@@ -454,6 +486,25 @@ impl Telemetry {
                     .load(Ordering::Relaxed)
                     .max(0)
             );
+        }
+
+        out.push_str(
+            "# HELP nzbvfs_nntp_pipeline_depth Requests in flight on each pipelined NNTP connection.\n\
+             # TYPE nzbvfs_nntp_pipeline_depth gauge\n",
+        );
+        {
+            let map = self
+                .pipeline_depths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (connection, (provider, depth)) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "nzbvfs_nntp_pipeline_depth{{client=\"{}\",provider=\"{}\",connection=\"{connection}\"}} {depth}",
+                    Client::NzbNntp.label(),
+                    escape_label(provider),
+                );
+            }
         }
 
         out.push_str(

@@ -1,5 +1,5 @@
-//! One conformance suite, run against every article source (WI-4493): the
-//! Atlas path and the `a4f-nntp` path must agree on fetch, a 430, a CRC
+//! One conformance suite, run against every article source (WI-4493, WI-4496):
+//! the Atlas, `a4f-nntp` and `nzb-nntp` paths must agree on fetch, a 430, a CRC
 //! mismatch, failover by level, a refused login, a dead server and a dropped
 //! (cancelled) fetch. The mock NNTP server is the same for both.
 
@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use atlas::config::UsenetServer;
 use nzbvfs_article::{
-    A4fArticleSource, ArticleError, ArticleSource, AtlasArticleSource, MessageId, Presence,
-    SourceConfig,
+    A4fArticleSource, ArticleError, ArticleSource, AtlasArticleSource, MessageId,
+    NzbNntpArticleSource, Presence, SourceConfig,
 };
 use nzbvfs_fixture::fixture::{FixtureKind, FixtureOptions, generate};
 use nzbvfs_fixture::nntp::{MockNntpServer, MockServerConfig};
@@ -267,3 +267,4 @@ macro_rules! conformance {
 
 conformance!(atlas_source, AtlasArticleSource);
 conformance!(a4f_source, A4fArticleSource);
+conformance!(nzb_nntp_source, NzbNntpArticleSource);

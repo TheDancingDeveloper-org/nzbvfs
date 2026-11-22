@@ -34,6 +34,12 @@ par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "13fba5deb6ffba8bd0
 # NZBVFS_NNTP_CLIENT=a4f. Private; GPL-2.0-or-later, compatible with this
 # workspace's GPL-3.0. CI reads it with the same Appz4Fun token as par-rs.
 a4f-nntp = { git = "https://github.com/Appz4Fun/a4f-nntp", rev = "69f818cbe4ae26d071b7728236aa868f1a9553a5" }
+# rustnzb's pipelined NNTP client (WI-4496), from the rustnzb monorepo
+# (`crates/nzb-nntp`, v0.2.27; the standalone nzb-nntp repo is stale at 0.1.0):
+# the alternative article source behind NZBVFS_NNTP_CLIENT=nzb-nntp. MIT,
+# compatible with this workspace's GPL-3.0. Private; CI reads it with the
+# same Appz4Fun-style git credential rule as the other private crates.
+nzb-nntp = { git = "https://github.com/TheDancingDeveloper-org/rustnzb", rev = "77c75d43735fdd86ed1daa2450c4e7fcf849e11b" }
 # yEnc, at the revision Atlas pins it to.
 nntmux-yenc = { git = "https://github.com/xbmc4lyfe/newznab-tmux", rev = "8dade08ca0372e046af2bd9d3040e23a47379bd4" }
 

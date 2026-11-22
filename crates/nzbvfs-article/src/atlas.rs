@@ -185,7 +185,7 @@ impl AtlasArticleSource {
 /// dot-unstuffed body, every line ending in `\n`. `nntmux-yenc` wants the body
 /// alone. Without a separator the whole reply is handed over so the decoder
 /// reports the missing frame rather than us guessing.
-fn article_body(raw: &[u8]) -> &[u8] {
+pub(crate) fn article_body(raw: &[u8]) -> &[u8] {
     match raw.windows(2).position(|window| window == b"\n\n") {
         Some(blank) => &raw[blank + 2..],
         None => raw,
