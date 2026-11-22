@@ -358,3 +358,58 @@ time" is **not** claimed or tested for catalogue-bound calls (moved to WI-4492).
 (`dispatch.rs`) shows the worker pool itself runs slow jobs in parallel; the
 FuseFs test (`ttl_and_threads.rs`) shows parallel stats through the catalogue
 all succeed, with no timing claim.
+
+## WI-4490: open burst, rate-sized stream window, budget sharing
+
+What changed (engine `prefetch.rs`, `volume.rs`, `audit.rs`; `main.rs` env):
+
+- **Open burst.** The first read of a volume queues its tail (default 4 MiB,
+  `NZBVFS_BURST_TAIL_MIB`) and head (default 32 MiB, `NZBVFS_BURST_HEAD_MIB`)
+  at once, ahead of any window, beside the read's own article. The tail is exempt
+  from the read-priority gate and survives a seek; the head is dropped by a
+  seek like any readahead. Nothing is pinned: the articles live in the
+  ordinary segment cache and are evicted with it. `0` turns an end off.
+- **Stream window.** A run that has consumed 1 MiB is "clearly sequential".
+  Its window becomes `max(floor, read rate x article latency x 3)`, capped by
+  `NZBVFS_PREFETCH_MAX_WINDOW_MIB` (default 256, was 16). The floor is
+  `NZBVFS_STREAM_WINDOW_FLOOR_MIB` (default 64). The read rate is a recent
+  (>= 0.5 s) sample, and article latency is a smoothed measure of prefetch
+  fetches (cache hits under 20 ms ignored). A new or seeked run still starts
+  at 4 MiB, so seeks don't over-fetch.
+- **In-flight caps.** `NZBVFS_STREAM_INFLIGHT` (default 128) caps one stream;
+  with several streams each gets at most `capacity / streams`.
+  `NZBVFS_PREFETCH_CONCURRENCY` default raised 16 -> 192 (the engine-wide
+  budget; stay under the provider connection total).
+- **Auditor yields.** Each audit check waits while a sequential stream has
+  read in the last 5 s (`STREAM_ACTIVITY`), on top of the existing 30 s
+  pause after any read. Checks already in flight finish.
+
+New metrics: `nzbvfs_open_to_first_byte_seconds` (histogram),
+`nzbvfs_stream_in_flight{rank}` and `nzbvfs_stream_delivered_bytes_per_second{rank}`
+(busiest 16), `nzbvfs_prefetch_wasted_bytes_total`,
+`nzbvfs_article_latency_microseconds`.
+
+**Finding the knee.** `nzbvfs_scaling_bytes_total{inflight_from}` and
+`nzbvfs_scaling_seconds_total{inflight_from}` are sampled once a second:
+bytes fetched while the background in-flight count sat in each 16-wide
+bucket. `bytes / seconds` per bucket is the fetch rate at that in-flight
+level; run a load and read it, e.g.
+`sum by (inflight_from) (increase(nzbvfs_scaling_bytes_total[10m])) / sum by (inflight_from) (increase(nzbvfs_scaling_seconds_total[10m]))`.
+Where it stops rising is the knee. (It counts background fetches only, and
+the bytes are all fetches in the interval.)
+
+Tests (virtual time, 1.5 s per article, one shared 100 MB/s link, 0.75 MB
+articles): one sequential reader sustains >= 30 MB/s; head-read TTFB is under
+two article latencies and a tail read after it needs under half of one; two
+streams read within 1.5x of each other and together exceed 30 MB/s; a stream
+never exceeds its in-flight cap; the auditor gate holds while a stream is
+active.
+
+Node B acceptance (oversight, to fill in):
+
+| Measure | Target | Result |
+| --- | --- | --- |
+| cold `dd` 1 MiB x 64, one reader | >= 30 MB/s | |
+| open-to-first-byte p95 | < 2 s | |
+| amplification (fetched / delivered) | < 1.5x | |
+| knee (in-flight where fetch rate flattens) | | |
