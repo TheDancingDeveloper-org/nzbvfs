@@ -455,7 +455,11 @@ async fn run() -> io::Result<()> {
                 env_u32("NZBVFS_STREAM_INFLIGHT", 128)?.max(1) as usize,
                 u64::from(env_u32("NZBVFS_STREAM_WINDOW_FLOOR_MIB", 64)?) * 1024 * 1024,
                 u64::from(env_u32("NZBVFS_BURST_HEAD_MIB", 32)?) * 1024 * 1024,
-                u64::from(env_u32("NZBVFS_BURST_TAIL_MIB", 1)?) * 1024 * 1024,
+                u64::from(env_u32(
+                    "NZBVFS_BURST_TAIL_MIB",
+                    if fair_share { 1 } else { 4 },
+                )?) * 1024
+                    * 1024,
             ),
     );
     {

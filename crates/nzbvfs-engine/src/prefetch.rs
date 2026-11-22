@@ -168,7 +168,12 @@ struct ScalingTable {
 /// Default open-time head burst.
 pub const DEFAULT_BURST_HEAD: u64 = 32 * 1024 * 1024;
 /// Default open-time tail burst (MKV cues, MP4 moov).
-pub const DEFAULT_BURST_TAIL: u64 = 1024 * 1024;
+///
+/// This is the pre-WI-4497 value and what runs with the fair-share flag off;
+/// the fair-share scheduler uses [`FAIR_BURST_TAIL`].
+pub const DEFAULT_BURST_TAIL: u64 = 4 * 1024 * 1024;
+/// Open-time tail burst with the fair-share scheduler on (WI-4497).
+pub const FAIR_BURST_TAIL: u64 = 1024 * 1024;
 
 /// Default most articles one stream keeps in flight.
 pub const DEFAULT_STREAM_INFLIGHT: usize = 128;
@@ -178,7 +183,10 @@ pub const DEFAULT_WINDOW_FLOOR: u64 = 64 * 1024 * 1024;
 const INITIAL_LATENCY_US: u64 = 1_500_000;
 /// The window covers this many times the bytes the reader consumes in one
 /// article latency.
-const WINDOW_SAFETY: u64 = 2;
+/// Pre-WI-4497 value, in force with the fair-share flag off.
+const WINDOW_SAFETY: u64 = 3;
+/// The factor with the fair-share scheduler on (WI-4497).
+const FAIR_WINDOW_SAFETY: u64 = 2;
 /// Default hard floor of in-flight articles per active stream.
 pub const DEFAULT_MIN_INFLIGHT: u64 = 4;
 /// Default seconds of read rate a stream's buffer ahead is steered to hold.
@@ -240,7 +248,7 @@ impl PrefetchPool {
             buffer_secs: env_u64("NZBVFS_STREAM_BUFFER_SECS", DEFAULT_BUFFER_SECS).max(1),
             freed: Arc::new(Notify::new()),
             burst_head: DEFAULT_BURST_HEAD,
-            burst_tail: DEFAULT_BURST_TAIL,
+            burst_tail: FAIR_BURST_TAIL,
             lanes: Arc::new(Mutex::new(Vec::new())),
             scaling: Arc::new(Mutex::new(ScalingTable::default())),
             fair_share: true,
@@ -256,8 +264,22 @@ impl PrefetchPool {
 
     /// Choose the scheduler: `true` is the WI-4497 fair share, `false` the
     /// pre-WI-4497 per-stream cap only.
+    #[cfg(test)]
+    pub(crate) fn set_streams_for_test(&self, n: u64) {
+        self.counters.streams.store(n, Ordering::Relaxed);
+    }
+
     pub fn with_fair_share(mut self, on: bool) -> Self {
         self.fair_share = on;
+        // Move the tail burst only while it is still the other mode's default.
+        let (from, to) = if on {
+            (DEFAULT_BURST_TAIL, FAIR_BURST_TAIL)
+        } else {
+            (FAIR_BURST_TAIL, DEFAULT_BURST_TAIL)
+        };
+        if self.burst_tail == from {
+            self.burst_tail = to;
+        }
         self
     }
 
@@ -371,8 +393,13 @@ impl PrefetchPool {
     /// The window for a run reading `rate` bytes/s: rate x latency x a safety
     /// factor, never below the floor nor above the ceiling.
     pub fn window_for_rate(&self, rate: u64) -> u64 {
+        let safety = if self.fair_share {
+            FAIR_WINDOW_SAFETY
+        } else {
+            WINDOW_SAFETY
+        };
         let by_rate =
-            (rate as u128 * self.latency_us.load(Ordering::Relaxed) as u128 * WINDOW_SAFETY as u128
+            (rate as u128 * self.latency_us.load(Ordering::Relaxed) as u128 * safety as u128
                 / 1_000_000) as u64;
         by_rate.max(self.window_floor).min(self.max_window)
     }
@@ -392,7 +419,9 @@ impl PrefetchPool {
     /// (`min_inflight`) holds whatever the estimates say (WI-4497).
     fn lane_cap(&self, ctl: &Arc<AtomicU64>) -> u64 {
         if !self.fair_share {
-            return (self.stream_inflight as u64).max(1);
+            // Exactly the pre-WI-4497 cap (63287433).
+            let streams = self.counters.streams.load(Ordering::Relaxed).max(1) as usize;
+            return self.stream_inflight.min((self.capacity / streams).max(1)) as u64;
         }
         let capacity = self.capacity as u64;
         let mut rows: Vec<(u64, u64)> = Vec::new();
@@ -723,6 +752,9 @@ impl Lane {
 
     /// The stream's measured read rate, bytes per second: its fair-share weight.
     pub fn set_rate(&self, bytes_per_second: u64) {
+        if !self.pool.fair_share {
+            return;
+        }
         lock(&self.state)
             .rate
             .store(bytes_per_second, Ordering::Relaxed);
@@ -731,6 +763,9 @@ impl Lane {
     /// This stream's share of the fetch budget in bytes of readahead: the
     /// window it can use without queueing behind its own cap.
     pub fn share_bytes(&self) -> u64 {
+        if !self.pool.fair_share {
+            return u64::MAX;
+        }
         if self.pool.counters.streams.load(Ordering::Relaxed) <= 1 {
             return u64::MAX;
         }
@@ -1008,30 +1043,84 @@ mod tests {
     /// fair share; the pool config says which.
     #[test]
     fn fair_share_flag_selects_the_scheduler() {
-        let off = PrefetchPool::new(16).with_fair_share(false);
+        let off = PrefetchPool::new(120).with_fair_share(false);
         assert!(!off.fair_share());
-        assert!(!PrefetchPool::new(16).without_fair_share().fair_share());
-        let on = PrefetchPool::new(16).with_fair_share(true);
+        assert!(!PrefetchPool::new(120).without_fair_share().fair_share());
+        let on = PrefetchPool::new(120).with_fair_share(true);
         assert!(on.fair_share());
         for (pool, fair) in [(&off, false), (&on, true)] {
             let lanes: Vec<_> = (0..12).map(|_| pool.lane()).collect();
             for l in pool.lanes.lock().unwrap().iter() {
                 l.active.upgrade().unwrap().store(true, Ordering::Relaxed);
             }
+            // Twelve streams reading (a lane counts once its stream starts).
+            pool.counters.streams.store(12, Ordering::Relaxed);
             let ctl = Arc::new(AtomicU64::new(1));
             let cap = pool.lane_cap(&ctl);
             if fair {
-                assert!(cap <= 16, "shared: {cap}");
+                assert!((DEFAULT_MIN_INFLIGHT..=120).contains(&cap), "shared: {cap}");
             } else {
-                assert_eq!(cap, DEFAULT_STREAM_INFLIGHT as u64, "legacy cap only");
+                // 63287433: stream_inflight.min(capacity / streams) = 120 / 12.
+                assert_eq!(cap, 10, "legacy cap");
             }
             drop(lanes);
         }
     }
 
-    /// The floor holds however many streams share the budget; the buffer loop
-    /// doubles below target, never under the refill floor, and gives back one
-    /// slot at a time above it.
+    /// With the flag off, the 12-stream, 120-slot setup schedules exactly as
+    /// 63287433 did: cap 10, a 4 MiB burst tail, window safety 3, and no
+    /// share clamp or rate weighting. On, the WI-4497 values.
+    #[test]
+    fn flag_off_matches_the_pre_wi_4497_scheduler_and_on_does_not() {
+        let rate = 1_000_000u64;
+        for fair in [false, true] {
+            let pool = PrefetchPool::new(120)
+                .with_fair_share(fair)
+                .with_window_floor(0);
+            pool.record_latency(Duration::from_secs(1));
+            let latency = pool.latency_us.load(Ordering::Relaxed) as u128;
+            let lanes: Vec<_> = (0..12).map(|_| pool.lane()).collect();
+            for l in pool.lanes.lock().unwrap().iter() {
+                l.active.upgrade().unwrap().store(true, Ordering::Relaxed);
+            }
+            pool.counters.streams.store(12, Ordering::Relaxed);
+            let ctl = Arc::new(AtomicU64::new(1));
+            let safety = if fair { 2 } else { 3 };
+            assert_eq!(
+                pool.window_for_rate(rate) as u128,
+                (rate as u128 * latency * safety / 1_000_000).min(pool.max_window as u128),
+                "window, fair={fair}"
+            );
+            let want_tail = if fair {
+                FAIR_BURST_TAIL
+            } else {
+                4 * 1024 * 1024
+            };
+            assert_eq!(pool.burst().1, want_tail, "burst tail, fair={fair}");
+            let lane = &lanes[0];
+            lane.set_rate(5_000_000);
+            if fair {
+                assert!(lane.share_bytes() < u64::MAX, "share clamp applies");
+                assert_eq!(lock(&lane.state).rate.load(Ordering::Relaxed), 5_000_000);
+            } else {
+                assert_eq!(pool.lane_cap(&ctl), 10);
+                assert_eq!(lane.share_bytes(), u64::MAX, "no share clamp when off");
+                assert_eq!(
+                    lock(&lane.state).rate.load(Ordering::Relaxed),
+                    0,
+                    "set_rate is a no-op when off"
+                );
+            }
+            drop(lanes);
+        }
+        // An explicit tail survives the flag, and the legacy const is 4 MiB.
+        assert_eq!(DEFAULT_BURST_TAIL, 4 * 1024 * 1024);
+        let pool = PrefetchPool::new(8)
+            .with_burst(1, 7 * 1024 * 1024)
+            .with_fair_share(false);
+        assert_eq!(pool.burst().1, 7 * 1024 * 1024);
+    }
+
     #[test]
     fn the_floor_holds_and_the_buffer_loop_steers() {
         let pool = PrefetchPool::new(16);

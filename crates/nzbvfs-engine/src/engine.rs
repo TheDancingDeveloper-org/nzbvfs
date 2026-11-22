@@ -536,4 +536,47 @@ mod tests {
         assert_eq!(lru.get(&3), Some("c"));
         assert_eq!(lru.len(), 2);
     }
+
+    struct NoSource;
+
+    impl crate::source::ArticleSource for NoSource {
+        async fn fetch(
+            &self,
+            _id: &crate::source::MessageId,
+            _hint: crate::source::SizeHint,
+        ) -> Result<crate::source::Decoded, crate::source::ArticleError> {
+            unreachable!("no fetch in this test")
+        }
+
+        async fn exists(&self, _id: &crate::source::MessageId) -> nzbvfs_article::Presence {
+            nzbvfs_article::Presence::Present
+        }
+    }
+
+    /// `NZBVFS_FAIR_SHARE` reaches the pool volumes attach to: with it off the
+    /// engine's pool schedules as 63287433 (no share clamp, tail 4 MiB), with
+    /// it on the WI-4497 values.
+    #[test]
+    fn the_fair_share_flag_reaches_the_volumes_pool() {
+        const MIB: u64 = 1024 * 1024;
+        for fair in [false, true] {
+            let engine = Engine::new(Arc::new(NoSource), 4)
+                .with_prefetch(120)
+                .with_fair_share(fair)
+                .with_streaming(128, 64 * MIB, 32 * MIB, if fair { MIB } else { 4 * MIB });
+            assert_eq!(engine.fair_share(), Some(fair));
+            let pool = engine.prefetch.as_ref().unwrap();
+            // What `attach_prefetch` hands each volume is a clone of this pool.
+            let lanes: Vec<_> = (0..12).map(|_| pool.lane()).collect();
+            pool.set_streams_for_test(12);
+            assert_eq!(pool.burst().1, if fair { MIB } else { 4 * MIB });
+            let share = lanes[0].share_bytes();
+            if fair {
+                assert!(share < u64::MAX, "share clamp on");
+            } else {
+                assert_eq!(share, u64::MAX, "no clamp when off");
+            }
+        }
+        assert_eq!(Engine::new(Arc::new(NoSource), 4).fair_share(), None);
+    }
 }
