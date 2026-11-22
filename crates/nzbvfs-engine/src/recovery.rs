@@ -10,9 +10,9 @@
 //! recovery slices exist. A release with no PAR2 set, or one whose index cannot
 //! be read, opens exactly as it did before this module existed.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use atlas::parity::{self, Par2Inspection};
@@ -181,6 +181,9 @@ pub struct RepairSession<S: ByteSource> {
     busy: AtomicBool,
     /// The release's name, the `release=` key on the repair log lines.
     release: String,
+    /// `(volume, segment)` pairs whose successful repair has already been
+    /// logged at info. A damaged title re-read logs each repair at most once.
+    repaired_logged: Mutex<HashSet<(String, usize)>>,
 }
 
 impl<S: ByteSource> RepairSession<S> {
@@ -194,6 +197,16 @@ impl<S: ByteSource> RepairSession<S> {
 
     pub fn usable_recovery(&self) -> usize {
         self.layout.usable_recovery
+    }
+
+    /// True the first time a repair of `(volume, seg_index)` succeeds on this
+    /// session; false for every later one, so its info line is logged once.
+    fn first_repair_log(&self, volume: &str, seg_index: usize) -> bool {
+        match self.repaired_logged.lock() {
+            Ok(mut seen) => seen.insert((volume.to_string(), seg_index)),
+            // A poisoned set only costs a repeated info line; never panic here.
+            Err(_) => false,
+        }
     }
 }
 
@@ -415,20 +428,26 @@ impl<S: ByteSource> RepairSession<S> {
         let _busy = Busy(&self.busy);
         self.status.set(RepairState::Repairing);
         self.counters.attempt();
-        log::info!(
+        log::debug!(
             "nzbvfs: repair attempt release={} volume={} segment={seg_index}",
             self.release,
             volume
         );
         let outcome = self.repair_locked(&volume, seg_index).await;
         match &outcome {
-            Ok(done) => log::info!(
+            Ok(done) if self.first_repair_log(&volume, seg_index) => log::info!(
                 "nzbvfs: repair outcome release={} volume={} segment={seg_index} outcome=repaired blocks={}",
                 self.release,
                 volume,
                 done.blocks
             ),
-            Err(error) => log::info!(
+            Ok(done) => log::debug!(
+                "nzbvfs: repair outcome release={} volume={} segment={seg_index} outcome=repaired blocks={}",
+                self.release,
+                volume,
+                done.blocks
+            ),
+            Err(error) => log::debug!(
                 "nzbvfs: repair outcome release={} volume={} segment={seg_index} outcome=failed reason={error:?}",
                 self.release,
                 volume
@@ -811,6 +830,7 @@ impl RepairPolicy {
             deadline: self.deadline,
             busy: AtomicBool::new(false),
             release: release.to_string(),
+            repaired_logged: Mutex::new(HashSet::new()),
         })
     }
 }
