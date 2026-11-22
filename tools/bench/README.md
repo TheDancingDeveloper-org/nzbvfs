@@ -53,6 +53,30 @@ the flag wins.
 | `--out` | nzbvfs-bench-out | Output directory; must not be under `--mount` |
 | `--mount` | /mnt/nzbvfs | The mount under test |
 
+## The sequential-unpaced pattern (WI-4485)
+
+The paced player reads at the content bitrate, so it cannot show a read path that
+is slow per block. `--pattern sequential-unpaced` is the dd-like case: one file, one
+range read back to back in `--chunk` blocks, with no pacing, then `--seeks` random
+seeks timed to their first 64 KiB.
+
+```sh
+python -m nzbvfs_bench run --pattern sequential-unpaced --files /mnt/nzbvfs/library/x.mkv \
+  --chunk 1MiB --span 8MiB --offset 3000MiB --seeks 20 --out /out
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--chunk` | 1MiB | Block size for the sequential reads: 128 KiB to 1 MiB |
+| `--span` | 8MiB | Bytes read back to back, stopping at end of file |
+| `--offset` | seeded | Where the read starts, block-aligned; default is a seeded offset from `--seed` |
+| `--seeks` | 20 | Random seeks timed after the pass (seeded from `--seed`) |
+
+It takes exactly one `--files` path. It does not reserve ledger ranges or probe
+ffprobe, so choose an offset nothing has read since the cache was cold, or the
+numbers are warm. The report is `sequential-<UTC stamp>.json` in `--out`, with MB/s,
+read p50/p95 and seek TTFB p50/p95. The default `--pattern paced` is unchanged.
+
 ## Discovery and the catalogue (§3.3)
 
 Discovery walks `library/` and `complete/` under the mount for `.mkv`, `.mp4`,
