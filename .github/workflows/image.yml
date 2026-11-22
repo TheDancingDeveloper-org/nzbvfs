@@ -38,6 +38,15 @@ jobs:
           set -euo pipefail
           owner=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
           echo "image=ghcr.io/$owner/nzbvfs" >> "$GITHUB_OUTPUT"
+      - name: Appz4Fun read credential present
+        env:
+          APPZ4FUN_CI_READ_TOKEN: ${{ secrets.APPZ4FUN_CI_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPZ4FUN_CI_READ_TOKEN:-}" ]; then
+            echo "::error::APPZ4FUN_CI_READ_TOKEN is not set; the image build needs it to fetch the private Appz4Fun git dependency par-rs." >&2
+            exit 1
+          fi
       - name: Log in to GHCR
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -46,9 +55,15 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        env:
+          APPZ4FUN_CI_READ_TOKEN: ${{ secrets.APPZ4FUN_CI_READ_TOKEN }}
         with:
           context: .
           file: deploy/Dockerfile
+          # BuildKit secret, mounted into the one RUN that fetches git
+          # dependencies; it is never written into an image layer.
+          secret-envs: |
+            APPZ4FUN_CI_READ_TOKEN
           push: true
           tags: |
             ${{ steps.name.outputs.image }}:sha-${{ github.sha }}

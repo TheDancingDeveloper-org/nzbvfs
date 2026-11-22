@@ -10,7 +10,8 @@ rather than re-implementing. The workspace pins:
 
 - `atlas` — git `https://github.com/Appz4Fun/Atlas`, rev
   `31a87c43536602bfecd7203ea8bb146134edf6f7`, `default-features = false`.
-- `par-rs` — git `https://github.com/xbmc4lyfe/par-rs`, rev
+- `par-rs` — git `https://github.com/Appz4Fun/par-rs` (private; CI reads it
+  with the read-only `APPZ4FUN_CI_READ_TOKEN`), rev
   `4e91c872882a2e39bb95a96b7dcfc14a6c8959fc`.
 - `nntmux-yenc` — git `https://github.com/xbmc4lyfe/newznab-tmux`, rev
   `8dade08ca0372e046af2bd9d3040e23a47379bd4`.
