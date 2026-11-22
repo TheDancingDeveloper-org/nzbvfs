@@ -20,7 +20,7 @@ from .metrics_server import MetricsServer, Status
 from .ownership import PairSyncer
 from .probe import ProbeCycle, ProbeResult
 from .radarr import run_radarr_cycle
-from .sonarr import SonarrClient
+from .sonarr import GatedSonarrClient, SonarrClient
 from .state import SwapStore
 from .swap import SwapCycle, SwapResult
 
@@ -89,12 +89,12 @@ def run(
             swapper = _build_swap_cycle(config, transport_factory, metrics, store)
         if config.swap_to_nzb and store is not None:
             prober = _build_probe_cycle(config, transport_factory, metrics, store)
+        if not config.dry_run and not config.allow_disk_writes:
+            LOGGER.warning(
+                "ARR_SYNC_ALLOW_DISK_WRITES=false: sonarr-disk writes are skipped; nzb side only"
+            )
         syncer = PairSyncer(
-            SonarrClient(
-                config.sonarr_disk,
-                transport=transport_factory(),
-                timeout=config.http_timeout_seconds,
-            ),
+            _disk_client(config, transport_factory, metrics),
             SonarrClient(
                 config.sonarr_nzb,
                 transport=transport_factory(),
@@ -148,6 +148,20 @@ def run(
             server.stop()
 
 
+def _disk_client(
+    config: Config, transport_factory: TransportFactory, metrics: Metrics
+) -> GatedSonarrClient:
+    """The only way a cycle reaches sonarr-disk, so the write gate cannot be bypassed."""
+    return GatedSonarrClient(
+        config.sonarr_disk,
+        allow_writes=config.allow_disk_writes,
+        metrics=metrics,
+        logger=LOGGER,
+        transport=transport_factory(),
+        timeout=config.http_timeout_seconds,
+    )
+
+
 def _build_swap_cycle(
     config: Config,
     transport_factory: TransportFactory,
@@ -158,7 +172,7 @@ def _build_swap_cycle(
         raise ConfigError("NZBVFS_URL and NZBVFS_API_KEY are required when swaps are on")
     timeout = config.http_timeout_seconds
     return SwapCycle(
-        disk=SonarrClient(config.sonarr_disk, transport=transport_factory(), timeout=timeout),
+        disk=_disk_client(config, transport_factory, metrics),
         nzb=SonarrClient(config.sonarr_nzb, transport=transport_factory(), timeout=timeout),
         health=NzbvfsHealthClient(config.nzbvfs, transport=transport_factory(), timeout=timeout),
         store=store,
@@ -181,7 +195,7 @@ def _build_probe_cycle(
         raise ConfigError("NZBVFS_URL and NZBVFS_API_KEY are required when swaps are on")
     timeout = config.http_timeout_seconds
     return ProbeCycle(
-        disk=SonarrClient(config.sonarr_disk, transport=transport_factory(), timeout=timeout),
+        disk=_disk_client(config, transport_factory, metrics),
         nzb=SonarrClient(config.sonarr_nzb, transport=transport_factory(), timeout=timeout),
         health=NzbvfsHealthClient(config.nzbvfs, transport=transport_factory(), timeout=timeout),
         store=store,

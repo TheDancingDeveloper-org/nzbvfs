@@ -32,6 +32,15 @@ Dry-run is the default. A cycle in dry-run reads both instances and logs what
 it would change, but performs no `POST`, `PUT` or `DELETE`. Writing requires
 `--apply` (or `ARR_SYNC_DRY_RUN=false`).
 
+`ARR_SYNC_ALLOW_DISK_WRITES` (default `false`) is a second gate on sonarr-disk.
+With `--apply` on and this flag off, arr-sync writes only to sonarr-nzb: every
+disk write (owner tag changes, unmonitor, and the swap and probe add, monitor,
+search and delete steps) is skipped. Each skip is logged as
+`skipped disk write (ARR_SYNC_ALLOW_DISK_WRITES=false): <method> <path>` and
+counted in `arr_sync_disk_writes_skipped_total`. The gate sits in one place,
+`GatedSonarrClient._request`, which the disk client is built from, so no path
+bypasses it. Set the flag to `true` only when sonarr-disk should be changed.
+
 Tests never call Sonarr. They run the real client against recorded Sonarr v4
 API payloads in `tests/fixtures/sonarr_v4/`.
 
@@ -47,6 +56,7 @@ repository.
 | `SONARR_NZB_URL` | required | Base URL of the nzb instance |
 | `SONARR_NZB_API_KEY` | required | Sonarr API key |
 | `ARR_SYNC_DRY_RUN` | `true` | `false` writes; `--apply` overrides |
+| `ARR_SYNC_ALLOW_DISK_WRITES` | `false` | With apply on, `false` skips every sonarr-disk write (see Safety) |
 | `ARR_SYNC_INTERVAL_SECONDS` | `60` | Seconds between cycles |
 | `ARR_SYNC_TAG_DISK` | `owner:disk` | Owner tag for the disk instance |
 | `ARR_SYNC_TAG_NZB` | `owner:nzb` | Owner tag for the nzb instance |
