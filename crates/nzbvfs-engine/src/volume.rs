@@ -435,6 +435,7 @@ impl<S: ByteSource> Volume<S> {
             let located = std::time::Instant::now();
             let (index, span, decoded) = self.locate(offset).await?;
             nzbvfs_article::telemetry::global().phase(Phase::Locate, located.elapsed());
+            nzbvfs_article::telemetry::global().read_wait(located.elapsed());
             if let Some(plan) = deferred.take() {
                 self.queue_readahead(plan);
             }
