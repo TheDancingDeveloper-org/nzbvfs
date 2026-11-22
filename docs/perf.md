@@ -222,9 +222,14 @@ seconds. A seek must complete within one second and must report cancellations.
 `prefetch.rs` has two lane tests (abort returns permits; dropping a lane aborts)
 that were run against the real file in an isolated harness.
 
-**Bench, before and after.** Not measured in this change. The seek scenario
-needs a live mount and provider, and the build needs the vendored par-rs
-(WI-4458). Record on the next prod run:
+**Verified.** On backlog-1 at c94109c4d94a9 with the changes rebased: `cargo check
+--workspace` and `cargo clippy --workspace -- -D warnings` pass;
+`cargo nextest run -p nzbvfs-article -p nzbvfs-cache -p nzbvfs-engine` passes
+115/115, including the new seek test.
+
+**Bench, before and after: not measured.** The seek scenario needs a live
+FUSE mount and a provider, which the build pod cannot reach. Record on the
+next prod run:
 
 - `nzbvfs_prefetch_cancelled_total` rate during a seek;
 - `nzbvfs_read_phase_seconds` sum/count for `locate` and `decode`;
