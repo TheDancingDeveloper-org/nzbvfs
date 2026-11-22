@@ -14,7 +14,9 @@ env:
   # Cargo fetches git dependencies itself (libgit2) rather than through the
   # git CLI. The runner's global gitconfig injects this org's GitHub
   # credentials, which a public repository such as Atlas rejects; staying
-  # off the CLI keeps the Atlas and par-rs fetches anonymous.
+  # off the CLI keeps the Atlas and nntmux-yenc fetches anonymous. par-rs is
+  # vendored under vendor/par-rs (its upstream moved to a private repository),
+  # so no CI step fetches it.
   CARGO_NET_GIT_FETCH_WITH_CLI: "false"
 
 concurrency:
