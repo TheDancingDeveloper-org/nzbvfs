@@ -683,7 +683,35 @@ fn breaker<T: AuditStore>(store: &T, now: i64) -> Result<bool, String> {
 /// audit is spawned as a `Send` task.
 async fn check_one<S: ArticleSource>(source: &S, gate: &Gate, id: &MessageId) -> Presence {
     gate.admit().await;
-    source.exists(id).await
+    let presence = source.exists(id).await;
+    let counter = match presence {
+        Presence::Present => &CHECKS_PRESENT,
+        Presence::Missing { .. } => &CHECKS_MISSING,
+        Presence::Unknown(_) => &CHECKS_UNKNOWN,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    presence
+}
+
+static CHECKS_PRESENT: AtomicU64 = AtomicU64::new(0);
+static CHECKS_MISSING: AtomicU64 = AtomicU64::new(0);
+static CHECKS_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+
+/// Lifetime STAT outcomes of the auditor in this process, for `/metrics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckTotals {
+    pub present: u64,
+    pub missing: u64,
+    pub unknown: u64,
+}
+
+/// The auditor's STAT outcome counters since the process started.
+pub fn check_totals() -> CheckTotals {
+    CheckTotals {
+        present: CHECKS_PRESENT.load(Ordering::Relaxed),
+        missing: CHECKS_MISSING.load(Ordering::Relaxed),
+        unknown: CHECKS_UNKNOWN.load(Ordering::Relaxed),
+    }
 }
 
 /// STAT `ids` with up to `concurrency` in flight, answers in input order.

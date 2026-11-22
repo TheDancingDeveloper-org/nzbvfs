@@ -81,6 +81,85 @@ impl Catalog {
         connection.execute("DELETE FROM audit_breaker", [])?;
         Ok(())
     }
+
+    /// Whether the circuit breaker is latched.
+    pub fn audit_tripped(&self) -> Result<bool> {
+        let connection = self.lock()?;
+        let tripped: i64 =
+            connection.query_row("SELECT COUNT(*) FROM audit_breaker", [], |row| row.get(0))?;
+        Ok(tripped > 0)
+    }
+
+    /// Every member that has an audit row, with its absolute-to-catalogue
+    /// path, optionally filtered to one health state and to rows checked at
+    /// or after `since` (unix seconds). Sorted by path.
+    pub fn published_health(
+        &self,
+        state: Option<&str>,
+        since: Option<i64>,
+    ) -> Result<Vec<(String, Health)>> {
+        let connection = self.lock()?;
+        let sql = format!(
+            "SELECT m.path, {HEALTH_COLUMNS}
+             FROM members m
+             JOIN member_health h ON h.member_id = m.id
+             WHERE (?1 IS NULL OR h.state = ?1)
+               AND (?2 IS NULL OR h.checked_at >= ?2)
+             ORDER BY m.path"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(params![state, since], |row| {
+            let path: String = row.get(0)?;
+            let health = read_health(row, 1)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            Ok((path, health))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(CatalogError::from)
+    }
+
+    /// How many audited members sit in each health state. States with no
+    /// member are reported as zero, so the set is always complete.
+    pub fn health_state_counts(&self) -> Result<Vec<(&'static str, u64)>> {
+        let connection = self.lock()?;
+        let mut statement =
+            connection.prepare("SELECT state, COUNT(*) FROM member_health GROUP BY state")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut counts = Vec::new();
+        for state in ["unchecked", "healthy", "degraded", "suspect", "unplayable"] {
+            counts.push((state, 0u64));
+        }
+        for row in rows {
+            let (state, count) = row?;
+            if let Some(slot) = counts.iter_mut().find(|(name, _)| *name == state) {
+                slot.1 = u64::try_from(count).unwrap_or(0);
+            }
+        }
+        Ok(counts)
+    }
+
+    /// A playback read ended in a missing article (WI-4450). The member
+    /// becomes `suspect` (an `unplayable` verdict stays until two full audits
+    /// settle it) and is due now for a full audit. Returns false when the
+    /// member is gone, so there is nothing to mark.
+    pub fn mark_suspect(&self, member_id: i64, now: i64, reason: &str) -> Result<bool> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "INSERT INTO member_health (
+                member_id, state, checked_at, full_checked_at, next_due_at, next_full_at, reason)
+             SELECT ?1, 'suspect', NULL, NULL, ?2, ?2, ?3
+             WHERE EXISTS (SELECT 1 FROM members WHERE id = ?1)
+             ON CONFLICT (member_id) DO UPDATE SET
+                state = CASE WHEN member_health.state = 'unplayable'
+                             THEN member_health.state ELSE 'suspect' END,
+                next_due_at = excluded.next_due_at,
+                next_full_at = excluded.next_full_at,
+                reason = excluded.reason",
+            params![member_id, now, reason],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 impl AuditStore for Catalog {

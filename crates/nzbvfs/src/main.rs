@@ -180,7 +180,38 @@ fn init_logging() {
     log::info!("nzbvfs: logging at {filter}");
 }
 
+/// `nzbvfs --reset-audit-breaker`: clear the auditor's circuit-breaker latch
+/// and exit (WI-4450). Run it after a person has looked at why the breaker
+/// tripped. The running auditor reads the latch on every pass, so no restart
+/// is needed.
+fn reset_audit_breaker() -> io::Result<()> {
+    let catalogue_path = match env::var_os("NZBVFS_CATALOGUE") {
+        Some(path) => PathBuf::from(path),
+        None => env::var_os("NZBVFS_CONFIG")
+            .map(PathBuf::from)
+            .ok_or_else(|| invalid("set NZBVFS_CATALOGUE or NZBVFS_CONFIG"))?
+            .with_file_name("catalogue.sqlite"),
+    };
+    let catalogue = Catalog::open(&catalogue_path).map_err(|error| {
+        io::Error::other(format!(
+            "cannot open catalogue {}: {error}",
+            catalogue_path.display()
+        ))
+    })?;
+    catalogue
+        .reset_audit_breaker()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    println!(
+        "nzbvfs: audit breaker cleared in {}",
+        catalogue_path.display()
+    );
+    Ok(())
+}
+
 async fn run() -> io::Result<()> {
+    if env::args().any(|arg| arg == "--reset-audit-breaker") {
+        return reset_audit_breaker();
+    }
     let config_path = env::var_os("NZBVFS_CONFIG")
         .map(PathBuf::from)
         .ok_or_else(|| invalid("NZBVFS_CONFIG is not set: point it at the nzbvfs JSON config"))?;
