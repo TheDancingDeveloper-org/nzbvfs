@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
-# Vendor of Atlas's patched tiny_http. It is a path dependency, not our code,
-# and its own warnings must not gate this workspace's clippy run.
-exclude = ["vendor/tiny_http"]
+# Vendors, not our code: their own warnings must not gate this workspace's
+# clippy run. vendor/tiny_http is Atlas's patched tiny_http; vendor/par-rs is
+# par-rs at the Atlas-pinned revision (see vendor/par-rs/VENDORED.md).
+exclude = ["vendor/tiny_http", "vendor/par-rs"]
 members = [
     "crates/nzbvfs-nzb",
     "crates/nzbvfs-article",
@@ -25,9 +26,11 @@ repository = "https://github.com/TheDancingDeveloper-org/nzbvfs"
 [workspace.dependencies]
 # Atlas first: the Usenet, archive, parity and probe libraries are Atlas's, not
 # ours. Pinned to one commit; a feature item never moves this pin.
-atlas = { git = "https://github.com/Appz4Fun/Atlas", rev = "31a87c43536602bfecd7203ea8bb146134edf6f7", default-features = false }
+atlas = { git = "https://github.com/Appz4Fun/Atlas", rev = "d162ce184642d026015ac6c024e96a70b9a4b978", default-features = false }
 # PAR2 repair, at the revision Atlas uses. Atlas's `parity` door only wraps it.
-par-rs = { git = "https://github.com/xbmc4lyfe/par-rs", rev = "4e91c872882a2e39bb95a96b7dcfc14a6c8959fc", default-features = false }
+# Vendored: the upstream repository moved to a private org and CI cannot fetch
+# it anonymously. See vendor/par-rs/VENDORED.md.
+par-rs = { path = "vendor/par-rs", default-features = false }
 # yEnc, at the revision Atlas pins it to.
 nntmux-yenc = { git = "https://github.com/xbmc4lyfe/newznab-tmux", rev = "8dade08ca0372e046af2bd9d3040e23a47379bd4" }
 
@@ -46,3 +49,7 @@ nzbvfs-fixture = { path = "crates/nzbvfs-fixture" }
 # dependent must carry it too. The vendored source is Atlas's, at the same
 # revision; see vendor/tiny_http/ATLAS-PATCH.md.
 tiny_http = { path = "vendor/tiny_http" }
+# Atlas depends on par-rs by the same git URL and revision. Point that at the
+# vendored copy so no git fetch of the moved repository happens.
+[patch."https://github.com/xbmc4lyfe/par-rs"]
+par-rs = { path = "vendor/par-rs" }

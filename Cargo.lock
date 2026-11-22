@@ -277,7 +277,7 @@ dependencies = [
 [[package]]
 name = "atlas"
 version = "0.2.0"
-source = "git+https://github.com/Appz4Fun/Atlas?rev=31a87c43536602bfecd7203ea8bb146134edf6f7#31a87c43536602bfecd7203ea8bb146134edf6f7"
+source = "git+https://github.com/Appz4Fun/Atlas?rev=d162ce184642d026015ac6c024e96a70b9a4b978#d162ce184642d026015ac6c024e96a70b9a4b978"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -325,8 +325,6 @@ dependencies = [
  "ureq",
  "webbrowser",
  "webpki-roots",
- "zipfast",
- "zipview",
  "zstd 0.13.5",
 ]
 
@@ -497,15 +495,6 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
-
-[[package]]
-name = "bzip2"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
-dependencies = [
- "libbz2-rs-sys",
-]
 
 [[package]]
 name = "castaway"
@@ -1908,12 +1897,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c2cdeb66e45e9f36bfad5bbdb4d2384e70936afbee843c6f6543f0c551ebb25"
 
 [[package]]
-name = "libbz2-rs-sys"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32f454fd6831a29c0e827ed075bca2a15be201bd57f4168f0fd1041124eab17e"
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1925,26 +1908,6 @@ version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "328c4789d42200f1eeec05bd86c9c13c7f091d2ba9a6ea35acdf51f31bc0f043"
 dependencies = [
- "pkg-config",
-]
-
-[[package]]
-name = "liblzma"
-version = "0.4.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa980ea6744074a5b5e0ac6b164aca94fc970121869b3e78ae12a2b0097dbea7"
-dependencies = [
- "liblzma-sys",
-]
-
-[[package]]
-name = "liblzma-sys"
-version = "0.4.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c7e3581f367a78d7b7e7ae948d023310556f0cfc13156c2e4e00e25616492b9"
-dependencies = [
- "cc",
- "libc",
  "pkg-config",
 ]
 
@@ -2202,7 +2165,7 @@ dependencies = [
 [[package]]
 name = "nntp-xover-engine"
 version = "0.1.0"
-source = "git+https://github.com/Appz4Fun/Atlas?rev=31a87c43536602bfecd7203ea8bb146134edf6f7#31a87c43536602bfecd7203ea8bb146134edf6f7"
+source = "git+https://github.com/Appz4Fun/Atlas?rev=d162ce184642d026015ac6c024e96a70b9a4b978#d162ce184642d026015ac6c024e96a70b9a4b978"
 dependencies = [
  "anyhow",
  "fsst-rs",
@@ -2653,7 +2616,6 @@ dependencies = [
 [[package]]
 name = "par-rs"
 version = "0.2.0"
-source = "git+https://github.com/xbmc4lyfe/par-rs?rev=4e91c872882a2e39bb95a96b7dcfc14a6c8959fc#4e91c872882a2e39bb95a96b7dcfc14a6c8959fc"
 dependencies = [
  "crc32fast",
  "md-5 0.10.6",
@@ -3475,7 +3437,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "sealed-log"
 version = "0.1.0"
-source = "git+https://github.com/Appz4Fun/Atlas?rev=31a87c43536602bfecd7203ea8bb146134edf6f7#31a87c43536602bfecd7203ea8bb146134edf6f7"
+source = "git+https://github.com/Appz4Fun/Atlas?rev=d162ce184642d026015ac6c024e96a70b9a4b978#d162ce184642d026015ac6c024e96a70b9a4b978"
 dependencies = [
  "crc32fast",
  "libc",
@@ -5447,38 +5409,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "zip-container"
-version = "0.1.0"
-source = "git+https://github.com/xbmc4lyfe/zipfast?rev=c3cc683cdf7a93b9d22ce226c1fa75075dad2013#c3cc683cdf7a93b9d22ce226c1fa75075dad2013"
-
-[[package]]
-name = "zipfast"
-version = "0.1.0"
-source = "git+https://github.com/xbmc4lyfe/zipfast?rev=c3cc683cdf7a93b9d22ce226c1fa75075dad2013#c3cc683cdf7a93b9d22ce226c1fa75075dad2013"
-dependencies = [
- "bzip2",
- "crc32fast",
- "flate2",
- "getrandom 0.4.3",
- "libc",
- "liblzma",
- "subtle",
- "tempfile",
- "zip-container",
- "zstd 0.14.4",
-]
-
-[[package]]
-name = "zipview"
-version = "0.1.0"
-source = "git+https://github.com/xbmc4lyfe/zipfast?rev=c3cc683cdf7a93b9d22ce226c1fa75075dad2013#c3cc683cdf7a93b9d22ce226c1fa75075dad2013"
-dependencies = [
- "flate2",
- "subtle",
- "zip-container",
 ]
 
 [[package]]
