@@ -530,6 +530,28 @@ async fn run() -> io::Result<()> {
         fair_share as u8,
     );
 
+    // WI-4509: keep the catalogue's WAL bounded. Checkpoint now and then.
+    {
+        let secs = env_u64("NZBVFS_WAL_CHECKPOINT_SECS", 300)?.max(1);
+        let catalogue = catalogue.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(secs));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let catalogue = catalogue.clone();
+                match tokio::task::spawn_blocking(move || catalogue.checkpoint_truncate()).await {
+                    Ok(Ok(outcome)) if outcome.busy => {
+                        log::warn!("catalogue: wal checkpoint blocked by a reader: {outcome:?}")
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => log::warn!("catalogue: wal checkpoint failed: {error}"),
+                    Err(error) => log::warn!("catalogue: wal checkpoint task failed: {error}"),
+                }
+            }
+        });
+    }
+
     // Off unless NZBVFS_AUDIT=1. Its checks never use the prefetch budget.
     if env::var("NZBVFS_AUDIT").as_deref() == Ok("1") {
         let cfg = AuditConfig {

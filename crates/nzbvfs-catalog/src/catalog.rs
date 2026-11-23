@@ -1,7 +1,7 @@
 //! The catalogue connection and its operations.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -31,6 +31,23 @@ pub struct ReleaseOrigin<'a> {
 #[derive(Clone)]
 pub struct Catalog {
     inner: Arc<Mutex<Connection>>,
+    /// The database file, for sizing its `-wal`; `None` for in-memory.
+    db_path: Option<Arc<PathBuf>>,
+}
+
+/// Cap on the `-wal` file left behind after a checkpoint (WI-4509). Without
+/// it sqlite keeps the file at its high-water mark forever.
+const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
+/// The result of one `PRAGMA wal_checkpoint(TRUNCATE)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointOutcome {
+    /// True when a reader blocked the checkpoint, so the WAL was not reset.
+    pub busy: bool,
+    /// Frames in the WAL after the checkpoint.
+    pub wal_frames: i64,
+    /// Frames moved into the database file.
+    pub checkpointed_frames: i64,
 }
 
 impl std::fmt::Debug for Catalog {
@@ -60,7 +77,43 @@ struct Namespace {
 impl Catalog {
     /// Open (or create) a catalogue database and run its migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_connection(Connection::open(path)?)
+        let path = path.as_ref();
+        let mut catalog = Self::from_connection(Connection::open(path)?)?;
+        catalog.db_path = Some(Arc::new(path.to_path_buf()));
+        // A previous run may have left a large WAL behind (WI-4509).
+        // Best effort: a reader elsewhere only delays the reset to the next
+        // periodic checkpoint.
+        let _ = catalog.checkpoint_truncate();
+        Ok(catalog)
+    }
+
+    /// Run `PRAGMA wal_checkpoint(TRUNCATE)`: copy the WAL into the database
+    /// and truncate the file. `busy` is set when a reader in another
+    /// connection or process stopped it from resetting the WAL.
+    pub fn checkpoint_truncate(&self) -> Result<CheckpointOutcome> {
+        let connection = self.lock()?;
+        let (busy, wal_frames, checkpointed_frames) =
+            connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+        Ok(CheckpointOutcome {
+            busy: busy != 0,
+            wal_frames,
+            checkpointed_frames,
+        })
+    }
+
+    /// Size in bytes of the `-wal` file, or 0 when there is none (in-memory
+    /// catalogue, or the WAL was truncated and removed).
+    pub fn wal_bytes(&self) -> u64 {
+        let Some(path) = &self.db_path else { return 0 };
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        std::fs::metadata(wal).map_or(0, |meta| meta.len())
     }
 
     /// Open a private in-memory catalogue, for tests and one-shot imports.
@@ -77,9 +130,13 @@ impl Catalog {
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;",
         )?;
+        connection.execute_batch(&format!(
+            "PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT_BYTES};"
+        ))?;
         migrate::apply(&mut connection)?;
         Ok(Catalog {
             inner: Arc::new(Mutex::new(connection)),
+            db_path: None,
         })
     }
 
