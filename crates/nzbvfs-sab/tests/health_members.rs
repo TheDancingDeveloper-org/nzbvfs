@@ -276,6 +276,35 @@ async fn state_and_since_filter_the_list_and_bad_values_are_refused() {
 }
 
 #[tokio::test]
+async fn the_unrecoverable_state_is_a_valid_filter() {
+    let catalog = seeded();
+    let lost = ready(
+        &catalog,
+        "/library/Lost/Season 01/Lost - S01E01.mkv",
+        "Lost.S01.1080p",
+    );
+    catalog
+        .save(
+            lost,
+            &Health {
+                reason: Some("unrecoverable".into()),
+                ..verdict(HealthState::Unrecoverable, 1_795_251_600, 1_795_251_600)
+            },
+        )
+        .unwrap();
+    let service = service(catalog);
+    let (status, body) = call(&service, get(&[("state", "unrecoverable")], Some(API_KEY))).await;
+    assert_eq!(status, 200);
+    let members = body["members"].as_array().unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0]["state"], "unrecoverable");
+    assert_eq!(
+        members[0]["path"],
+        "/mnt/nzbvfs/library/Lost/Season 01/Lost - S01E01.mkv"
+    );
+}
+
+#[tokio::test]
 async fn a_tripped_breaker_is_published() {
     let catalog = seeded();
     catalog.trip_breaker(1).unwrap();

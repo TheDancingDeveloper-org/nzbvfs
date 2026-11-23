@@ -35,7 +35,14 @@ const MSG_APIKEY_INCORRECT: &str = "API Key Incorrect";
 const MSG_APIKEY_REQUIRED: &str = "API Key Required";
 /// The playability auditor's publication (WI-4450).
 const HEALTH_MEMBERS_PATH: &str = "/api/health/members";
-const HEALTH_STATES: [&str; 5] = ["unchecked", "healthy", "degraded", "suspect", "unplayable"];
+const HEALTH_STATES: [&str; 6] = [
+    "unchecked",
+    "healthy",
+    "degraded",
+    "suspect",
+    "unplayable",
+    "unrecoverable",
+];
 
 /// One SAB category. `dir` is relative to `complete_dir`; empty means the
 /// release directory sits directly under `complete_dir`.
