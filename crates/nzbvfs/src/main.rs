@@ -37,8 +37,8 @@ use std::time::Duration;
 use atlas::config::UsenetServer;
 use nzbvfs_article::{
     A4fArticleSource, ArticleSource, AtlasArticleSource, DEFAULT_PIPELINE_DEPTH,
-    NzbNntpArticleSource, Presence, PriorityArticleSource, RepairSink, RetryArticleSource,
-    SourceConfig, apply_direct_caps,
+    DEFAULT_STAT_DEPTH, NzbNntpArticleSource, Presence, PriorityArticleSource, RepairSink,
+    RetryArticleSource, SourceConfig, apply_direct_caps,
 };
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_catalog::Catalog;
@@ -436,6 +436,11 @@ async fn run() -> io::Result<()> {
             "NZBVFS_NNTP_PIPELINE: must be at least 1 (1 is no pipelining)",
         ));
     }
+    // WI-4525: STATs in flight per lane, independent of the BODY pipeline.
+    let stat_depth = env_u32("NZBVFS_NNTP_STAT_DEPTH", DEFAULT_STAT_DEPTH as u32)? as usize;
+    if stat_depth == 0 {
+        return Err(invalid("NZBVFS_NNTP_STAT_DEPTH: must be at least 1"));
+    }
     // WI-4522: direct provider mode. With the nzb-nntp client, providers in
     // NZBVFS_USENET_SERVERS and no NZBVFS_USENET_SERVERS_VIA_PROXY, nzbvfs
     // talks to each provider itself, held to 80% of its allowance. Otherwise
@@ -465,8 +470,9 @@ async fn run() -> io::Result<()> {
             "as configured"
         }
     );
-    let nzb_nntp =
-        || NzbNntpArticleSource::with_pipeline(&servers, SourceConfig::default(), pipeline);
+    let nzb_nntp = || {
+        NzbNntpArticleSource::with_depths(&servers, SourceConfig::default(), pipeline, stat_depth)
+    };
     let backend = match (client, cache.clone()) {
         (NntpClient::Atlas, Some(cache)) => {
             Backend::Cached(Fetcher::new(AtlasArticleSource::new(&servers), cache))

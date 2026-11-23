@@ -132,3 +132,47 @@ async fn queued_stats_share_a_connection_and_a_round_trip() {
         "STATs were not on the wire together"
     );
 }
+
+/// WI-4525: a 64-deep batch on one lane, a 430 in the middle, every id
+/// answered for itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_64_deep_batch_keeps_per_id_results_across_a_430() {
+    let (port, peak) = start().await;
+    let mut server = UsenetServer::new("127.0.0.1", "", "", port);
+    server.ssl = Some(false);
+    server.compress = Some(false);
+    server.connections = Some(1);
+    let config = SourceConfig {
+        connect_timeout: Duration::from_secs(5),
+        body_deadline: Duration::from_secs(10),
+        ..Default::default()
+    };
+    let source = Arc::new(NzbNntpArticleSource::with_depths(&[server], config, 1, 64));
+
+    let tasks: Vec<_> = (0..64)
+        .map(|n| {
+            let source = source.clone();
+            tokio::spawn(async move {
+                let name = if n == 31 {
+                    "gone".to_string()
+                } else {
+                    format!("b{n}")
+                };
+                (n, source.exists(&id(&name)).await)
+            })
+        })
+        .collect();
+    for task in tasks {
+        let (n, presence) = task.await.unwrap();
+        if n == 31 {
+            assert!(matches!(presence, Presence::Missing { .. }), "{presence:?}");
+        } else {
+            assert_eq!(presence, Presence::Present, "stat {n}");
+        }
+    }
+    assert!(
+        peak.load(Ordering::SeqCst) > 32,
+        "the batch was not deeper than the old 32 cap: peak {}",
+        peak.load(Ordering::SeqCst)
+    );
+}
