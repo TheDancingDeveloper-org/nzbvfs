@@ -206,3 +206,24 @@ async fn the_articles_checked_counter_advances_by_the_stats_made() {
     let report = check_release(&missing(&[]), &l, 4).await;
     assert!(articles_checked() - before >= report.counts.articles());
 }
+
+/// WI-4519: a provider that answers 503 busy gives `Unknown` on every STAT.
+/// That is Inconclusive, never Unrecoverable and never missing.
+#[tokio::test]
+async fn a_busy_provider_at_intake_is_inconclusive_not_failed() {
+    struct Busy;
+    impl ByteSource for Busy {
+        async fn fetch(&self, _: &MessageId, _: SizeHint) -> Result<Decoded, ArticleError> {
+            Err(ArticleError::Timeout)
+        }
+        async fn exists(&self, _: &MessageId) -> Presence {
+            Presence::Unknown(ArticleError::Timeout)
+        }
+    }
+    for l in [layout(20, 1000, None), layout(20, 1000, Some(10))] {
+        let report = check_release(&Busy, &l, 4).await;
+        assert_eq!(report.verdict, Verdict::Inconclusive);
+        assert_eq!(report.counts.data_missing, 0);
+        assert_eq!(report.counts.unknown, report.counts.articles());
+    }
+}

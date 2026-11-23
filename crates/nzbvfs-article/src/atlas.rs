@@ -340,7 +340,7 @@ fn server_label(server: &UsenetServer) -> String {
 fn classify(error: &NntpError, server: &str) -> ArticleError {
     if is_auth(error) {
         ArticleError::Auth
-    } else if is_transient(error) {
+    } else if is_transient(error) || is_busy_reply(error) {
         ArticleError::Timeout
     } else {
         ArticleError::Protocol {
@@ -371,6 +371,13 @@ fn is_auth(error: &NntpError) -> bool {
         },
         _ => false,
     }
+}
+
+/// A server (or a proxy in front of one) that is out of connections or
+/// buffers answers 503, or 502 without an auth complaint. The article is not
+/// absent and the reply is not malformed: ask again later.
+fn is_busy_reply(error: &NntpError) -> bool {
+    matches!(error.code(), Some(502 | 503)) && !is_auth(error)
 }
 
 /// A failure that may pass if the same server is asked again later. Atlas

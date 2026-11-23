@@ -47,3 +47,51 @@ impl fmt::Display for ArticleError {
 }
 
 impl std::error::Error for ArticleError {}
+
+impl ArticleError {
+    /// Whether asking again later may succeed: a timeout, a dropped
+    /// connection, or a server or proxy that answered busy. Never a verdict
+    /// on the article.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, ArticleError::Timeout)
+    }
+}
+
+/// The 4xx/502/503 code of an "Unexpected ... response NNN: ..." protocol
+/// message, when it is one a busy server sends: 400 (too many connections),
+/// 502 and 503. A 430 (no such article) is never one of them.
+pub(crate) fn busy_reply_code(message: &str) -> Option<u16> {
+    let rest = message.split("response ").nth(1)?;
+    let code: u16 = rest.get(..3)?.parse().ok()?;
+    matches!(code, 400 | 502 | 503).then_some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_codes_are_found_in_the_message() {
+        assert_eq!(
+            busy_reply_code("Unexpected ARTICLE response 503: busy"),
+            Some(503)
+        );
+        assert_eq!(
+            busy_reply_code("Unexpected ARTICLE response 400: too many"),
+            Some(400)
+        );
+        assert_eq!(
+            busy_reply_code("Unexpected ARTICLE response 430: gone"),
+            None
+        );
+        assert_eq!(busy_reply_code("pipeline bookkeeping lost its place"), None);
+    }
+
+    #[test]
+    fn only_timeout_is_transient() {
+        assert!(ArticleError::Timeout.is_transient());
+        assert!(!ArticleError::Auth.is_transient());
+        assert!(!ArticleError::Protocol { detail: "x".into() }.is_transient());
+        assert!(!ArticleError::Missing { tried: vec![] }.is_transient());
+    }
+}

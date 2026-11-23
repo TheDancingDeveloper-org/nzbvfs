@@ -37,7 +37,8 @@ use std::time::Duration;
 use atlas::config::UsenetServer;
 use nzbvfs_article::{
     A4fArticleSource, ArticleSource, AtlasArticleSource, DEFAULT_PIPELINE_DEPTH,
-    NzbNntpArticleSource, Presence, PriorityArticleSource, RepairSink, SourceConfig,
+    NzbNntpArticleSource, Presence, PriorityArticleSource, RepairSink, RetryArticleSource,
+    SourceConfig,
 };
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_catalog::Catalog;
@@ -227,7 +228,12 @@ const AUDIT_IDLE: Duration = Duration::from_secs(60);
 /// The one-off backfill (WI-4507): a sampled completeness check over every
 /// library member not yet visited. Resumes after a restart; finished when
 /// none remain.
-async fn backfill_loop(store: Catalog, source: Arc<Source>, batch: usize, concurrency: usize) {
+async fn backfill_loop(
+    store: Catalog,
+    source: Arc<RetryArticleSource<Source>>,
+    batch: usize,
+    concurrency: usize,
+) {
     let mut seen = std::collections::HashMap::new();
     let mut visited = 0usize;
     loop {
@@ -261,7 +267,7 @@ async fn backfill_loop(store: Catalog, source: Arc<Source>, batch: usize, concur
 /// The playability auditor (WI-4449). Runs until the process exits.
 async fn audit_loop(
     store: Catalog,
-    source: Arc<Source>,
+    source: Arc<RetryArticleSource<Source>>,
     cfg: AuditConfig,
     backfill: bool,
     backfill_concurrency: usize,
@@ -489,7 +495,9 @@ async fn run() -> io::Result<()> {
     // The WI-4497 fair-share scheduler is off unless NZBVFS_FAIR_SHARE is on:
     // off is the pre-WI-4497 scheduling (per-stream cap only).
     let fair_share = env_flag("NZBVFS_FAIR_SHARE", false)?;
-    let source = Arc::new(source);
+    // WI-4519: a busy provider or proxy is retried with backoff, never an EIO
+    // or a failed job until the per-class deadline passes.
+    let source = Arc::new(RetryArticleSource::new(source));
     // Probe cache (WI-4498): the few byte ranges a media probe reads, kept
     // apart from the segment cache so streaming never evicts them. Metadata-
     // sized: at most NZBVFS_PROBE_MEMBER_KIB per member (default 2 MiB) and
