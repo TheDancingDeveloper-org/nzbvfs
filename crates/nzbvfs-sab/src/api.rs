@@ -1198,6 +1198,19 @@ impl<S: ByteSource + 'static> SabService<S> {
              nzbvfs_audit_queue_length {queue}\n",
             u8::from(tripped),
         ));
+        let progress = audit::backfill_progress();
+        out.push_str(&format!(
+            "# HELP nzbvfs_audit_articles_checked_total Articles STAT-checked by completeness checks.\n\
+             # TYPE nzbvfs_audit_articles_checked_total counter\n\
+             nzbvfs_audit_articles_checked_total {}\n\
+             # HELP nzbvfs_audit_backfill_releases Backfill releases done and known so far.\n\
+             # TYPE nzbvfs_audit_backfill_releases gauge\n\
+             nzbvfs_audit_backfill_releases{{state=\"done\"}} {}\n\
+             nzbvfs_audit_backfill_releases{{state=\"total\"}} {}\n",
+            audit::articles_checked(),
+            progress.done,
+            progress.total,
+        ));
         out
     }
 

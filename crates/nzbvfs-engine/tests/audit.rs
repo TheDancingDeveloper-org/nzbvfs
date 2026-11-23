@@ -352,8 +352,12 @@ async fn audit_checks_run_in_the_background_class() {
 mod backfill {
     use std::collections::HashMap;
 
-    use nzbvfs_engine::audit::{BackfillDue, backfill_once};
-    use nzbvfs_engine::{Chunk, Container, Layout, MemberLayout, SegmentRef, VolumeLayout};
+    use nzbvfs_engine::audit::{BackfillDue, backfill_once, backfill_pass};
+    use nzbvfs_engine::completeness::Mode;
+    use nzbvfs_engine::{
+        Chunk, Container, Layout, MemberLayout, ParityFileLayout, ParityLayout, SegmentRef,
+        VolumeLayout,
+    };
 
     use super::*;
 
@@ -469,6 +473,139 @@ mod backfill {
         assert_eq!(bad.state.as_str(), "unrecoverable");
         assert_eq!(bad.segments_missing, 1);
         assert!(bad.reason.unwrap().contains("unrecoverable"));
+    }
+
+    fn par2_volume(name: &str, prefix: &str, segments: u32) -> VolumeLayout {
+        VolumeLayout {
+            name: name.into(),
+            length: u64::from(segments) * 1000,
+            segments: (1..=segments)
+                .map(|n| SegmentRef {
+                    message_id: format!("<{prefix}{n}@fake>"),
+                    number: n,
+                    encoded_bytes: 1000,
+                })
+                .collect(),
+        }
+    }
+
+    /// `layout` with a PAR2 set, so a sampled backfill check may stay sampled.
+    fn with_par2(mut layout: Layout, prefix: &str) -> Layout {
+        let size = layout.volumes[0].length;
+        layout.parity = Some(ParityLayout {
+            set_id: [1; 16],
+            block_size: 1000,
+            usable_recovery: 3,
+            index: par2_volume("x.par2", &format!("{prefix}i"), 1),
+            volumes: vec![par2_volume("x.vol0+3.par2", &format!("{prefix}r"), 3)],
+            files: vec![ParityFileLayout {
+                name: "movie.mkv".into(),
+                size,
+                first_slice: 0,
+                slices: size / 1000,
+                md5_16k: [0; 16],
+            }],
+        });
+        layout
+    }
+
+    #[tokio::test]
+    async fn a_clean_sample_is_not_recorded_as_a_full_audit() {
+        let store = BackfillStore::default();
+        let source = Source::default();
+        let mut member = due(21, 21, with_par2(layout("s", 100), "s"));
+        let prev = Health {
+            state: HealthState::Healthy,
+            checked_at: Some(T0 - 10 * DAY),
+            full_checked_at: Some(T0 - 80 * DAY),
+            next_due_at: T0 - DAY,
+            next_full_at: T0 + 10 * DAY,
+            segments_total: 104,
+            recovery_present: 4,
+            clean_full_audits: 2,
+            first_clean_at: Some(T0 - 80 * DAY),
+            ..Health::unchecked()
+        };
+        member.health = prev.clone();
+        store.pending.lock().unwrap().push(member);
+        backfill_pass(
+            &store,
+            &source,
+            2,
+            8,
+            T0,
+            &mut HashMap::new(),
+            Mode::Sampled { stride: 20 },
+        )
+        .await
+        .unwrap();
+        let saved = store.saved.lock().unwrap();
+        let after = &saved[0].1;
+        assert_eq!(after.checked_at, Some(T0));
+        assert_eq!(after.next_due_at, T0 + SAMPLE_INTERVAL_SECS);
+        assert_eq!(after.next_full_at, prev.next_full_at, "full due date kept");
+        assert_eq!(after.clean_full_audits, prev.clean_full_audits);
+        assert_eq!(after.full_checked_at, prev.full_checked_at);
+        assert_eq!(after.segments_total, prev.segments_total);
+        assert_eq!(after.recovery_present, prev.recovery_present);
+    }
+
+    #[tokio::test]
+    async fn a_never_fully_checked_member_stays_due_for_a_full_check_after_a_clean_sample() {
+        let store = BackfillStore::default();
+        let source = Source::default();
+        store
+            .pending
+            .lock()
+            .unwrap()
+            .push(due(22, 22, with_par2(layout("u", 100), "u")));
+        backfill_pass(
+            &store,
+            &source,
+            2,
+            8,
+            T0,
+            &mut HashMap::new(),
+            Mode::Sampled { stride: 20 },
+        )
+        .await
+        .unwrap();
+        let saved = store.saved.lock().unwrap();
+        let after = &saved[0].1;
+        assert_eq!(after.state, HealthState::Healthy);
+        assert_eq!(after.full_checked_at, None);
+        assert_eq!(after.clean_full_audits, 0);
+        assert!(after.next_full_at <= T0, "still due a full check");
+    }
+
+    #[tokio::test]
+    async fn a_missing_sampled_article_escalates_to_a_full_check() {
+        let store = BackfillStore::default();
+        let source = Source::default();
+        // Article 21 (index 20) is sampled; 22 is not. The sampled miss
+        // forces the full check, which then sees both.
+        source.drop_article("<e21@fake>");
+        source.drop_article("<e22@fake>");
+        store
+            .pending
+            .lock()
+            .unwrap()
+            .push(due(23, 23, with_par2(layout("e", 100), "e")));
+        backfill_pass(
+            &store,
+            &source,
+            2,
+            8,
+            T0,
+            &mut HashMap::new(),
+            Mode::Sampled { stride: 20 },
+        )
+        .await
+        .unwrap();
+        let saved = store.saved.lock().unwrap();
+        let after = &saved[0].1;
+        assert_eq!(after.segments_missing, 2, "the full check found both");
+        assert!(after.full_checked_at.is_some());
     }
 
     #[tokio::test]

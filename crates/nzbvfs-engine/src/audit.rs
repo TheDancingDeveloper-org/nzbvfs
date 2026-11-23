@@ -710,6 +710,17 @@ pub fn apply_backfill(prev: &Health, report: &Report, now: i64) -> Option<Health
     };
     match &report.verdict {
         Completeness::Inconclusive => None,
+        // A clean sample is a sample check only: it must not pass for a full
+        // audit and push the real full check out.
+        Completeness::Complete if report.sampled => {
+            let mut next = prev.clone();
+            next.checked_at = Some(now);
+            next.next_due_at = now + SAMPLE_INTERVAL_SECS;
+            if next.state == HealthState::Unchecked {
+                next.state = HealthState::Healthy;
+            }
+            Some(next)
+        }
         Completeness::Complete => Some(apply_full(prev, Verdict::Healthy, &tally, now, false)),
         Completeness::Degraded { .. } => {
             Some(apply_full(prev, Verdict::Degraded, &tally, now, false))

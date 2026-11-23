@@ -61,6 +61,9 @@ pub enum Verdict {
 pub struct Report {
     pub counts: Counts,
     pub verdict: Verdict,
+    /// True when only a sample of the release was STATted (a clean sampled
+    /// check). Its counts and verdict then cover the sample, not the release.
+    pub sampled: bool,
 }
 
 fn base_name(name: &str) -> &str {
@@ -274,11 +277,15 @@ fn tally(work: &[&Work], answers: &[Presence], layout: &Layout) -> Report {
         }
     }
     let verdict = assess(layout, &counts, &missing_by_volume);
-    Report { counts, verdict }
+    Report {
+        counts,
+        verdict,
+        sampled: false,
+    }
 }
 
 /// STAT every data and recovery article of the release with up to
-/// `concurrency` in flight, at the read-ahead class so playback is never
+/// `concurrency` in flight, at the background class so playback is never
 /// queued behind it, and return the verdict.
 pub async fn check_release<S: ByteSource>(
     source: &S,
@@ -319,8 +326,9 @@ pub async fn check_release_budgeted<S: ByteSource>(
         let picked: Vec<&Work> = work.iter().filter(|(_, m)| *m).map(|(w, _)| w).collect();
         let ids: Vec<&MessageId> = picked.iter().map(|w| &w.0).collect();
         let answers = stat_all(source, &ids, concurrency, budget).await;
-        let report = tally(&picked, &answers, layout);
+        let mut report = tally(&picked, &answers, layout);
         if report.counts.data_missing == 0 {
+            report.sampled = true;
             return report;
         }
     }
