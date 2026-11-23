@@ -44,6 +44,6 @@ pub use member::Member;
 pub use prefetch::{PrefetchStats, SCALING_BUCKET, StreamStat, TTFB_BUCKETS_S, WasteCause};
 pub use recovery::{
     NullRepairSink, ParityFileLayout, ParityLayout, RepairFailure, RepairPolicy, RepairSession,
-    RepairState, RepairStatus,
+    RepairState, RepairStatus, StreamSettings, StreamedStats,
 };
 pub use source::{ArticleError, ArticleSource, ByteSource, Decoded, MessageId, Presence, SizeHint};
