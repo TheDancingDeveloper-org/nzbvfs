@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nzbvfs_catalog::{Catalog, Member, NewMember, State};
 use nzbvfs_engine::audit::{self, AuditStore, HealthState};
 use nzbvfs_engine::completeness::{self, Verdict};
-use nzbvfs_engine::{ByteSource, Engine, RepairState};
+use nzbvfs_engine::{ByteSource, Engine, OpenError, RepairState};
 use nzbvfs_nzb::Nzb;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -149,6 +149,20 @@ struct Counters {
 /// How long `/health` waits for the mount stat before it calls the mount
 /// unhealthy. A live mount answers in microseconds.
 const MOUNT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The wait before the next try of an intake open that met a transient
+/// answer: 1 s doubling to a 60 s cap, with the clock's sub-second part as
+/// jitter so jobs added together do not retry in step.
+fn open_retry_wait(attempt: u32) -> Duration {
+    let ceiling = Duration::from_secs(1)
+        .saturating_mul(1u32.checked_shl(attempt.min(6)).unwrap_or(64))
+        .min(Duration::from_secs(60));
+    let jitter = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_millis())
+        .unwrap_or(0);
+    ceiling / 2 + (ceiling / 2) / 1000 * jitter
+}
 
 /// The slot holding the one mount probe that may be outstanding. A probe
 /// that never returns (a hung FUSE session) keeps the slot, so later
@@ -831,12 +845,38 @@ impl<S: ByteSource + 'static> SabService<S> {
             }
         };
         let release_name = name_of(&release_dir).unwrap_or("download");
-        match self
-            .inner
-            .engine
-            .open_named(&nzo_id, release_name, &nzb)
-            .await
-        {
+        // WI-4519: a transient answer (a busy provider, a timeout, a dropped
+        // connection) says nothing about the release. The job stays pending
+        // and the open is asked again with backoff until it answers or the
+        // job is deleted; only a content verdict fails it.
+        let mut attempt = 0u32;
+        let opened = loop {
+            match self
+                .inner
+                .engine
+                .open_named(&nzo_id, release_name, &nzb)
+                .await
+            {
+                Err(OpenError::Article(error)) if error.is_transient() => {
+                    if !matches!(
+                        self.inner.catalog.member_by_id(row_id),
+                        Ok(Some(member)) if member.state == State::Pending
+                    ) {
+                        return;
+                    }
+                    let wait = open_retry_wait(attempt);
+                    log::warn!(
+                        "nzbvfs: intake open title_id={row_id} release={release_name} \
+                         transient: {error}; retry {} in {wait:?}",
+                        attempt + 1
+                    );
+                    tokio::time::sleep(wait).await;
+                    attempt = attempt.saturating_add(1);
+                }
+                other => break other,
+            }
+        };
+        match opened {
             Ok(release) => {
                 let layout = release.layout().clone();
                 // The job stays pending (Downloading in the queue) while every

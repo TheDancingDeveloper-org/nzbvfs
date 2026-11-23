@@ -111,10 +111,21 @@ struct GateSource {
     /// `Some`: STAT answers Missing for these message-ids and Present for the
     /// rest. `None`: the source cannot STAT (Unknown), as before WI-4506.
     missing: Option<std::collections::HashSet<String>>,
+    /// WI-4519: this many fetches answer a transient `Timeout` (a busy
+    /// provider) before the real source is asked.
+    transient: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ByteSource for GateSource {
     async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+        use std::sync::atomic::Ordering;
+        if self
+            .transient
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(ArticleError::Timeout);
+        }
         let _permit = self.gate.clone().acquire_owned().await.expect("gate open");
         ArticleSource::fetch(self.inner.as_ref(), id, hint).await
     }
@@ -157,9 +168,20 @@ async fn start_service_with_complete_dir(
     complete_dir: &str,
     mount_probe: Option<MountProbeFn>,
 ) -> Harness {
-    start_service_stat(fixture, gate, cache, mount, complete_dir, mount_probe, None).await
+    start_service_stat(
+        fixture,
+        gate,
+        cache,
+        mount,
+        complete_dir,
+        mount_probe,
+        None,
+        Default::default(),
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_service_stat(
     fixture: FixtureRelease,
     gate: Arc<tokio::sync::Semaphore>,
@@ -168,6 +190,7 @@ async fn start_service_stat(
     complete_dir: &str,
     mount_probe: Option<MountProbeFn>,
     missing: Option<std::collections::HashSet<String>>,
+    transient: Arc<std::sync::atomic::AtomicUsize>,
 ) -> Harness {
     let tmp = tempfile::tempdir().unwrap();
     fs::create_dir_all(tmp.path().join("complete/tv")).unwrap();
@@ -181,6 +204,7 @@ async fn start_service_stat(
         inner: source,
         gate,
         missing,
+        transient,
     })));
 
     let service = SabService::new(
@@ -668,6 +692,7 @@ async fn intake_check_fails_an_unrecoverable_job_and_publishes_nothing() {
         COMPLETE_DIR,
         None,
         Some(missing),
+        Default::default(),
     )
     .await;
 
@@ -699,6 +724,7 @@ async fn intake_check_completes_a_whole_release_and_records_it_healthy() {
         COMPLETE_DIR,
         None,
         Some(Default::default()),
+        Default::default(),
     )
     .await;
     let nzo_id = addfile(harness.addr, "Show.S01E04.1080p-GROUP.nzb", &nzb, "tv").await;
@@ -1307,6 +1333,7 @@ async fn handler_is_callable_without_a_socket() {
         inner: source,
         gate,
         missing: None,
+        transient: Default::default(),
     })));
     let service = SabService::new(
         SabConfig {
@@ -1499,4 +1526,35 @@ async fn queue_lists_oldest_pending_job_first() {
     assert_eq!(queue["queue"]["slots"][0]["index"], 0);
     assert_eq!(queue["queue"]["slots"][1]["index"], 1);
     assert_eq!(queue["queue"]["noofslots"], 2);
+}
+
+/// WI-4519: the provider answers busy (a transient `Timeout`) while the job
+/// opens. The job must not be failed back to Sonarr: it stays pending, and
+/// completes once the provider answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_provider_at_open_does_not_fail_the_job() {
+    let fixture = fixture_release(false).await;
+    let nzb = fixture.nzb.clone();
+    let transient = Arc::new(std::sync::atomic::AtomicUsize::new(3));
+    let harness = start_service_stat(
+        fixture,
+        Arc::new(tokio::sync::Semaphore::new(1 << 20)),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+        COMPLETE_DIR,
+        None,
+        Some(Default::default()),
+        transient.clone(),
+    )
+    .await;
+    let nzo_id = addfile(harness.addr, "Show.S01E09.1080p-GROUP.nzb", &nzb, "tv").await;
+    let slot = wait_for_history(harness.addr, &nzo_id, "Completed").await;
+    assert_eq!(slot["status"], "Completed");
+    assert_eq!(
+        transient.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the busy answers were all met and retried"
+    );
+    let rows = harness.catalog.members_for_nzo(&nzo_id).unwrap();
+    assert!(rows.iter().all(|row| row.state != State::Failed));
 }

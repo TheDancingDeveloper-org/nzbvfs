@@ -558,10 +558,13 @@ fn classify(error: &NntpError, server: &str) -> ArticleError {
             {
                 ArticleError::Auth
             } else {
-                ArticleError::Protocol {
-                    detail: format!("{server}: {error}"),
-                }
+                // 502/503 without an auth complaint: the server or proxy is
+                // busy, not the reply malformed.
+                ArticleError::Timeout
             }
+        }
+        NntpError::Protocol(message) if crate::error::busy_reply_code(message).is_some() => {
+            ArticleError::Timeout
         }
         NntpError::Io(_)
         | NntpError::Connection(_)

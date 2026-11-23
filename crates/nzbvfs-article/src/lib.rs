@@ -15,6 +15,7 @@ mod miss;
 mod nzb_nntp;
 pub mod priority;
 mod repair;
+mod retry;
 pub mod telemetry;
 pub mod viewer;
 mod yenc;
@@ -30,6 +31,7 @@ pub use priority::{FetchClass, PriorityArticleSource, PriorityStats};
 pub use repair::{
     RepairBudget, RepairCounters, RepairError, RepairMetrics, RepairSink, repair_blocks,
 };
+pub use retry::{RetryArticleSource, RetryPolicy};
 pub use yenc::{Decoded, YencMeta, decode_article};
 
 /// The answer to "is this article on the provider?", given without fetching

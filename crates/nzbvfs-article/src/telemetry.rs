@@ -206,6 +206,8 @@ pub struct Telemetry {
     read_wait_micros: AtomicU64,
     read_wait_count: AtomicU64,
     providers: Mutex<BTreeMap<(String, ProviderOutcome), u64>>,
+    /// WI-4519: article retries after a transient reply, by reason.
+    retries: Mutex<BTreeMap<&'static str, u64>>,
 }
 
 static GLOBAL: OnceLock<Telemetry> = OnceLock::new();
@@ -246,6 +248,7 @@ impl Telemetry {
             read_wait_micros: AtomicU64::new(0),
             read_wait_count: AtomicU64::new(0),
             providers: Mutex::new(BTreeMap::new()),
+            retries: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -335,6 +338,18 @@ impl Telemetry {
         let stats = &self.clients[client.index()];
         stats.failed.fetch_add(1, Ordering::Relaxed);
         stats.observe_latency(elapsed);
+    }
+
+    /// One article request retried after a transient failure.
+    pub fn article_retry(&self, reason: &'static str) {
+        let mut map = self.retries.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(reason).or_insert(0) += 1;
+    }
+
+    /// Retries so far for `reason`.
+    pub fn article_retries(&self, reason: &str) -> u64 {
+        let map = self.retries.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(reason).copied().unwrap_or(0)
     }
 
     pub fn provider_attempt(&self, provider: &str, outcome: ProviderOutcome) {
@@ -682,6 +697,24 @@ impl Telemetry {
             self.priority_promotions.load(Ordering::Relaxed),
             self.priority_cancellations.load(Ordering::Relaxed),
         );
+
+        out.push_str(
+            "# HELP nzbvfs_article_retries_total Article requests retried after a transient failure, by reason.\n\
+             # TYPE nzbvfs_article_retries_total counter\n",
+        );
+        {
+            let map = self.retries.lock().unwrap_or_else(|e| e.into_inner());
+            // Always present, so a rate() over it is defined before the first retry.
+            let mut reasons: BTreeMap<&str, u64> = map.iter().map(|(k, v)| (*k, *v)).collect();
+            reasons.entry("timeout").or_insert(0);
+            for (reason, count) in reasons {
+                let _ = writeln!(
+                    out,
+                    "nzbvfs_article_retries_total{{reason=\"{}\"}} {count}",
+                    escape_label(reason)
+                );
+            }
+        }
 
         out.push_str(
             "# HELP nzbvfs_provider_fetches_total Fetch attempts per provider and outcome.\n\

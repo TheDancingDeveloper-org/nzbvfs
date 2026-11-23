@@ -304,6 +304,12 @@ fn classify(error: &A4fError, server: &str) -> ArticleError {
             crc_expected: 0,
             crc_got: 0,
         },
+        // A busy server or proxy (400, 502, 503): ask again later.
+        A4fError::Protocol { reply, .. }
+            if crate::error::busy_reply_code(&format!("response {reply}")).is_some() =>
+        {
+            ArticleError::Timeout
+        }
         other => ArticleError::Protocol {
             detail: format!("{server}: {other}"),
         },
