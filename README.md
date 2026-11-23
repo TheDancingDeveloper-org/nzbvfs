@@ -35,9 +35,24 @@ Older docs (`docs/handover-2026-11-19*.md`, `docs/state-and-plan-2026-11-19.md`,
 | `crates/nzbvfs-fuse` | the FUSE filesystem over the catalogue |
 | `crates/nzbvfs-http` | read-only HTTP/WebDAV server for an rclone mount (proof of concept, off by default) |
 | `crates/nzbvfs-sab` | the SABnzbd-compatible API, `/health`, `/metrics` and the audit publication |
-| `crates/nzbvfs-fixture` | a fake NNTP server and RAR/NZB builders for tests |
+| `crates/nzbvfs-fixture` | a fake NNTP server and RAR/7z/NZB builders for tests |
 | `crates/nzbvfs` | the binary that wires them together |
 | `tools/arr-sync` | per-episode ownership between the nzb Sonarr and the legacy disk Sonarr, with fail-back |
+
+## Release formats
+
+What the engine serves from an NZB, as stored (uncompressed) members:
+
+| Format | Layout |
+| --- | --- |
+| Plain files | one chunk per posted file |
+| RAR4 and RAR5, single or multi-volume (`.partNN.rar`, `.rNN`) | stored members; RAR5 AES-256 with the NZB password |
+| 7z, single (`.7z`) or split (`.7z.001`, `.7z.002`, ...) | stored (Copy) members mapped to byte ranges across the volumes with zipfast's member map; several members are allowed |
+
+Compressed or encrypted 7z members, encrypted 7z headers and a split set with
+a missing volume are refused at intake, and the SAB Failed message names the
+reason. ZIP is not served yet. RAR is walked in-house; moving it to zipfast is
+a later decision.
 | `tools/bench` | Plex-free multi-stream playback benchmark |
 
 ## Quick start

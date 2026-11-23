@@ -146,6 +146,8 @@ fn parse_kinds(value: &str) -> Result<Vec<FixtureKind>> {
             "rar5" => FixtureKind::Rar5,
             "rar4" => FixtureKind::Rar4,
             "7z" | "sevenz" => FixtureKind::Sevenz,
+            "7z-multi" | "sevenz-multi" => FixtureKind::SevenzMulti,
+            "7z-compressed" | "sevenz-compressed" => FixtureKind::SevenzCompressed,
             other => bail!("unknown kind {other:?}"),
         });
     }

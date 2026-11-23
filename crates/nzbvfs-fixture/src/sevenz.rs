@@ -37,7 +37,11 @@ fn number(value: u64) -> Vec<u8> {
 
 /// A 7z archive holding `data` as `member_name`, stored (not compressed).
 pub fn sevenz_stored(member_name: &str, data: &[u8]) -> Vec<u8> {
-    let next_header = end_header(member_name, data.len() as u64);
+    sevenz_stored_with(member_name, data, None)
+}
+
+fn sevenz_stored_with(member_name: &str, data: &[u8], lzma2: Option<&[u8]>) -> Vec<u8> {
+    let next_header = end_header(member_name, data.len() as u64, lzma2);
     let mut file = Vec::with_capacity(32 + data.len() + next_header.len());
     file.extend_from_slice(MAGIC);
     file.extend_from_slice(&[0x00, 0x04]); // format version 0.4
@@ -55,16 +59,38 @@ pub fn sevenz_stored(member_name: &str, data: &[u8]) -> Vec<u8> {
     file
 }
 
-fn end_header(member_name: &str, size: u64) -> Vec<u8> {
+/// A stored 7z archive cut into `count` byte pieces (`name.7z.001`, ...), the
+/// way 7-Zip's `-v` option writes a split set. The pieces concatenate back into
+/// the single archive; the last one is the shortest.
+pub fn sevenz_volumes(member_name: &str, data: &[u8], count: usize) -> Vec<Vec<u8>> {
+    split_bytes(sevenz_stored(member_name, data), count)
+}
+
+/// A 7z archive whose one folder uses the LZMA2 coder. The packed bytes are
+/// `data` as given, not a real LZMA2 stream: intake refuses the archive from
+/// its header alone, before any decoding, so a refusal test needs no encoder.
+pub fn sevenz_compressed(member_name: &str, data: &[u8]) -> Vec<u8> {
+    let mut file = sevenz_stored_with(member_name, data, Some(&[0x21, 0x18]));
+    file.shrink_to_fit();
+    file
+}
+
+fn split_bytes(bytes: Vec<u8>, count: usize) -> Vec<Vec<u8>> {
+    let count = count.max(1);
+    let piece = bytes.len().div_ceil(count).max(1);
+    bytes.chunks(piece).map(<[u8]>::to_vec).collect()
+}
+
+fn end_header(member_name: &str, size: u64, lzma2: Option<&[u8]>) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(0x01); // kHeader
-    streams_info(&mut out, size);
+    streams_info(&mut out, size, lzma2);
     files_info(&mut out, member_name);
     out.push(0x00); // kEnd of header
     out
 }
 
-fn streams_info(out: &mut Vec<u8>, size: u64) {
+fn streams_info(out: &mut Vec<u8>, size: u64, lzma2: Option<&[u8]>) {
     out.push(0x04); // kMainStreamsInfo
 
     // PackInfo: one pack stream, starting at offset 0.
@@ -81,8 +107,18 @@ fn streams_info(out: &mut Vec<u8>, size: u64) {
     out.extend_from_slice(&number(1));
     out.push(0x00); // external = 0
     out.extend_from_slice(&number(1)); // one coder
-    out.push(0x01); // flags: id size 1, no attributes, no properties
-    out.push(0x00); // coder id 0x00: Copy
+    match lzma2 {
+        None => {
+            out.push(0x01); // flags: id size 1, no attributes, no properties
+            out.push(0x00); // coder id 0x00: Copy
+        }
+        Some(id_and_props) => {
+            out.push(0x21); // flags: id size 1, has properties
+            out.push(id_and_props[0]); // coder id 0x21: LZMA2
+            out.extend_from_slice(&number(1));
+            out.push(id_and_props[1]); // dictionary size property
+        }
+    }
     out.push(0x0c); // kCodersUnPackSize
     out.extend_from_slice(&number(size));
     out.push(0x00); // kEnd of UnPackInfo
