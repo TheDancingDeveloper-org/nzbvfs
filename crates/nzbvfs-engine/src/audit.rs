@@ -12,8 +12,10 @@
 //! [`ArticleSource`] and an [`AuditStore`].
 //!
 //! Nothing here touches the playback path: checks go straight to the source,
-//! never through a member's prefetch budget, and they pause while any stream
-//! has read in the last 30 s.
+//! never through a member's prefetch budget. They do not pause while a stream
+//! is active (WI-4507): they run at a small fixed concurrency, tagged
+//! [`FetchClass::Readahead`], so the priority wrapper lets playback's urgent
+//! fetches go first while the audit still makes progress.
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -22,9 +24,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
+use nzbvfs_article::priority::{FetchClass, with_class};
 use nzbvfs_article::{ArticleError, ArticleSource, Presence, SizeHint};
 
-use crate::{Layout, MessageId};
+use crate::completeness::{Report, Verdict as Completeness, check_release};
+use crate::{ByteSource, Layout, MessageId};
 
 const HOUR: i64 = 3_600;
 const DAY: i64 = 24 * HOUR;
@@ -53,8 +57,6 @@ pub const BREAKER_WINDOW_SECS: i64 = DAY;
 pub const BREAKER_MIN_MEMBERS: u64 = 20;
 /// ...and trips when more than this share of them newly turn bad (percent).
 pub const BREAKER_PERCENT: u64 = 5;
-/// Checks pause while any stream has read within this long.
-pub const PAUSE_AFTER_READ_MS: u64 = 30_000;
 
 /// A member's published health, as the auditor last left it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +70,9 @@ pub enum HealthState {
     Suspect,
     /// Confirmed by two full audits at least six hours apart.
     Unplayable,
+    /// The backfill's completeness check found articles missing that the
+    /// release's PAR2 set cannot rebuild (WI-4507). arr-sync swaps these.
+    Unrecoverable,
 }
 
 impl HealthState {
@@ -78,6 +83,7 @@ impl HealthState {
             HealthState::Degraded => "degraded",
             HealthState::Suspect => "suspect",
             HealthState::Unplayable => "unplayable",
+            HealthState::Unrecoverable => "unrecoverable",
         }
     }
 
@@ -88,6 +94,7 @@ impl HealthState {
             "degraded" => HealthState::Degraded,
             "suspect" => HealthState::Suspect,
             "unplayable" => HealthState::Unplayable,
+            "unrecoverable" => HealthState::Unrecoverable,
             _ => return None,
         })
     }
@@ -455,8 +462,8 @@ pub fn breaker_trips(audited: u64, newly_bad: u64) -> bool {
     audited >= BREAKER_MIN_MEMBERS && newly_bad * 100 > audited * BREAKER_PERCENT
 }
 
-/// Read activity, touched by every stream read. Checks pause while it is
-/// recent.
+/// Read activity, touched by every stream read. The auditor no longer waits
+/// on it; it stays as a signal for callers that want one.
 pub struct ReadActivity {
     last_ms: AtomicU64,
 }
@@ -487,23 +494,8 @@ impl Default for ReadActivity {
 pub static READ_ACTIVITY: ReadActivity = ReadActivity::new();
 
 /// Sequential-stream activity, touched by every read of a run that is clearly
-/// sequential (WI-4490). Unlike [`READ_ACTIVITY`] it yields in seconds, and
-/// gates each check rather than whole sweeps.
+/// sequential (WI-4490).
 pub static STREAM_ACTIVITY: ReadActivity = ReadActivity::new();
-
-/// How long after a stream read the auditor stays out of the way.
-pub const STREAM_PAUSE_MS: u64 = 5_000;
-
-/// Whether a stream read at `last_ms` is still active at `now_ms`.
-pub fn stream_active(now_ms: u64, last_ms: u64) -> bool {
-    last_ms != 0 && now_ms.saturating_sub(last_ms) < STREAM_PAUSE_MS
-}
-
-/// Whether a read at `last_read_ms` pauses checks at `now_ms`. Never-read
-/// (zero) does not pause.
-pub fn paused(now_ms: u64, last_read_ms: u64) -> bool {
-    last_read_ms != 0 && now_ms.saturating_sub(last_read_ms) < PAUSE_AFTER_READ_MS
-}
 
 /// Milliseconds since the unix epoch.
 pub fn now_millis() -> u64 {
@@ -554,36 +546,20 @@ impl Pacer {
     }
 }
 
-/// Admission to one check: waits out any read pause, then the pacer.
+/// Admission to one check: the pacer only. A stream does not hold the audit
+/// back (WI-4507); the Readahead class does the yielding.
 pub struct Gate {
     pacer: Pacer,
-    activity: &'static ReadActivity,
-    streams: &'static ReadActivity,
 }
 
 impl Gate {
-    pub fn new(rate_per_sec: u32, activity: &'static ReadActivity) -> Self {
+    pub fn new(rate_per_sec: u32) -> Self {
         Gate {
             pacer: Pacer::new(rate_per_sec),
-            activity,
-            streams: &STREAM_ACTIVITY,
         }
-    }
-
-    /// Yield to the stream activity `streams` instead of the process-wide one.
-    pub fn with_streams(mut self, streams: &'static ReadActivity) -> Self {
-        self.streams = streams;
-        self
     }
 
     pub async fn admit(&self) {
-        while paused(now_millis(), self.activity.last_ms()) {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        // A sequential stream is reading: stay out of its connections.
-        while stream_active(now_millis(), self.streams.last_ms()) {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
         self.pacer.acquire().await;
     }
 }
@@ -610,11 +586,33 @@ pub trait AuditStore: Send + Sync + 'static {
     fn newly_bad_since(&self, since: i64) -> Result<u64, String>;
     fn breaker_tripped(&self) -> Result<bool, String>;
     fn trip_breaker(&self, now: i64) -> Result<(), String>;
+    /// Ready members the one-off backfill has not yet visited, never-audited
+    /// first, at most `limit` (WI-4507). Stores without a backfill have none.
+    fn backfill_due(&self, _limit: usize) -> Result<Vec<BackfillDue>, String> {
+        Ok(Vec::new())
+    }
+    /// Save a backfill result and mark the member visited, so the backfill
+    /// does not return to it.
+    fn save_backfill(&self, member_id: i64, health: &Health, _now: i64) -> Result<(), String> {
+        self.save(member_id, health)
+    }
+}
+
+/// One member the backfill has yet to check.
+#[derive(Clone, Debug)]
+pub struct BackfillDue {
+    pub member_id: i64,
+    pub layout: Layout,
+    /// Identifies the layout, so members of one release share one check.
+    pub layout_key: u64,
+    pub health: Health,
+    pub release: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditConfig {
-    /// In-flight checks per member.
+    /// In-flight checks, the auditor's guaranteed connection budget. Small on
+    /// purpose: they are Readahead-class and yield to playback.
     pub concurrency: usize,
     /// Checks per second, across the whole auditor.
     pub rate_per_sec: u32,
@@ -625,7 +623,7 @@ pub struct AuditConfig {
 impl Default for AuditConfig {
     fn default() -> Self {
         AuditConfig {
-            concurrency: 4,
+            concurrency: 2,
             rate_per_sec: 200,
             batch: 8,
         }
@@ -693,6 +691,91 @@ where
     }
 }
 
+/// The row after the backfill's completeness check. `None` when the check was
+/// inconclusive: the row is left as it was and the regular audit settles it.
+pub fn apply_backfill(prev: &Health, report: &Report, now: i64) -> Option<Health> {
+    let counts = &report.counts;
+    let tally = Tally {
+        data_present: counts
+            .data_total
+            .saturating_sub(counts.data_missing + counts.unknown),
+        data_missing: counts.data_missing,
+        data_unknown: counts.unknown,
+        recovery_present: counts
+            .recovery_total
+            .saturating_sub(counts.recovery_missing),
+        recovery_missing: counts.recovery_missing,
+        recovery_unknown: 0,
+    };
+    match &report.verdict {
+        Completeness::Inconclusive => None,
+        Completeness::Complete => Some(apply_full(prev, Verdict::Healthy, &tally, now, false)),
+        Completeness::Degraded { .. } => {
+            Some(apply_full(prev, Verdict::Degraded, &tally, now, false))
+        }
+        Completeness::Unrecoverable { message } => {
+            let mut next = prev.clone();
+            next.state = HealthState::Unrecoverable;
+            next.checked_at = Some(now);
+            next.full_checked_at = Some(now);
+            next.next_due_at = now + SAMPLE_INTERVAL_SECS;
+            next.next_full_at = now + DEGRADED_INTERVAL_SECS;
+            next.segments_total = tally.total();
+            next.segments_missing = tally.missing();
+            next.damaged_blocks = tally.data_missing;
+            next.recovery_present = tally.recovery_present;
+            next.clean_full_audits = 0;
+            next.first_clean_at = None;
+            next.first_bad_at = Some(prev.first_bad_at.unwrap_or(now));
+            next.reason = Some(format!("unrecoverable: {message}"));
+            Some(next)
+        }
+    }
+}
+
+/// The one-off backfill (WI-4507): run the intake completeness check over
+/// every library member the backfill has not yet visited. Returns how many
+/// members it visited; zero means it is finished. `seen` memoises reports by
+/// layout, so the members of one release cost one check.
+pub async fn backfill_once<S, T>(
+    store: &T,
+    source: &S,
+    concurrency: usize,
+    batch: usize,
+    now: i64,
+    seen: &mut std::collections::HashMap<u64, Report>,
+) -> Result<usize, String>
+where
+    S: ByteSource,
+    T: AuditStore,
+{
+    let due = store.backfill_due(batch)?;
+    let count = due.len();
+    for member in due {
+        let report = match seen.get(&member.layout_key) {
+            Some(report) => report.clone(),
+            None => {
+                let report = check_release(source, &member.layout, concurrency).await;
+                seen.insert(member.layout_key, report.clone());
+                report
+            }
+        };
+        let next = apply_backfill(&member.health, &report, now).unwrap_or(member.health.clone());
+        if matches!(report.verdict, Completeness::Unrecoverable { .. }) {
+            log::warn!(
+                "nzbvfs: audit unrecoverable title_id={} release={} {}",
+                member.member_id,
+                member.release,
+                next.reason.as_deref().unwrap_or("")
+            );
+        } else {
+            log_verdict(member.member_id, &member.release, &member.health, &next);
+        }
+        store.save_backfill(member.member_id, &next, now)?;
+    }
+    Ok(count)
+}
+
 /// One info line when an audit changes a title's verdict. A check that leaves
 /// the state as it was logs nothing, so the log stays quiet on a healthy title.
 fn log_verdict(member_id: i64, release: &str, before: &Health, after: &Health) {
@@ -724,7 +807,7 @@ fn breaker<T: AuditStore>(store: &T, now: i64) -> Result<bool, String> {
 /// audit is spawned as a `Send` task.
 async fn check_one<S: ArticleSource>(source: &S, gate: &Gate, id: &MessageId) -> Presence {
     gate.admit().await;
-    let presence = source.exists(id).await;
+    let presence = with_class(FetchClass::Readahead, source.exists(id)).await;
     let counter = match presence {
         Presence::Present => &CHECKS_PRESENT,
         Presence::Missing { .. } => &CHECKS_MISSING,
@@ -828,7 +911,12 @@ async fn sample_check<S: ArticleSource>(
             continue;
         }
         gate.admit().await;
-        match source.fetch(&ids[at], SizeHint::default()).await {
+        match with_class(
+            FetchClass::Readahead,
+            source.fetch(&ids[at], SizeHint::default()),
+        )
+        .await
+        {
             Ok(_) => {}
             Err(ArticleError::Missing { .. } | ArticleError::Corrupt { .. }) => tally.missing += 1,
             Err(_) => tally.unknown += 1,
@@ -1049,52 +1137,14 @@ mod tests {
         assert_eq!(health.due(10), None);
     }
 
-    #[test]
-    fn pause_only_while_a_read_is_recent() {
-        assert!(!paused(1_000_000, 0), "never read");
-        assert!(paused(1_000_000, 1_000_000 - 29_999));
-        assert!(!paused(1_000_000, 1_000_000 - 30_000));
-    }
-
     #[tokio::test]
     async fn the_pacer_spaces_checks() {
-        let activity: &'static ReadActivity = Box::leak(Box::new(ReadActivity::new()));
-        let gate = Gate::new(200, activity);
+        let gate = Gate::new(200);
         let started = std::time::Instant::now();
         for _ in 0..11 {
             gate.admit().await;
         }
         // Ten intervals of 5 ms between eleven admissions.
         assert!(started.elapsed() >= Duration::from_millis(45));
-    }
-
-    #[tokio::test]
-    async fn checks_wait_out_a_recent_read() {
-        let activity: &'static ReadActivity = Box::leak(Box::new(ReadActivity::new()));
-        activity.touch(now_millis() - 29_500);
-        let gate = Gate::new(200, activity);
-        let started = std::time::Instant::now();
-        gate.admit().await;
-        assert!(started.elapsed() >= Duration::from_millis(900));
-    }
-
-    /// WI-4490: the auditor does not start a check while a stream is active,
-    /// and goes ahead once the stream has been quiet.
-    #[tokio::test]
-    async fn checks_yield_to_an_active_stream() {
-        let quiet: &'static ReadActivity = Box::leak(Box::new(ReadActivity::new()));
-        let streams: &'static ReadActivity = Box::leak(Box::new(ReadActivity::new()));
-        streams.touch(now_millis() - STREAM_PAUSE_MS + 600);
-        let gate = Gate::new(200, quiet).with_streams(streams);
-        let started = std::time::Instant::now();
-        gate.admit().await;
-        assert!(
-            started.elapsed() >= Duration::from_millis(500),
-            "the check ran while a stream was active"
-        );
-        let idle = Gate::new(200, quiet).with_streams(Box::leak(Box::new(ReadActivity::new())));
-        let started = std::time::Instant::now();
-        idle.admit().await;
-        assert!(started.elapsed() < Duration::from_millis(400));
     }
 }

@@ -41,7 +41,7 @@ use nzbvfs_article::{
 };
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_catalog::Catalog;
-use nzbvfs_engine::audit::{AuditConfig, Gate, READ_ACTIVITY, now_secs, run_once};
+use nzbvfs_engine::audit::{AuditConfig, Gate, backfill_once, now_secs, run_once};
 use nzbvfs_engine::{
     ArticleError, Decoded, Engine, MessageId, NullRepairSink, RepairPolicy, SizeHint,
 };
@@ -224,8 +224,37 @@ impl ArticleSource for Source {
 const AUDIT_IDLE: Duration = Duration::from_secs(60);
 
 /// The playability auditor (WI-4449). Runs until the process exits.
-async fn audit_loop(store: Catalog, source: Arc<Source>, cfg: AuditConfig) {
-    let gate = Gate::new(cfg.rate_per_sec, &READ_ACTIVITY);
+async fn audit_loop(store: Catalog, source: Arc<Source>, cfg: AuditConfig, backfill: bool) {
+    let gate = Gate::new(cfg.rate_per_sec);
+    if backfill {
+        // One-off (WI-4507): the completeness check over every library member
+        // not yet visited. Resumes after a restart; finished when none remain.
+        let mut seen = std::collections::HashMap::new();
+        let mut visited = 0usize;
+        loop {
+            match backfill_once(
+                &store,
+                source.as_ref(),
+                cfg.concurrency,
+                cfg.batch,
+                now_secs(),
+                &mut seen,
+            )
+            .await
+            {
+                Ok(0) => break,
+                Ok(n) => visited += n,
+                Err(error) => {
+                    log::warn!(
+                        "audit backfill: {error}; retrying in {}s",
+                        AUDIT_IDLE.as_secs()
+                    );
+                    tokio::time::sleep(AUDIT_IDLE).await;
+                }
+            }
+        }
+        log::info!("nzbvfs: audit backfill finished, {visited} member(s) checked");
+    }
     loop {
         match run_once(&store, source.as_ref(), &gate, &cfg, now_secs()).await {
             Ok(0) => tokio::time::sleep(AUDIT_IDLE).await,
@@ -555,7 +584,7 @@ async fn run() -> io::Result<()> {
     // Off unless NZBVFS_AUDIT=1. Its checks never use the prefetch budget.
     if env::var("NZBVFS_AUDIT").as_deref() == Ok("1") {
         let cfg = AuditConfig {
-            concurrency: (env_u32("NZBVFS_AUDIT_CONCURRENCY", 4)? as usize).max(1),
+            concurrency: (env_u32("NZBVFS_AUDIT_CONCURRENCY", 2)? as usize).max(1),
             rate_per_sec: env_u32("NZBVFS_AUDIT_RATE", 200)?.max(1),
             ..AuditConfig::default()
         };
@@ -564,7 +593,8 @@ async fn run() -> io::Result<()> {
             cfg.concurrency,
             cfg.rate_per_sec
         );
-        tokio::spawn(audit_loop(catalogue.clone(), source.clone(), cfg));
+        let backfill = env::var("NZBVFS_AUDIT_BACKFILL").as_deref() != Ok("0");
+        tokio::spawn(audit_loop(catalogue.clone(), source.clone(), cfg, backfill));
     }
 
     let mountpoint = env::var_os("NZBVFS_MOUNT")

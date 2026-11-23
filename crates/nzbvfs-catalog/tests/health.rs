@@ -157,7 +157,7 @@ fn state_counts_are_complete_and_the_breaker_reads_back() {
         .unwrap();
 
     let counts = catalog.health_state_counts().unwrap();
-    assert_eq!(counts.len(), 5);
+    assert_eq!(counts.len(), 6);
     assert!(counts.contains(&("degraded", 1)));
     assert!(counts.contains(&("unplayable", 0)));
 
@@ -218,4 +218,87 @@ fn a_playback_miss_for_an_unlinked_member_writes_nothing() {
     catalog.unlink("/tv/a/ep1.mkv").unwrap();
     assert!(!catalog.mark_suspect(id, 5_000, "gone").unwrap());
     assert!(catalog.member_health(id).unwrap().is_none());
+}
+
+/// WI-4507: never-audited members come first, then the oldest `checked_at`.
+#[test]
+fn due_members_are_ordered_never_audited_first_then_oldest_check() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let old = insert_ready(&catalog, "/tv/a/old.mkv", 10, 1);
+    let recent = insert_ready(&catalog, "/tv/a/recent.mkv", 10, 1);
+    let never_a = insert_ready(&catalog, "/tv/a/never_a.mkv", 10, 1);
+    let never_b = insert_ready(&catalog, "/tv/a/never_b.mkv", 10, 1);
+    let overdue = |checked: i64| Health {
+        checked_at: Some(checked),
+        next_due_at: 0,
+        next_full_at: i64::MAX,
+        ..checked_base()
+    };
+    // `recent` is more overdue by deadline than `old`, but was checked later.
+    catalog.save(old, &overdue(100)).unwrap();
+    catalog
+        .save(
+            recent,
+            &Health {
+                next_due_at: -5,
+                ..overdue(900)
+            },
+        )
+        .unwrap();
+
+    let order: Vec<i64> = catalog
+        .due(1_000, 10)
+        .unwrap()
+        .into_iter()
+        .map(|due| due.member_id)
+        .collect();
+    assert_eq!(order, vec![never_a, never_b, old, recent]);
+}
+
+fn checked_base() -> Health {
+    Health {
+        state: HealthState::Healthy,
+        full_checked_at: Some(1),
+        segments_total: 1,
+        ..Health::unchecked()
+    }
+}
+
+#[test]
+fn coverage_queue_and_backfill_follow_the_rows() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let a = insert_ready(&catalog, "/tv/b/a.mkv", 10, 1);
+    let b = insert_ready(&catalog, "/tv/b/b.mkv", 10, 1);
+    assert_eq!(catalog.audit_coverage().unwrap(), (0, 2));
+    assert_eq!(catalog.audit_queue_len(1_000).unwrap(), 2);
+
+    // The backfill visits both, never-audited first, then is finished.
+    let first = catalog.backfill_due(1).unwrap();
+    assert_eq!(first.len(), 1);
+    let unrecoverable = Health {
+        state: HealthState::Unrecoverable,
+        checked_at: Some(50),
+        next_due_at: 50 + 86_400,
+        next_full_at: 50 + 86_400,
+        reason: Some("unrecoverable: no PAR2 set".into()),
+        ..Health::unchecked()
+    };
+    catalog
+        .save_backfill(first[0].member_id, &unrecoverable, 50)
+        .unwrap();
+    let second = catalog.backfill_due(10).unwrap();
+    assert_eq!(second.len(), 1);
+    assert_ne!(second[0].member_id, first[0].member_id);
+    catalog
+        .save_backfill(second[0].member_id, &checked(HealthState::Healthy, 60), 60)
+        .unwrap();
+    assert!(catalog.backfill_due(10).unwrap().is_empty());
+
+    assert_eq!(catalog.audit_coverage().unwrap(), (2, 2));
+    let listed = catalog
+        .published_health(Some("unrecoverable"), None)
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].2.state, HealthState::Unrecoverable);
+    let _ = (a, b);
 }
