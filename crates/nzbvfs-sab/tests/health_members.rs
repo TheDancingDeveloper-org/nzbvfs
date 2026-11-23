@@ -303,7 +303,8 @@ async fn metrics_expose_the_audit_gauges() {
     assert!(text.contains("nzbvfs_audit_members{state=\"suspect\"} 0"));
     assert!(text.contains("nzbvfs_audit_checks_total{outcome=\"missing\"}"));
     assert!(text.contains("nzbvfs_audit_tripped 0"));
-    assert!(text.contains("nzbvfs_audit_paused 0"));
+    assert!(text.contains("nzbvfs_audit_queue_length"));
+    assert!(text.contains("nzbvfs_audit_coverage"));
 }
 
 #[tokio::test]

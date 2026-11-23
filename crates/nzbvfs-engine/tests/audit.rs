@@ -8,11 +8,9 @@ use bytes::Bytes;
 use nzbvfs_article::{ArticleError, ArticleSource, Decoded, Presence, SizeHint};
 use nzbvfs_engine::MessageId;
 use nzbvfs_engine::audit::{
-    AuditConfig, AuditStore, CONFIRM_GAP_SECS, Due, Gate, Health, HealthState, Job, ReadActivity,
-    SAMPLE_INTERVAL_SECS, run_once,
+    AuditConfig, AuditStore, CONFIRM_GAP_SECS, Due, Gate, Health, HealthState, Job, READ_ACTIVITY,
+    SAMPLE_INTERVAL_SECS, STREAM_ACTIVITY, now_millis, run_once,
 };
-
-static ACTIVITY: ReadActivity = ReadActivity::new();
 
 const DAY: i64 = 86_400;
 const T0: i64 = 1_000_000;
@@ -156,7 +154,7 @@ fn config() -> AuditConfig {
 }
 
 async fn step(store: &Store, source: &Source, now: i64) -> usize {
-    let gate = Gate::new(100_000, &ACTIVITY);
+    let gate = Gate::new(100_000);
     run_once(store, source, &gate, &config(), now)
         .await
         .unwrap()
@@ -286,4 +284,210 @@ async fn the_breaker_keeps_a_bad_verdict_suspect() {
         HealthState::Suspect,
         "a tripped breaker publishes no new unplayable verdict"
     );
+}
+
+/// WI-4507: an active stream no longer pauses the auditor; it still makes
+/// progress. (The timeout only guards against a hang.)
+#[tokio::test]
+async fn the_auditor_progresses_while_streams_are_active() {
+    let store = Store::default();
+    let source = Source::default();
+    store.add(1, job(50, 2, Some(2)));
+    READ_ACTIVITY.touch(now_millis());
+    STREAM_ACTIVITY.touch(now_millis());
+
+    let checked = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        step(&store, &source, T0),
+    )
+    .await
+    .expect("the audit must not wait for the stream to go quiet");
+    assert_eq!(checked, 1);
+    assert_eq!(store.health(1).state, HealthState::Healthy);
+}
+
+/// A source that records the fetch class each STAT ran under.
+#[derive(Default)]
+struct ClassSpy {
+    classes: Mutex<Vec<nzbvfs_article::priority::FetchClass>>,
+}
+
+impl ArticleSource for ClassSpy {
+    async fn fetch(&self, _id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+        self.classes
+            .lock()
+            .unwrap()
+            .push(nzbvfs_article::priority::current_class());
+        Ok(Decoded {
+            begin: 0,
+            end: 1,
+            data: Bytes::from_static(b"x"),
+            crc_ok: Some(true),
+            meta: Default::default(),
+        })
+    }
+
+    async fn exists(&self, _id: &MessageId) -> Presence {
+        self.classes
+            .lock()
+            .unwrap()
+            .push(nzbvfs_article::priority::current_class());
+        Presence::Present
+    }
+}
+
+#[tokio::test]
+async fn audit_checks_run_in_the_readahead_class() {
+    use nzbvfs_article::priority::FetchClass;
+    let store = Store::default();
+    let spy = ClassSpy::default();
+    store.add(1, job(10, 1, Some(1)));
+    let gate = Gate::new(100_000);
+    run_once(&store, &spy, &gate, &config(), T0).await.unwrap();
+    let classes = spy.classes.lock().unwrap();
+    assert!(!classes.is_empty());
+    assert!(classes.iter().all(|class| *class == FetchClass::Readahead));
+}
+
+mod backfill {
+    use std::collections::HashMap;
+
+    use nzbvfs_engine::audit::{BackfillDue, backfill_once};
+    use nzbvfs_engine::{Chunk, Container, Layout, MemberLayout, SegmentRef, VolumeLayout};
+
+    use super::*;
+
+    fn layout(prefix: &str, segments: u32) -> Layout {
+        let volume = VolumeLayout {
+            name: "movie.mkv".into(),
+            length: u64::from(segments) * 1000,
+            segments: (1..=segments)
+                .map(|n| SegmentRef {
+                    message_id: format!("<{prefix}{n}@fake>"),
+                    number: n,
+                    encoded_bytes: 1000,
+                })
+                .collect(),
+        };
+        Layout {
+            version: nzbvfs_engine::LAYOUT_VERSION,
+            container: Container::Plain,
+            members: vec![MemberLayout {
+                name: "movie.mkv".into(),
+                size: volume.length,
+                chunks: vec![Chunk {
+                    volume: 0,
+                    data_start: 0,
+                    len: volume.length,
+                    iv: None,
+                }],
+            }],
+            volumes: vec![volume],
+            parity: None,
+            crypt: None,
+        }
+    }
+
+    #[derive(Default)]
+    struct BackfillStore {
+        pending: Mutex<Vec<BackfillDue>>,
+        saved: Mutex<Vec<(i64, Health)>>,
+    }
+
+    impl AuditStore for BackfillStore {
+        fn due(&self, _now: i64, _limit: usize) -> Result<Vec<Due>, String> {
+            Ok(Vec::new())
+        }
+        fn save(&self, _id: i64, _health: &Health) -> Result<(), String> {
+            Ok(())
+        }
+        fn audited_since(&self, _since: i64) -> Result<u64, String> {
+            Ok(0)
+        }
+        fn newly_bad_since(&self, _since: i64) -> Result<u64, String> {
+            Ok(0)
+        }
+        fn breaker_tripped(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn trip_breaker(&self, _now: i64) -> Result<(), String> {
+            Ok(())
+        }
+        fn backfill_due(&self, limit: usize) -> Result<Vec<BackfillDue>, String> {
+            let mut pending = self.pending.lock().unwrap();
+            let n = limit.min(pending.len());
+            Ok(pending.drain(..n).collect())
+        }
+        fn save_backfill(&self, id: i64, health: &Health, _now: i64) -> Result<(), String> {
+            self.saved.lock().unwrap().push((id, health.clone()));
+            Ok(())
+        }
+    }
+
+    fn due(member_id: i64, key: u64, layout: Layout) -> BackfillDue {
+        BackfillDue {
+            member_id,
+            layout,
+            layout_key: key,
+            health: Health::unchecked(),
+            release: format!("release-{member_id}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_backfill_records_complete_and_unrecoverable_members() {
+        let store = BackfillStore::default();
+        let source = Source::default();
+        // Member 2's release has lost an article and carries no PAR2.
+        source.drop_article("<bad3@fake>");
+        store
+            .pending
+            .lock()
+            .unwrap()
+            .extend([due(1, 1, layout("good", 10)), due(2, 2, layout("bad", 10))]);
+
+        let mut seen = HashMap::new();
+        assert_eq!(
+            backfill_once(&store, &source, 2, 8, T0, &mut seen)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            backfill_once(&store, &source, 2, 8, T0, &mut seen)
+                .await
+                .unwrap(),
+            0,
+            "the backfill is finished once every member is visited"
+        );
+        let saved = store.saved.lock().unwrap();
+        let state = |id: i64| saved.iter().find(|(m, _)| *m == id).unwrap().1.clone();
+        assert_eq!(state(1).state, HealthState::Healthy);
+        assert!(state(1).checked_at.is_some());
+        let bad = state(2);
+        assert_eq!(bad.state, HealthState::Unrecoverable);
+        assert_eq!(bad.state.as_str(), "unrecoverable");
+        assert_eq!(bad.segments_missing, 1);
+        assert!(bad.reason.unwrap().contains("unrecoverable"));
+    }
+
+    #[tokio::test]
+    async fn an_inconclusive_check_leaves_the_row_for_the_regular_audit() {
+        let store = BackfillStore::default();
+        let source = Source::default();
+        for n in 1..=10 {
+            source.timeout(&format!("<mute{n}@fake>"));
+        }
+        store
+            .pending
+            .lock()
+            .unwrap()
+            .push(due(7, 7, layout("mute", 10)));
+        backfill_once(&store, &source, 2, 8, T0, &mut HashMap::new())
+            .await
+            .unwrap();
+        let saved = store.saved.lock().unwrap();
+        assert_eq!(saved[0].1.state, HealthState::Unchecked);
+        assert_eq!(saved[0].1.checked_at, None);
+    }
 }

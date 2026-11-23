@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use crate::error::{CatalogError, Result};
 
 /// The schema this binary writes and understands.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("../migrations/0001_initial.sql")),
@@ -13,6 +13,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (3, include_str!("../migrations/0003_rebind_conflicts.sql")),
     (4, include_str!("../migrations/0004_member_health.sql")),
     (5, include_str!("../migrations/0005_release_name.sql")),
+    (
+        6,
+        include_str!("../migrations/0006_unrecoverable_backfill.sql"),
+    ),
 ];
 
 pub(crate) fn apply(conn: &mut Connection) -> Result<u32> {
@@ -170,7 +174,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(apply(&mut conn).unwrap(), 5);
+        assert_eq!(apply(&mut conn).unwrap(), 6);
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'member_health'",

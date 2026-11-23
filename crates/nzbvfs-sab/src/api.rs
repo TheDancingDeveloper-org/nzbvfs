@@ -1126,7 +1126,17 @@ impl<S: ByteSource + 'static> SabService<S> {
         let checks = audit::check_totals();
         let counts = self.inner.catalog.health_state_counts().unwrap_or_default();
         let tripped = self.inner.catalog.audit_tripped().unwrap_or(false);
-        let paused = audit::paused(audit::now_millis(), audit::READ_ACTIVITY.last_ms());
+        let (audited, total) = self.inner.catalog.audit_coverage().unwrap_or((0, 0));
+        let queue = self
+            .inner
+            .catalog
+            .audit_queue_len(audit::now_secs())
+            .unwrap_or(0);
+        let coverage = if total == 0 {
+            1.0
+        } else {
+            audited as f64 / total as f64
+        };
         let mut out = String::from(
             "# HELP nzbvfs_audit_members Audited members by health state.\n\
              # TYPE nzbvfs_audit_members gauge\n",
@@ -1153,11 +1163,19 @@ impl<S: ByteSource + 'static> SabService<S> {
             "# HELP nzbvfs_audit_tripped 1 while the circuit breaker is latched.\n\
              # TYPE nzbvfs_audit_tripped gauge\n\
              nzbvfs_audit_tripped {}\n\
-             # HELP nzbvfs_audit_paused 1 while the auditor waits for playback to go quiet.\n\
-             # TYPE nzbvfs_audit_paused gauge\n\
-             nzbvfs_audit_paused {}\n",
+             # HELP nzbvfs_audit_members_audited Ready members with a recorded audit.\n\
+             # TYPE nzbvfs_audit_members_audited gauge\n\
+             nzbvfs_audit_members_audited {audited}\n\
+             # HELP nzbvfs_audit_members_total Ready members in the library.\n\
+             # TYPE nzbvfs_audit_members_total gauge\n\
+             nzbvfs_audit_members_total {total}\n\
+             # HELP nzbvfs_audit_coverage Audited share of ready members (audited/total).\n\
+             # TYPE nzbvfs_audit_coverage gauge\n\
+             nzbvfs_audit_coverage {coverage}\n\
+             # HELP nzbvfs_audit_queue_length Ready members due for an audit now.\n\
+             # TYPE nzbvfs_audit_queue_length gauge\n\
+             nzbvfs_audit_queue_length {queue}\n",
             u8::from(tripped),
-            u8::from(paused),
         ));
         out
     }

@@ -3,7 +3,7 @@
 //! this file only reads and writes them.
 
 use nzbvfs_engine::Layout;
-use nzbvfs_engine::audit::{AuditStore, Due, Health, HealthState, Job};
+use nzbvfs_engine::audit::{AuditStore, BackfillDue, Due, Health, HealthState, Job};
 use rusqlite::{Row, params};
 
 use crate::catalog::Catalog;
@@ -103,7 +103,8 @@ impl Catalog {
             "SELECT m.path, m.release_name, {HEALTH_COLUMNS}
              FROM members m
              JOIN member_health h ON h.member_id = m.id
-             WHERE (?1 IS NULL OR h.state = ?1)
+             WHERE h.state <> 'unchecked'
+               AND (?1 IS NULL OR h.state = ?1)
                AND (?2 IS NULL OR h.checked_at >= ?2)
              ORDER BY m.path"
         );
@@ -128,7 +129,14 @@ impl Catalog {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
         let mut counts = Vec::new();
-        for state in ["unchecked", "healthy", "degraded", "suspect", "unplayable"] {
+        for state in [
+            "unchecked",
+            "healthy",
+            "degraded",
+            "suspect",
+            "unplayable",
+            "unrecoverable",
+        ] {
             counts.push((state, 0u64));
         }
         for row in rows {
@@ -138,6 +146,34 @@ impl Catalog {
             }
         }
         Ok(counts)
+    }
+
+    /// Audit coverage (WI-4507): ready members that have an audit record
+    /// (a recorded check), and all ready members.
+    pub fn audit_coverage(&self) -> Result<(u64, u64)> {
+        let connection = self.lock()?;
+        let (audited, total): (i64, i64) = connection.query_row(
+            "SELECT COALESCE(SUM(h.checked_at IS NOT NULL), 0), COUNT(*)
+             FROM members m LEFT JOIN member_health h ON h.member_id = m.id
+             WHERE m.state = 'ready'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((audited.max(0) as u64, total.max(0) as u64))
+    }
+
+    /// Ready members due for an audit at `now` (WI-4507): the auditor's queue.
+    pub fn audit_queue_len(&self, now: i64) -> Result<u64> {
+        let connection = self.lock()?;
+        let n: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM members m
+             LEFT JOIN member_health h ON h.member_id = m.id
+             WHERE m.state = 'ready'
+               AND (h.member_id IS NULL OR h.next_due_at <= ?1 OR h.next_full_at <= ?1)",
+            [now],
+            |row| row.get(0),
+        )?;
+        Ok(n.max(0) as u64)
     }
 
     /// A playback read ended in a missing article (WI-4450). The member
@@ -172,7 +208,8 @@ impl AuditStore for Catalog {
              LEFT JOIN member_health h ON h.member_id = m.id
              WHERE m.state = 'ready'
                AND (h.member_id IS NULL OR h.next_due_at <= ?1 OR h.next_full_at <= ?1)
-             ORDER BY COALESCE(h.next_full_at, 0), COALESCE(h.next_due_at, 0), m.id
+             ORDER BY (h.checked_at IS NOT NULL), COALESCE(h.checked_at, 0),
+                      COALESCE(h.next_full_at, 0), COALESCE(h.next_due_at, 0), m.id
              LIMIT ?2"
         );
         let mut statement = connection.prepare(&sql).map_err(|e| e.to_string())?;
@@ -290,6 +327,64 @@ impl AuditStore for Catalog {
             .query_row("SELECT COUNT(*) FROM audit_breaker", [], |row| row.get(0))
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
+    }
+
+    fn backfill_due(&self, limit: usize) -> std::result::Result<Vec<BackfillDue>, String> {
+        let connection = self.lock().map_err(text)?;
+        let sql = format!(
+            "SELECT m.id, m.layout_json, m.path, m.release_name, {HEALTH_COLUMNS}
+             FROM members m
+             LEFT JOIN member_health h ON h.member_id = m.id
+             WHERE m.state = 'ready' AND h.backfilled_at IS NULL
+             ORDER BY (h.checked_at IS NOT NULL), COALESCE(h.checked_at, 0), m.id
+             LIMIT ?1"
+        );
+        let mut statement = connection.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map(params![limit as i64], |row| {
+                let member_id: i64 = row.get(0)?;
+                let layout_json: Option<String> = row.get(1)?;
+                let path: String = row.get(2)?;
+                let release = release_of_row(&path, row.get(3)?);
+                let health = read_health(row, 4)?.unwrap_or_else(Health::unchecked);
+                Ok((member_id, layout_json, release, health))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut due = Vec::new();
+        for row in rows {
+            let (member_id, layout_json, release, health) = row.map_err(|e| e.to_string())?;
+            let Some(json) = layout_json else { continue };
+            let Ok(layout) = Layout::from_json(&json) else {
+                continue;
+            };
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&json, &mut hasher);
+            due.push(BackfillDue {
+                member_id,
+                layout,
+                layout_key: std::hash::Hasher::finish(&hasher),
+                health,
+                release,
+            });
+        }
+        Ok(due)
+    }
+
+    fn save_backfill(
+        &self,
+        member_id: i64,
+        health: &Health,
+        now: i64,
+    ) -> std::result::Result<(), String> {
+        self.save(member_id, health)?;
+        let connection = self.lock().map_err(text)?;
+        connection
+            .execute(
+                "UPDATE member_health SET backfilled_at = ?2 WHERE member_id = ?1",
+                params![member_id, now],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     fn trip_breaker(&self, now: i64) -> std::result::Result<(), String> {
