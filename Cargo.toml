@@ -75,3 +75,5 @@ par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "13fba5deb6ffba8bd0
 # and the Section 7 exception in LICENSE). zipfast source must never be public.
 [patch."https://github.com/xbmc4lyfe/zipfast"]
 zipfast = { git = "https://github.com/Appz4Fun/zipfast", rev = "89b5e6483d88356c25322d464f3a0e864a32edc8" }
+zipview = { git = "https://github.com/Appz4Fun/zipfast", rev = "89b5e6483d88356c25322d464f3a0e864a32edc8" }
+zip-container = { git = "https://github.com/Appz4Fun/zipfast", rev = "89b5e6483d88356c25322d464f3a0e864a32edc8" }

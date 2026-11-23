@@ -245,6 +245,92 @@ async fn wi4516_compressed_7z_is_refused_with_the_reason() {
     );
 }
 
+/// Post `files` (name, bytes) as they are named and try to open the release.
+async fn open_posted_named(
+    files: &[(String, Vec<u8>)],
+) -> (
+    Result<Arc<nzbvfs_engine::Release<AtlasArticleSource>>, OpenError>,
+    MockNntpServer,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ArticleStore::new();
+    let mut nzb_files = Vec::new();
+    for (name, bytes) in files {
+        let posted = yenc::post_file(name, bytes, &PostOptions::default(), &mut |article| {
+            store.insert(article)
+        });
+        nzb_files.push(NzbFile::from_posted(POSTER, DATE, &posted));
+    }
+    let nzb_path = tmp.path().join("named.nzb");
+    nzb::write(&nzb_path, &nzb_files).unwrap();
+    let nzb = Nzb::open(&nzb_path).unwrap();
+    let server = MockNntpServer::start(store, MockServerConfig::default())
+        .await
+        .unwrap();
+    let source = Arc::new(AtlasArticleSource::with_config(
+        &[server_config(server.port())],
+        SourceConfig::default(),
+    ));
+    let opened = Engine::with_default_capacity(source)
+        .open("named", &nzb)
+        .await;
+    (opened, server)
+}
+
+fn sevenz_parts(volumes: Vec<Vec<u8>>, numbers: &[usize]) -> Vec<(String, Vec<u8>)> {
+    numbers
+        .iter()
+        .map(|n| (format!("Movie.2026.7z.{n:03}"), volumes[n - 1].clone()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4516_encrypted_7z_member_is_refused_as_unsupported() {
+    let archive =
+        nzbvfs_fixture::sevenz::sevenz_encrypted_member("movie.mkv", &media_bytes(64 * 1024));
+    let (opened, _server) = open_posted_named(&[("Movie.2026.7z".into(), archive)]).await;
+    let error = opened.err().expect("an encrypted 7z member must not open");
+    assert!(
+        matches!(&error, OpenError::Unsupported { reason } if reason.contains("encrypted")),
+        "expected an encrypted-member refusal, got {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4516_encrypted_7z_header_is_refused() {
+    let archive = nzbvfs_fixture::sevenz::sevenz_encrypted_header(&media_bytes(64 * 1024));
+    let (opened, _server) = open_posted_named(&[("Movie.2026.7z".into(), archive)]).await;
+    let error = opened.err().expect("an encrypted 7z header must not open");
+    assert!(
+        matches!(&error, OpenError::Unsupported { reason } if reason.contains("encrypted")),
+        "expected an encrypted-header refusal, got {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4516_7z_set_with_a_gap_is_refused_for_the_gap() {
+    let volumes = nzbvfs_fixture::sevenz::sevenz_volumes("movie.mkv", &media_bytes(200 * 1024), 3);
+    let (opened, _server) = open_posted_named(&sevenz_parts(volumes, &[1, 3])).await;
+    let error = opened.err().expect("a 7z set with a gap must not open");
+    assert!(
+        error.to_string().contains("missing volume 002"),
+        "expected the gap to be named, got {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4516_7z_set_without_its_last_volume_is_refused_for_the_header() {
+    let volumes = nzbvfs_fixture::sevenz::sevenz_volumes("movie.mkv", &media_bytes(200 * 1024), 3);
+    let (opened, _server) = open_posted_named(&sevenz_parts(volumes, &[1, 2])).await;
+    let error = opened
+        .err()
+        .expect("a 7z set without its header must not open");
+    assert!(
+        error.to_string().contains("header needs volume"),
+        "expected the unavailable header to be named, got {error}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t9_a_short_last_volume_is_a_size_mismatch() {
     let tmp = tempfile::tempdir().unwrap();

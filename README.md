@@ -38,6 +38,7 @@ Older docs (`docs/handover-2026-11-19*.md`, `docs/state-and-plan-2026-11-19.md`,
 | `crates/nzbvfs-fixture` | a fake NNTP server and RAR/7z/NZB builders for tests |
 | `crates/nzbvfs` | the binary that wires them together |
 | `tools/arr-sync` | per-episode ownership between the nzb Sonarr and the legacy disk Sonarr, with fail-back |
+| `tools/bench` | Plex-free multi-stream playback benchmark |
 
 ## Release formats
 
@@ -53,7 +54,6 @@ Compressed or encrypted 7z members, encrypted 7z headers and a split set with
 a missing volume are refused at intake, and the SAB Failed message names the
 reason. ZIP is not served yet. RAR is walked in-house; moving it to zipfast is
 a later decision.
-| `tools/bench` | Plex-free multi-stream playback benchmark |
 
 ## Quick start
 
