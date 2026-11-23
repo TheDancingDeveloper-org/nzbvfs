@@ -173,6 +173,13 @@ impl<S: ByteSource> Engine<S> {
         self
     }
 
+    /// WI-4503: burst at the first read's offset instead of the file's head,
+    /// and keep the tail burst small. No effect without prefetch.
+    pub fn with_burst_at_read(mut self, on: bool) -> Self {
+        self.prefetch = self.prefetch.take().map(|pool| pool.with_burst_at_read(on));
+        self
+    }
+
     /// Whether the fair-share scheduler is on (`None` without prefetch).
     pub fn fair_share(&self) -> Option<bool> {
         self.prefetch.as_ref().map(|pool| pool.fair_share())

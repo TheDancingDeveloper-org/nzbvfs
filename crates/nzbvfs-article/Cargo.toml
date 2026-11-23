@@ -20,4 +20,4 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 [dev-dependencies]
 nzbvfs-fixture.workspace = true
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "test-util"] }

@@ -1,0 +1,510 @@
+//! Fetch priority (WI-4501): urgent requests go to the client before
+//! read-ahead, queued read-ahead can be promoted or dropped.
+//!
+//! The NNTP clients all queue first in, first out, so one stream's urgent
+//! article (a reader is blocked on it) can sit behind other streams'
+//! speculative read-ahead. [`PriorityArticleSource`] wraps any
+//! [`ArticleSource`] and decides what reaches the client:
+//!
+//! * **Two classes.** A request is [`FetchClass::Urgent`] unless the calling
+//!   task was tagged [`FetchClass::Readahead`] with [`with_class`]. Urgent
+//!   requests go straight to the client. Read-ahead waits in the wrapper's
+//!   queue and is admitted only while fewer than `cap` read-ahead requests
+//!   are in flight.
+//! * **Reserve.** While an urgent request is in flight, `cap` leaves
+//!   `reserve` slots free for urgent ones (10% of the slots, at least 2).
+//!   With no urgent request in flight, read-ahead may use every slot, so the
+//!   wrapper never idles a connection. There are no latency constants: the
+//!   cap follows the queue state.
+//! * **Promotion.** An urgent request for an article that is queued as
+//!   read-ahead promotes that entry; the two share one fetch.
+//! * **Cancellation.** Dropping a queued read-ahead future (the stream
+//!   sought or closed) removes it from the queue unfetched. A request already
+//!   handed to the client runs on.
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use tokio::sync::{Notify, watch};
+
+use crate::{ArticleError, ArticleSource, Decoded, MessageId, Presence, SizeHint};
+
+/// Which queue a fetch belongs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchClass {
+    /// A reader is waiting on this article, or it is the open-time head/tail.
+    Urgent,
+    /// Speculative: nobody is waiting yet.
+    Readahead,
+}
+
+tokio::task_local! {
+    static CLASS: FetchClass;
+}
+
+/// Run `future` with every article fetch it makes tagged `class`.
+pub async fn with_class<F: Future>(class: FetchClass, future: F) -> F::Output {
+    CLASS.scope(class, future).await
+}
+
+/// The class of the calling task; untagged work is urgent.
+pub fn current_class() -> FetchClass {
+    CLASS.try_with(|class| *class).unwrap_or(FetchClass::Urgent)
+}
+
+/// A point-in-time copy of one wrapper's counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PriorityStats {
+    /// Queued read-ahead requests that became urgent.
+    pub promotions: u64,
+    /// Queued read-ahead requests dropped before they were fetched.
+    pub cancellations: u64,
+    /// Read-ahead requests handed to the client.
+    pub readahead_dispatched: u64,
+    /// Urgent requests handed to the client.
+    pub urgent_dispatched: u64,
+}
+
+// An entry's place in the wrapper.
+const QUEUED: u8 = 0; // read-ahead, waiting for a slot
+const ADMITTED: u8 = 1; // read-ahead, handed to the client
+const PROMOTED: u8 = 2; // was queued, a reader now waits on it
+const DIRECT: u8 = 3; // urgent from the start
+
+struct Entry {
+    seq: u64,
+    phase: AtomicU8,
+    wake: Notify,
+}
+
+struct Flight {
+    entry: Arc<Entry>,
+    result: watch::Sender<Option<Result<Decoded, ArticleError>>>,
+}
+
+#[derive(Default)]
+struct State {
+    next_seq: u64,
+    readahead_inflight: usize,
+    urgent_inflight: usize,
+    queue: VecDeque<Arc<Entry>>,
+    flights: HashMap<MessageId, Arc<Flight>>,
+}
+
+struct Shared {
+    slots: usize,
+    reserve: usize,
+    state: Mutex<State>,
+    promotions: AtomicU64,
+    cancellations: AtomicU64,
+    readahead_dispatched: AtomicU64,
+    urgent_dispatched: AtomicU64,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How many read-ahead requests may be with the client now.
+    fn cap(&self, state: &State) -> usize {
+        if state.urgent_inflight > 0 {
+            self.slots.saturating_sub(self.reserve).max(1)
+        } else {
+            self.slots
+        }
+    }
+
+    /// Admit queued read-ahead, oldest first, while there is room.
+    fn pump(&self, state: &mut State) {
+        let cap = self.cap(state);
+        while state.readahead_inflight < cap {
+            let Some(entry) = state.queue.pop_front() else {
+                break;
+            };
+            entry.phase.store(ADMITTED, Ordering::SeqCst);
+            state.readahead_inflight += 1;
+            entry.wake.notify_one();
+        }
+    }
+}
+
+/// Releases a leader's place on drop: finished, failed or cancelled.
+struct Leader {
+    shared: Arc<Shared>,
+    id: MessageId,
+    flight: Arc<Flight>,
+}
+
+impl Drop for Leader {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        match self.flight.entry.phase.load(Ordering::SeqCst) {
+            QUEUED => {
+                let seq = self.flight.entry.seq;
+                state.queue.retain(|entry| entry.seq != seq);
+                self.shared.cancellations.fetch_add(1, Ordering::Relaxed);
+                crate::telemetry::global().priority_cancellation();
+            }
+            ADMITTED => state.readahead_inflight -= 1,
+            _ => state.urgent_inflight -= 1,
+        }
+        if state
+            .flights
+            .get(&self.id)
+            .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
+        {
+            state.flights.remove(&self.id);
+        }
+        self.shared.pump(&mut state);
+    }
+}
+
+/// An [`ArticleSource`] that serves urgent requests before read-ahead.
+pub struct PriorityArticleSource<S> {
+    inner: S,
+    shared: Arc<Shared>,
+}
+
+impl<S> PriorityArticleSource<S> {
+    /// `slots` is how many requests the client works on at once (connections,
+    /// times the pipeline depth for a pipelining client). The urgent reserve
+    /// is 10% of it, at least 2.
+    pub fn new(inner: S, slots: usize) -> Self {
+        let slots = slots.max(1);
+        Self::with_reserve(inner, slots, (slots / 10).max(2))
+    }
+
+    pub fn with_reserve(inner: S, slots: usize, reserve: usize) -> Self {
+        PriorityArticleSource {
+            inner,
+            shared: Arc::new(Shared {
+                slots: slots.max(1),
+                reserve,
+                state: Mutex::new(State::default()),
+                promotions: AtomicU64::new(0),
+                cancellations: AtomicU64::new(0),
+                readahead_dispatched: AtomicU64::new(0),
+                urgent_dispatched: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    pub fn stats(&self) -> PriorityStats {
+        PriorityStats {
+            promotions: self.shared.promotions.load(Ordering::Relaxed),
+            cancellations: self.shared.cancellations.load(Ordering::Relaxed),
+            readahead_dispatched: self.shared.readahead_dispatched.load(Ordering::Relaxed),
+            urgent_dispatched: self.shared.urgent_dispatched.load(Ordering::Relaxed),
+        }
+    }
+}
+
+enum Role {
+    Follow(watch::Receiver<Option<Result<Decoded, ArticleError>>>),
+    Lead(Leader),
+}
+
+impl<S: ArticleSource> PriorityArticleSource<S> {
+    fn join(&self, id: &MessageId, class: FetchClass) -> Role {
+        let shared = &self.shared;
+        let mut state = shared.lock();
+        if let Some(flight) = state.flights.get(id).cloned() {
+            if class == FetchClass::Urgent
+                && flight
+                    .entry
+                    .phase
+                    .compare_exchange(QUEUED, PROMOTED, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                let seq = flight.entry.seq;
+                state.queue.retain(|entry| entry.seq != seq);
+                state.urgent_inflight += 1;
+                shared.promotions.fetch_add(1, Ordering::Relaxed);
+                crate::telemetry::global().priority_promotion();
+                flight.entry.wake.notify_one();
+            }
+            return Role::Follow(flight.result.subscribe());
+        }
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        let phase = match class {
+            FetchClass::Urgent => DIRECT,
+            FetchClass::Readahead => QUEUED,
+        };
+        let entry = Arc::new(Entry {
+            seq,
+            phase: AtomicU8::new(phase),
+            wake: Notify::new(),
+        });
+        let (result, _) = watch::channel(None);
+        let flight = Arc::new(Flight {
+            entry: entry.clone(),
+            result,
+        });
+        state.flights.insert(id.clone(), flight.clone());
+        match class {
+            FetchClass::Urgent => state.urgent_inflight += 1,
+            FetchClass::Readahead => {
+                state.queue.push_back(entry);
+                shared.pump(&mut state);
+            }
+        }
+        Role::Lead(Leader {
+            shared: shared.clone(),
+            id: id.clone(),
+            flight,
+        })
+    }
+
+    async fn lead(
+        &self,
+        leader: Leader,
+        id: &MessageId,
+        hint: SizeHint,
+    ) -> Result<Decoded, ArticleError> {
+        let queued_at = Instant::now();
+        let entry = leader.flight.entry.clone();
+        // A queued read-ahead waits here until a slot frees or a reader
+        // promotes it. Dropping the future in this loop is a cancellation.
+        while entry.phase.load(Ordering::SeqCst) == QUEUED {
+            entry.wake.notified().await;
+        }
+        let urgent = entry.phase.load(Ordering::SeqCst) != ADMITTED;
+        crate::telemetry::global().queue_wait(urgent, queued_at.elapsed());
+        let counter = if urgent {
+            &self.shared.urgent_dispatched
+        } else {
+            &self.shared.readahead_dispatched
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        let result = self.inner.fetch(id, hint).await;
+        leader.flight.result.send_replace(Some(result.clone()));
+        result
+    }
+}
+
+impl<S: ArticleSource> ArticleSource for PriorityArticleSource<S> {
+    async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+        let class = current_class();
+        loop {
+            match self.join(id, class) {
+                Role::Lead(leader) => return self.lead(leader, id, hint).await,
+                Role::Follow(mut rx) => loop {
+                    if let Some(result) = rx.borrow().clone() {
+                        return result;
+                    }
+                    if rx.changed().await.is_err() {
+                        // The leader went away unfinished (its stream sought):
+                        // take the article over, or follow its successor.
+                        if let Some(result) = rx.borrow().clone() {
+                            return result;
+                        }
+                        break;
+                    }
+                },
+            }
+        }
+    }
+
+    async fn exists(&self, id: &MessageId) -> Presence {
+        self.inner.exists(id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    const ARTICLE: Duration = Duration::from_millis(100);
+
+    /// A client with `connections` connections, first in first out, each
+    /// article taking `ARTICLE`. Records fetches and each id's wait for a
+    /// connection.
+    struct Fake {
+        connections: Semaphore,
+        fetched: Mutex<Vec<String>>,
+        waits: Mutex<HashMap<String, Duration>>,
+        active: AtomicUsize,
+    }
+
+    impl Fake {
+        fn new(connections: usize) -> Self {
+            Fake {
+                connections: Semaphore::new(connections),
+                fetched: Mutex::new(Vec::new()),
+                waits: Mutex::new(HashMap::new()),
+                active: AtomicUsize::new(0),
+            }
+        }
+
+        fn count(&self, name: &str) -> usize {
+            let key = id(name).as_str().to_string();
+            self.fetched
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| **f == key)
+                .count()
+        }
+    }
+
+    impl ArticleSource for Fake {
+        async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            let asked = tokio::time::Instant::now();
+            let _permit = self.connections.acquire().await.unwrap();
+            self.waits
+                .lock()
+                .unwrap()
+                .insert(id.as_str().to_string(), asked.elapsed());
+            self.fetched.lock().unwrap().push(id.as_str().to_string());
+            self.active.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(ARTICLE).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(Decoded {
+                begin: 0,
+                end: 1,
+                data: bytes::Bytes::from_static(b"x"),
+                crc_ok: Some(true),
+                meta: Default::default(),
+            })
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
+        }
+    }
+
+    fn id(name: &str) -> MessageId {
+        MessageId::parse(&format!("{name}@test")).unwrap()
+    }
+
+    fn readahead(
+        source: &Arc<PriorityArticleSource<Fake>>,
+        name: &str,
+    ) -> tokio::task::JoinHandle<Result<Decoded, ArticleError>> {
+        let source = source.clone();
+        let id = id(name);
+        tokio::spawn(async move {
+            with_class(FetchClass::Readahead, async {
+                source.fetch(&id, SizeHint::default()).await
+            })
+            .await
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_urgent_request_waits_at_most_one_article_behind_saturated_readahead() {
+        const CONNECTIONS: usize = 10;
+        let source = Arc::new(PriorityArticleSource::new(
+            Fake::new(CONNECTIONS),
+            CONNECTIONS,
+        ));
+        // Twelve streams, each queueing far more read-ahead than the client
+        // can run.
+        let mut tasks = Vec::new();
+        for stream in 0..12 {
+            for n in 0..20 {
+                tasks.push(readahead(&source, &format!("s{stream}-{n}")));
+            }
+        }
+        tokio::time::sleep(ARTICLE / 2).await;
+        for n in 0..5 {
+            source
+                .fetch(&id(&format!("urgent{n}")), SizeHint::default())
+                .await
+                .unwrap();
+            tokio::time::sleep(ARTICLE / 3).await;
+        }
+        for n in 0..5 {
+            let key = id(&format!("urgent{n}")).as_str().to_string();
+            let wait = source.inner().waits.lock().unwrap()[&key];
+            assert!(wait <= ARTICLE, "urgent{n} waited {wait:?}");
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        let stats = source.stats();
+        assert_eq!(stats.urgent_dispatched, 5);
+        assert_eq!(stats.readahead_dispatched, 240);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readahead_uses_every_slot_when_nothing_is_urgent() {
+        let source = Arc::new(PriorityArticleSource::new(Fake::new(10), 10));
+        let tasks: Vec<_> = (0..30)
+            .map(|n| readahead(&source, &format!("r{n}")))
+            .collect();
+        tokio::time::sleep(ARTICLE / 2).await;
+        assert_eq!(source.inner().active.load(Ordering::SeqCst), 10);
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_reader_promotes_queued_readahead_without_a_second_fetch() {
+        let source = Arc::new(PriorityArticleSource::new(Fake::new(4), 4));
+        let tasks: Vec<_> = (0..12)
+            .map(|n| readahead(&source, &format!("r{n}")))
+            .collect();
+        tokio::time::sleep(ARTICLE / 2).await;
+        // r11 is still queued; the reader wants it now.
+        assert_eq!(source.inner().count("r11"), 0);
+        source.fetch(&id("r11"), SizeHint::default()).await.unwrap();
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(source.inner().count("r11"), 1);
+        assert_eq!(source.stats().promotions, 1);
+        // Every article was fetched exactly once.
+        assert_eq!(source.inner().fetched.lock().unwrap().len(), 12);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_readahead_is_never_fetched() {
+        let source = Arc::new(PriorityArticleSource::new(Fake::new(4), 4));
+        let tasks: Vec<_> = (0..10)
+            .map(|n| readahead(&source, &format!("r{n}")))
+            .collect();
+        tokio::time::sleep(ARTICLE / 2).await;
+        // r0..r3 are on the wire; the stream seeks and drops the rest.
+        for task in &tasks[4..] {
+            task.abort();
+        }
+        for task in tasks.into_iter().take(4) {
+            task.await.unwrap().unwrap();
+        }
+        tokio::time::sleep(ARTICLE * 5).await;
+        let fetched = source.inner().fetched.lock().unwrap().clone();
+        assert_eq!(fetched.len(), 4, "{fetched:?}");
+        assert_eq!(source.stats().cancellations, 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_whose_leader_was_cancelled_takes_the_article_over() {
+        let source = Arc::new(PriorityArticleSource::new(Fake::new(2), 2));
+        let tasks: Vec<_> = (0..6)
+            .map(|n| readahead(&source, &format!("r{n}")))
+            .collect();
+        tokio::time::sleep(ARTICLE / 2).await;
+        let reader = {
+            let source = source.clone();
+            tokio::spawn(async move { source.fetch(&id("r5"), SizeHint::default()).await })
+        };
+        tokio::task::yield_now().await;
+        tasks[5].abort();
+        reader.await.unwrap().unwrap();
+        assert_eq!(source.inner().count("r5"), 1);
+    }
+}
