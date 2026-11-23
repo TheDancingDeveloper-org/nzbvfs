@@ -24,6 +24,8 @@ tokio = { version = "1", features = ["rt", "time", "sync"] }
 zipfast.workspace = true
 
 [dev-dependencies]
+crc32fast = "1.5.5"
+md-5 = "0.10"
 nzbvfs-cache.workspace = true
 nzbvfs-fixture.workspace = true
 tempfile = "3"
