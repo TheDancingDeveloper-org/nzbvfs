@@ -182,6 +182,8 @@ def _build_swap_cycle(
         disk_root_folder=config.disk_root_folder,
         disk_quality_profile_id=config.disk_quality_profile_id,
         allow_disk_writes=config.allow_disk_writes,
+        fallback_failures=config.fallback_failures,
+        fallback_no_release_hours=config.fallback_no_release_hours,
         logger=LOGGER,
     )
 
