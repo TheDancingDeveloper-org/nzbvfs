@@ -30,6 +30,30 @@ pub struct ReadPool {
     in_flight: Arc<AtomicUsize>,
 }
 
+/// How one read ran, for the log line of a failed read (WI-4527).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReadTiming {
+    /// Time waiting for a read slot before the read began.
+    pub pool_wait: Duration,
+    /// What the read's own article fetches did in the priority wrapper.
+    pub fetches: nzbvfs_article::TraceSummary,
+}
+
+impl ReadTiming {
+    /// `class=… admission_wait=…` for a WARN line. The wait is the longest
+    /// any of the read's fetches queued for admission (so far, for one still
+    /// queued when the read gave up).
+    pub fn describe(&self) -> String {
+        format!(
+            "priority_class={} admission_wait={:?} unadmitted_fetches={} read_slot_wait={:?}",
+            self.fetches.class_label(),
+            self.fetches.max_wait,
+            self.fetches.unadmitted,
+            self.pool_wait
+        )
+    }
+}
+
 impl ReadPool {
     /// A pool that serves at most `max_reads` reads at once on `runtime`.
     /// `0` is treated as `1`.
@@ -65,18 +89,53 @@ impl ReadPool {
         S: ByteSource,
         F: FnOnce(Result<Vec<u8>, ReadError>, Duration) + Send + 'static,
     {
+        self.dispatch_traced(member, offset, size, timeout, move |outcome, elapsed, _| {
+            done(outcome, elapsed)
+        });
+    }
+
+    /// Like [`ReadPool::dispatch`], and `done` also gets how this read ran
+    /// (WI-4527): the time it waited for a read slot and what its own article
+    /// fetches did in the fetch-priority wrapper (class, queue wait).
+    pub fn dispatch_traced<S, F>(
+        &self,
+        member: Arc<Member<S>>,
+        offset: u64,
+        size: u32,
+        timeout: Duration,
+        done: F,
+    ) where
+        S: ByteSource,
+        F: FnOnce(Result<Vec<u8>, ReadError>, Duration, ReadTiming) + Send + 'static,
+    {
         let slots = self.slots.clone();
         let in_flight = self.in_flight.clone();
         in_flight.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         self.runtime.spawn(async move {
+            let trace = nzbvfs_article::ReadTrace::new();
+            let mut pool_wait = Duration::ZERO;
             let outcome = match slots.acquire_owned().await {
-                Ok(_slot) => read(&member, offset, size, timeout).await,
+                Ok(_slot) => {
+                    pool_wait = started.elapsed();
+                    nzbvfs_article::priority::with_trace(
+                        trace.clone(),
+                        read(&member, offset, size, timeout),
+                    )
+                    .await
+                }
                 // The semaphore is never closed; treat it like a stuck source.
                 Err(_) => Err(ReadError::Article(ArticleError::Timeout)),
             };
             in_flight.fetch_sub(1, Ordering::Relaxed);
-            done(outcome, started.elapsed());
+            done(
+                outcome,
+                started.elapsed(),
+                ReadTiming {
+                    pool_wait,
+                    fetches: trace.summary(),
+                },
+            );
         });
     }
 }

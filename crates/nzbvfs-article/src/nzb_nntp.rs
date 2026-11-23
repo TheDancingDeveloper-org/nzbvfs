@@ -918,6 +918,18 @@ impl NzbNntpArticleSource {
                     body_deadline: config.body_deadline,
                 });
                 telemetry::global().register_provider(&label, max_lanes, mux.outstanding.clone());
+                {
+                    let mux = mux.clone();
+                    telemetry::global().register_lanes(
+                        &label,
+                        Arc::new(move || telemetry::LaneSnapshot {
+                            lanes: mux.lanes.load(Ordering::Relaxed),
+                            max_lanes: mux.max_lanes,
+                            stat_lanes: mux.stat_lanes.load(Ordering::Relaxed),
+                            max_stat_lanes: mux.max_stat_lanes,
+                        }),
+                    );
+                }
                 Server {
                     label,
                     priority: server.priority,
