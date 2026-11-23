@@ -187,7 +187,13 @@ def _disk_episode(episode_id: int, series_id: int, season: int, number: int) -> 
     }
 
 
-def run_cycle(world: World, *, apply: bool = True, disk_writes: bool = True) -> SwapResult:
+def run_cycle(
+    world: World,
+    *,
+    apply: bool = True,
+    disk_writes: bool = True,
+    metrics: Metrics | None = None,
+) -> SwapResult:
     """One cycle. The disk side goes through the real write gate, as the CLI builds it."""
     store = SwapStore(world.db, writable=apply)
     if world.crash_at is not None and not world.crashed:
@@ -201,7 +207,7 @@ def run_cycle(world: World, *, apply: bool = True, disk_writes: bool = True) -> 
             original(row, now, **fields)
 
         store.update = crashing  # type: ignore[method-assign]
-    metrics = Metrics()
+    metrics = metrics or Metrics()
     try:
         cycle = SwapCycle(
             disk=GatedSonarrClient(

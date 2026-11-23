@@ -21,6 +21,7 @@ HEALTH_PATH = "/api/health/members"
 STATE_UNPLAYABLE = "unplayable"
 STATE_HEALTHY = "healthy"
 STATE_DEGRADED = "degraded"
+STATE_UNRECOVERABLE = "unrecoverable"
 # Probe gates (WI-4453): three clean full audits spanning at least 21 days.
 PROBE_MIN_CLEAN_FULL_AUDITS = 3
 PROBE_MIN_CLEAN_SPAN_SECONDS = 21 * 86400
@@ -41,6 +42,14 @@ class Member:
     # The release's SAB name as nzbvfs stores it (WI-4486). None from an older
     # nzbvfs, which publishes no such field.
     release: str | None = None
+    # The auditor marks a degraded title as beyond repair (WI-4507).
+    beyond_repair: bool = False
+
+    def unrecoverable(self) -> bool:
+        """The auditor gave up on this title: state unrecoverable, or degraded beyond repair."""
+        return self.state == STATE_UNRECOVERABLE or (
+            self.state == STATE_DEGRADED and self.beyond_repair
+        )
 
     def clean_for_probe(self) -> bool:
         """Healthy on enough full audits that span the probe window (WI-4453 gate 2)."""
@@ -62,6 +71,13 @@ class HealthSnapshot:
             member
             for member in sorted(self.members.values(), key=lambda item: item.path)
             if member.state == STATE_UNPLAYABLE and member.confirmed
+        ]
+
+    def unrecoverable_members(self) -> list[Member]:
+        return [
+            member
+            for member in sorted(self.members.values(), key=lambda item: item.path)
+            if member.unrecoverable()
         ]
 
     def get(self, path: str) -> Member | None:
@@ -137,6 +153,7 @@ def _parse_member(raw: Any) -> Member:
         clean_full_audits=clean_full_audits,
         first_clean_at=_timestamp(raw.get("first_clean_at")),
         release=_release(raw.get("release")),
+        beyond_repair=raw.get("beyond_repair") is True,
     )
 
 
