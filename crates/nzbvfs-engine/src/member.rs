@@ -19,6 +19,17 @@ pub struct Member<S: ByteSource> {
 }
 
 impl<S: ByteSource> Member<S> {
+    /// The repair session of the volume called `name`, when it has one.
+    pub(crate) fn repair_session(
+        &self,
+        name: &str,
+    ) -> Option<Arc<crate::recovery::RepairSession<S>>> {
+        self.volumes
+            .iter()
+            .find(|volume| volume.name == name)?
+            .repair_session()
+    }
+
     pub(crate) fn new(
         layout: MemberLayout,
         volumes: Vec<Arc<Volume<S>>>,

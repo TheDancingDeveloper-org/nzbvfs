@@ -7,7 +7,7 @@ use nzbvfs_engine::completeness::{
 };
 use nzbvfs_engine::{
     ArticleError, ByteSource, Chunk, Container, Decoded, Layout, MemberLayout, MessageId,
-    ParityFileLayout, ParityLayout, Presence, SegmentRef, SizeHint, VolumeLayout,
+    ParityFileLayout, ParityLayout, Presence, SegmentRef, SizeHint, StreamSettings, VolumeLayout,
 };
 
 struct Stat {
@@ -124,18 +124,20 @@ async fn missing_with_no_par2_is_unrecoverable() {
 }
 
 #[tokio::test]
-async fn a_single_file_too_large_to_repair_is_unrecoverable() {
-    // 600 articles of 1 MiB: 600 MiB, over REPAIR_MAX_BYTES.
+async fn a_large_file_with_damage_inside_the_streamed_budget_is_degraded() {
+    // 600 articles of 1 MiB: 600 MiB, over the in-memory cap, so repair
+    // streams; one missing article needs 2 blocks, well inside the budget.
     let report = check_release(
         &missing(&["<d5@t>"]),
         &layout(600, 1024 * 1024, Some(100)),
         8,
     )
     .await;
-    match report.verdict {
-        Verdict::Unrecoverable { message } => assert!(message.contains("size limit"), "{message}"),
-        other => panic!("{other:?}"),
-    }
+    assert!(
+        matches!(report.verdict, Verdict::Degraded { missing: 1, .. }),
+        "{:?}",
+        report.verdict
+    );
     // The same file with nothing missing is fine however large it is.
     let report = check_release(&missing(&[]), &layout(600, 1024 * 1024, Some(100)), 8).await;
     assert_eq!(report.verdict, Verdict::Complete);
@@ -326,33 +328,82 @@ async fn intake_checks_a_release_without_par2_in_full() {
 
 const MIB: u64 = 1024 * 1024;
 
-/// WI-4531: a sampled-clean release whose repair would exceed the cap is
-/// checked in full, so damage the sample skipped is found at intake.
+fn ids(range: std::ops::RangeInclusive<u32>) -> Vec<String> {
+    range.map(|n| format!("<d{n}@t>")).collect()
+}
+
+fn missing_ids(ids: &[String]) -> Stat {
+    Stat {
+        missing: ids.iter().cloned().collect(),
+    }
+}
+
+/// WI-4531: a clean sample of a release over the in-memory cap passes sampled,
+/// with the sampled STAT count (no escalation to a full check).
 #[tokio::test]
-async fn a_sampled_clean_over_cap_release_escalates_to_a_full_check() {
-    // 600 MiB: over REPAIR_MAX_BYTES. d2 is outside the sample.
+async fn a_clean_large_release_stays_sampled() {
     let l = layout(600, MIB, Some(100));
-    let report =
-        check_release_mode(&missing(&["<d2@t>"]), &l, 8, Mode::Sampled { stride: 20 }).await;
+    let report = check_intake(&missing(&[]), &l, 8, None).await;
+    assert!(report.sampled);
+    assert_eq!(report.verdict, Verdict::Complete);
+    // 30 sampled data articles + the first/last, far fewer than 600 + 3.
+    assert!(report.counts.data_total < 40, "{:?}", report.counts);
+}
+
+/// WI-4531: over-cap damage inside the streamed budget: the sample finds a
+/// miss, the check escalates to a full one, and the verdict is Degraded with
+/// the first missing article named for the background repair.
+#[tokio::test]
+async fn a_sampled_miss_on_a_large_release_escalates_and_is_degraded() {
+    let l = layout(600, MIB, Some(100));
+    // d21 is on the stride (every 20th, 0-based index 20).
+    let report = check_intake(&missing(&["<d21@t>"]), &l, 8, None).await;
     assert!(!report.sampled);
     assert_eq!(report.counts.data_total, 600);
     assert_eq!(report.counts.data_missing, 1);
-    // Clean and over cap: still checked in full, and Complete.
-    let report = check_release_mode(&missing(&[]), &l, 8, Mode::Sampled { stride: 20 }).await;
-    assert!(!report.sampled);
-    assert_eq!(report.counts.data_total, 600);
-    assert_eq!(report.verdict, Verdict::Complete);
+    assert!(matches!(
+        report.verdict,
+        Verdict::Degraded { missing: 1, .. }
+    ));
+    assert_eq!(report.first_missing, Some((0, 20)));
 }
 
-/// WI-4531: a full check finding a missing article whose repair is over the
-/// cap fails the job (Unrecoverable) rather than passing it.
+/// WI-4531: damage beyond the streamed budget is Unrecoverable.
 #[tokio::test]
-async fn an_intake_check_of_a_damaged_over_cap_release_is_unrecoverable() {
-    let l = layout(600, MIB, Some(100));
-    let report = check_intake(&missing(&["<d2@t>"]), &l, 8, None).await;
+async fn damage_beyond_the_streamed_budget_is_unrecoverable() {
+    // 200 recovery blocks: enough parity, but 60 missing articles need 120
+    // blocks and the default budget tracks at most 103 exponents.
+    let l = layout(600, MIB, Some(200));
+    let gone = ids(21..=80);
+    let report = check_intake(&missing_ids(&gone), &l, 8, None).await;
     match report.verdict {
-        Verdict::Unrecoverable { message } => assert!(message.contains("size limit"), "{message}"),
+        Verdict::Unrecoverable { message } => {
+            assert!(message.contains("streamed repair budget"), "{message}")
+        }
         other => panic!("{other:?}"),
+    }
+}
+
+/// WI-4531: intake judges damage by the rule `repair_streamed` uses, so the
+/// boundary is exactly `StreamSettings::max_tracked_exponents`.
+#[tokio::test]
+async fn the_intake_rule_is_the_one_repair_streamed_uses() {
+    let settings = StreamSettings::default();
+    let max = settings.max_tracked_exponents(MIB);
+    assert_eq!(max, 103);
+    let l = layout(600, MIB, Some(300));
+    // Each missing 1 MiB article needs 2 blocks.
+    for (count, fits) in [(51u32, true), (52, false)] {
+        let needed = u64::from(count) * 2;
+        assert_eq!(settings.damage_fits(MIB, needed), fits);
+        let gone = ids(21..=20 + count);
+        let report = check_intake(&missing_ids(&gone), &l, 8, None).await;
+        assert_eq!(
+            matches!(report.verdict, Verdict::Degraded { .. }),
+            fits,
+            "{count} missing: {:?}",
+            report.verdict
+        );
     }
 }
 
@@ -365,21 +416,20 @@ async fn an_under_cap_release_stays_sampled() {
     assert_eq!(report.counts.data_total, 6);
 }
 
-/// WI-4531: the cap counts every volume `repair_locked` loads, including one
-/// no member reads. Used volumes (400 MiB) fit; all volumes (600 MiB) do not.
+/// The set size counts every volume repair loads, including one no member
+/// reads: used volumes (400 MiB) fit the in-memory cap, all of them (600 MiB)
+/// do not, so a repair streams and the budget rule applies.
 #[tokio::test]
-async fn an_unread_volume_counts_toward_the_repair_cap() {
-    let mut l = layout(400, MIB, Some(100));
+async fn an_unread_volume_counts_toward_the_in_memory_cap() {
+    let mut l = layout(400, MIB, Some(300));
     l.volumes.push(volume("extra.bin", "x", 200, MIB));
-    // Clean sample: escalates to a full check rather than passing sampled.
-    let report = check_release_mode(&missing(&[]), &l, 8, Mode::Sampled { stride: 20 }).await;
-    assert!(!report.sampled);
-    assert_eq!(report.counts.data_total, 400);
-    assert_eq!(report.verdict, Verdict::Complete);
-    // Damage found by the full check is Unrecoverable: repair would load all 600 MiB.
-    let report = check_intake(&missing(&["<d2@t>"]), &l, 8, None).await;
-    match report.verdict {
-        Verdict::Unrecoverable { message } => assert!(message.contains("size limit"), "{message}"),
-        other => panic!("{other:?}"),
-    }
+    let report = check_intake(&missing(&[]), &l, 8, None).await;
+    assert!(report.sampled);
+    let gone = ids(21..=80);
+    let report = check_intake(&missing_ids(&gone), &l, 8, None).await;
+    assert!(
+        matches!(report.verdict, Verdict::Unrecoverable { .. }),
+        "{:?}",
+        report.verdict
+    );
 }

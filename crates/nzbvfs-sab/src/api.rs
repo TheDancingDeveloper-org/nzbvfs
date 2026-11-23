@@ -994,11 +994,12 @@ impl<S: ByteSource + 'static> SabService<S> {
                         );
                     }
                 };
-                let report = completeness::check_intake(
+                let report = completeness::check_intake_for(
                     self.inner.engine.source().as_ref(),
                     &layout,
                     concurrency,
                     Some(&progress),
+                    &self.inner.engine.stream_settings(),
                 )
                 .await;
                 let (verdict_name, missing, recoverable) = match &report.verdict {
@@ -1039,6 +1040,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                     self.finish_failed(row_id, &error);
                 } else {
                     self.record_intake_health(&nzo_id, &report);
+                    self.queue_intake_repair(&nzo_id, &release, &report);
                     self.bump_history();
                 }
             }
@@ -1205,6 +1207,53 @@ impl<S: ByteSource + 'static> SabService<S> {
                     "nzbvfs: intake health title_id={} not saved: {error}",
                     row.id
                 );
+            }
+        }
+    }
+
+    /// A Degraded intake starts a streamed repair at once, at the Background
+    /// class (the engine runs at most two at a time), so the damaged articles
+    /// are rebuilt before first play. The outcome lands in the members'
+    /// health `reason`.
+    fn queue_intake_repair(
+        &self,
+        nzo_id: &str,
+        release: &nzbvfs_engine::Release<S>,
+        report: &completeness::Report,
+    ) {
+        if !matches!(report.verdict, Verdict::Degraded { .. }) {
+            return;
+        }
+        let Some((volume, segment)) = report.first_missing else {
+            return;
+        };
+        let Some(handle) = release.queue_repair(volume, segment) else {
+            return;
+        };
+        self.record_repair_note(nzo_id, "repair queued".into());
+        let service = self.clone();
+        let nzo_id = nzo_id.to_string();
+        tokio::spawn(async move {
+            let note = match handle.await {
+                Ok(Ok(done)) => format!("repaired in background ({} blocks)", done.blocks),
+                Ok(Err(error)) => format!("background repair failed: {error}"),
+                Err(error) => format!("background repair aborted: {error}"),
+            };
+            service.record_repair_note(&nzo_id, note);
+        });
+    }
+
+    fn record_repair_note(&self, nzo_id: &str, note: String) {
+        let Ok(rows) = self.inner.catalog.members_for_nzo(nzo_id) else {
+            return;
+        };
+        for row in rows.iter().filter(|row| row.state == State::Ready) {
+            let Ok(Some(mut health)) = self.inner.catalog.member_health(row.id) else {
+                continue;
+            };
+            health.reason = Some(note.clone());
+            if let Err(error) = self.inner.catalog.save(row.id, &health) {
+                log::warn!("nzbvfs: repair note title_id={} not saved: {error}", row.id);
             }
         }
     }

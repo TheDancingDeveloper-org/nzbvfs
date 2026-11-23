@@ -6,7 +6,7 @@
 //! ([`assess`]); [`check_release`] gathers the answers. Nothing here changes
 //! repair behaviour: it asks the same questions repair will ask later (is the
 //! volume covered by name or unique length, does the set fit
-//! `REPAIR_MAX_BYTES`, are there enough recovery blocks) and answers them up
+//! the streamed-repair budget, are there enough recovery blocks) and answers them up
 //! front.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,7 +19,7 @@ use futures_util::stream::FuturesOrdered;
 use nzbvfs_article::priority::{FetchClass, with_class};
 
 use crate::layout::Layout;
-use crate::recovery::repair_set_exceeds_cap;
+use crate::recovery::{StreamSettings, repair_set_exceeds};
 use crate::source::{ByteSource, MessageId, Presence};
 
 /// More than this share of Unknown answers makes the check inconclusive: a
@@ -64,6 +64,9 @@ pub struct Report {
     /// True when only a sample of the release was STATted (a clean sampled
     /// check). Its counts and verdict then cover the sample, not the release.
     pub sampled: bool,
+    /// The first data article found missing, as (volume index, segment
+    /// index): where a background repair starts.
+    pub first_missing: Option<(usize, usize)>,
 }
 
 fn base_name(name: &str) -> &str {
@@ -93,14 +96,6 @@ fn covered(layout: &Layout, volume: usize) -> bool {
         .any(|file| base_name(&file.name) == base_name(&target.name) || file.size == target.length)
 }
 
-/// Whether repairing any volume of this release would exceed
-/// `REPAIR_MAX_BYTES`: the size rule `repair_locked` applies, over every
-/// volume of the layout (it loads them all, whether or not a member reads
-/// them), through the same `repair_set_exceeds_cap`.
-pub fn repair_exceeds_cap(layout: &Layout) -> bool {
-    repair_set_exceeds_cap(layout.volumes.iter().map(|v| v.length))
-}
-
 /// Decide the verdict. `missing_by_volume` maps a volume index to the number
 /// of its articles every server lacks; `missing_encoded_bytes` is the same
 /// articles' encoded sizes, summed per volume.
@@ -108,6 +103,7 @@ pub fn assess(
     layout: &Layout,
     counts: &Counts,
     missing_by_volume: &BTreeMap<usize, (u64, u64)>,
+    stream: &StreamSettings,
 ) -> Verdict {
     let unknown_over = counts.unknown * 100 > counts.articles() * UNKNOWN_LIMIT_PERCENT;
     if counts.data_missing == 0 {
@@ -148,8 +144,15 @@ pub fn assess(
     if needed > capacity {
         return fail("more damage than recovery blocks", capacity);
     }
-    if repair_exceeds_cap(layout) {
-        return fail("repair would exceed the repair size limit", 0);
+    // A set over the in-memory cap is repaired by streaming, whose memory
+    // is bounded by `StreamSettings`: the damage must fit that budget, by the
+    // same rule `repair_streamed` applies.
+    if repair_set_exceeds(
+        layout.volumes.iter().map(|v| v.length),
+        stream.in_memory_cap,
+    ) && !stream.damage_fits(block, needed)
+    {
+        return fail("damage exceeds the streamed repair budget", 0);
     }
     Verdict::Degraded {
         missing,
@@ -270,10 +273,11 @@ async fn stat_all<S: ByteSource>(
     answers
 }
 
-fn tally(work: &[&Work], answers: &[Presence], layout: &Layout) -> Report {
+fn tally(work: &[&Work], answers: &[Presence], layout: &Layout, stream: &StreamSettings) -> Report {
     let mut counts = Counts::default();
+    let mut first_missing = None;
     let mut missing_by_volume: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
-    for ((_, volume, encoded), answer) in work.iter().map(|w| &**w).zip(answers) {
+    for ((id, volume, encoded), answer) in work.iter().map(|w| &**w).zip(answers) {
         match volume {
             Some(_) => counts.data_total += 1,
             None => counts.recovery_total += 1,
@@ -284,6 +288,13 @@ fn tally(work: &[&Work], answers: &[Presence], layout: &Layout) -> Report {
             Presence::Missing { .. } => match volume {
                 Some(volume) => {
                     counts.data_missing += 1;
+                    if first_missing.is_none() {
+                        first_missing = layout.volumes[*volume]
+                            .segments
+                            .iter()
+                            .position(|segment| segment.message_id == id.as_str())
+                            .map(|segment| (*volume, segment));
+                    }
                     let entry = missing_by_volume.entry(*volume).or_default();
                     entry.0 += 1;
                     entry.1 += encoded;
@@ -292,11 +303,12 @@ fn tally(work: &[&Work], answers: &[Presence], layout: &Layout) -> Report {
             },
         }
     }
-    let verdict = assess(layout, &counts, &missing_by_volume);
+    let verdict = assess(layout, &counts, &missing_by_volume, stream);
     Report {
         counts,
         verdict,
         sampled: false,
+        first_missing,
     }
 }
 
@@ -335,6 +347,7 @@ pub async fn check_release_intake<S: ByteSource>(
         None,
         FetchClass::Intake,
         progress,
+        &StreamSettings::default(),
     )
     .await
 }
@@ -349,6 +362,25 @@ pub async fn check_intake<S: ByteSource>(
     concurrency: usize,
     progress: Option<&Progress<'_>>,
 ) -> Report {
+    check_intake_for(
+        source,
+        layout,
+        concurrency,
+        progress,
+        &StreamSettings::default(),
+    )
+    .await
+}
+
+/// [`check_intake`] judging damage against the engine's configured
+/// streamed-repair budget (`Engine::stream_settings`).
+pub async fn check_intake_for<S: ByteSource>(
+    source: &S,
+    layout: &Layout,
+    concurrency: usize,
+    progress: Option<&Progress<'_>>,
+    stream: &StreamSettings,
+) -> Report {
     run_check(
         source,
         layout,
@@ -359,6 +391,7 @@ pub async fn check_intake<S: ByteSource>(
         None,
         FetchClass::Intake,
         progress,
+        stream,
     )
     .await
 }
@@ -393,10 +426,12 @@ pub async fn check_release_budgeted<S: ByteSource>(
         budget,
         FetchClass::Background,
         None,
+        &StreamSettings::default(),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_check<S: ByteSource>(
     source: &S,
     layout: &Layout,
@@ -405,6 +440,7 @@ async fn run_check<S: ByteSource>(
     budget: Option<&Semaphore>,
     class: FetchClass,
     progress: Option<&Progress<'_>>,
+    stream: &StreamSettings,
 ) -> Report {
     let stride = match mode {
         Mode::Sampled { stride } => stride,
@@ -415,12 +451,11 @@ async fn run_check<S: ByteSource>(
         let picked: Vec<&Work> = work.iter().filter(|(_, m)| *m).map(|(w, _)| w).collect();
         let ids: Vec<&MessageId> = picked.iter().map(|w| &w.0).collect();
         let answers = stat_all(source, &ids, concurrency, budget, class, progress).await;
-        let mut report = tally(&picked, &answers, layout);
-        // A clean sample passes only when a repair, should one be needed
-        // later, would fit the cap; otherwise a damaged release could pass
-        // sampling and then fail repair at play time (WI-4531), so check it
-        // in full and let `assess` rule on any damage.
-        if report.counts.data_missing == 0 && !repair_exceeds_cap(layout) {
+        let mut report = tally(&picked, &answers, layout, stream);
+        // A clean sample passes for a release of any size; a sampled miss
+        // falls through to the full check below, and `assess` rules on the
+        // damage it finds.
+        if report.counts.data_missing == 0 {
             report.sampled = true;
             return report;
         }
@@ -428,5 +463,5 @@ async fn run_check<S: ByteSource>(
     let all: Vec<&Work> = work.iter().map(|(w, _)| w).collect();
     let ids: Vec<&MessageId> = all.iter().map(|w| &w.0).collect();
     let answers = stat_all(source, &ids, concurrency, budget, class, progress).await;
-    tally(&all, &answers, layout)
+    tally(&all, &answers, layout, stream)
 }

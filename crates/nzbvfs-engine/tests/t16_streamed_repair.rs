@@ -425,3 +425,42 @@ async fn damage_beyond_the_recovery_slices_fails_cleanly() {
     assert_eq!(stored.load(Ordering::Relaxed), 0);
     assert_eq!(counters.snapshot().failed, 1);
 }
+
+/// WI-4531 step 4: the repair an intake queues for a Degraded release runs at
+/// the Background class and completes, and the damaged article is stored.
+#[tokio::test]
+async fn a_queued_background_repair_completes() {
+    let harness = harness(media_bytes(BIG), true).await;
+    let spy = spy(&harness);
+    let stored = Arc::new(AtomicUsize::new(0));
+    let policy = RepairPolicy::new(
+        64,
+        Duration::from_secs(60),
+        Arc::new(CountingSink(stored.clone())),
+    )
+    .with_stream_settings(tight());
+    let stats = policy.streamed_stats();
+    let engine = Engine::with_repair(spy.clone(), 8, policy);
+    let release = engine.open("plain", &harness.nzb).await.unwrap();
+    spy.seen.lock().unwrap().clear();
+
+    let done = release
+        .queue_repair(0, DROPPED)
+        .expect("the release has a repair session")
+        .await
+        .unwrap()
+        .expect("the queued repair succeeds");
+    assert!(done.blocks > 0);
+    assert_eq!(stats.runs(), 1);
+    assert_eq!(stored.load(Ordering::Relaxed), 1);
+    assert_eq!(release.repair_state(), nzbvfs_engine::RepairState::Repaired);
+    assert!(
+        spy.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, class)| *class != FetchClass::Urgent),
+        "a queued repair never fetches urgently"
+    );
+    assert_eq!(nzbvfs_engine::BACKGROUND_REPAIRS, 2);
+}

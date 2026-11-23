@@ -44,15 +44,9 @@ pub const RECOVERY_SCAN_CAP: u64 = 256 * 1024 * 1024;
 /// as it did before repair existed, and the title is counted `too_large`.
 pub const REPAIR_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Whether a release whose data volumes have these lengths needs more than
-/// `REPAIR_MAX_BYTES` to repair. `repair_locked` loads every volume of the
-/// release, read by a member or not, so callers pass all of them. This is the
-/// one size rule: intake completeness and repair both use it.
-pub fn repair_set_exceeds_cap(lengths: impl IntoIterator<Item = u64>) -> bool {
-    repair_set_exceeds(lengths, REPAIR_MAX_BYTES)
-}
-
-/// [`repair_set_exceeds_cap`] against an explicit cap.
+/// Whether a release whose data volumes have these lengths sums to more than
+/// `cap`. Past `StreamSettings::in_memory_cap` a repair is streamed, not held
+/// in memory.
 pub fn repair_set_exceeds(lengths: impl IntoIterator<Item = u64>, cap: u64) -> bool {
     lengths.into_iter().fold(0u64, u64::saturating_add) > cap
 }
@@ -62,6 +56,9 @@ pub const STREAM_DEFAULT_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 /// Default concurrent article fetches of a streamed repair
 /// (`NZBVFS_REPAIR_FETCH_WINDOW`).
 pub const STREAM_DEFAULT_FETCH_WINDOW: usize = 16;
+/// Background repairs (queued by an intake that found damage) that run at
+/// once across the process.
+pub const BACKGROUND_REPAIRS: usize = 2;
 /// Slices solved per call, which bounds the solver's output buffers.
 pub const STREAM_SOLVE_GROUP: usize = 16;
 
@@ -84,6 +81,27 @@ impl Default for StreamSettings {
             memory_bytes: STREAM_DEFAULT_MEMORY_BYTES,
             fetch_window: STREAM_DEFAULT_FETCH_WINDOW,
         }
+    }
+}
+
+impl StreamSettings {
+    /// The most recovery exponents a streamed repair may track: the bank and
+    /// the recovery slices on their way into it each hold one block per
+    /// exponent, so it is half of what the budget leaves after the staging
+    /// slices and the solver output. This is the one budget rule: the repair
+    /// and the intake feasibility check both use it.
+    pub fn max_tracked_exponents(&self, block_size: u64) -> usize {
+        let window = self.fetch_window.max(1);
+        let overhead = 2 * window + 2 + STREAM_SOLVE_GROUP;
+        let budget_slices =
+            usize::try_from(self.memory_bytes / block_size.max(1)).unwrap_or(usize::MAX);
+        budget_slices.saturating_sub(overhead) / 2
+    }
+
+    /// Whether damage that needs `needed_blocks` recovery blocks fits the
+    /// streamed-repair budget at this block size.
+    pub fn damage_fits(&self, block_size: u64, needed_blocks: u64) -> bool {
+        needed_blocks <= self.max_tracked_exponents(block_size) as u64
     }
 }
 
@@ -258,6 +276,7 @@ pub struct RepairSession<S: ByteSource> {
     deadline: Duration,
     stream: StreamSettings,
     streamed: Arc<StreamedStats>,
+    background: Arc<tokio::sync::Semaphore>,
     busy: AtomicBool,
     /// Woken whenever a repair finishes, so a read that found the session
     /// busy can wait instead of failing.
@@ -503,6 +522,24 @@ impl<S: ByteSource> RepairSession<S> {
     /// Runs to completion; the caller bounds it with `deadline()`. On success
     /// the article is written through the sink as well, so a read that timed
     /// out is served from the cache when the task lands.
+    pub async fn repair_background(
+        self: Arc<Self>,
+        volume: String,
+        seg_index: usize,
+    ) -> Result<RepairOutcome, RepairFailure> {
+        let _slot = self.background.clone().acquire_owned().await.ok();
+        with_class(
+            FetchClass::Background,
+            self.clone().repair(
+                volume,
+                seg_index,
+                "intake found the release degraded".into(),
+            ),
+        )
+        .await
+    }
+
+    /// Repair the article at `seg_index` of the volume called `volume`.
     pub async fn repair(
         self: Arc<Self>,
         volume: String,
@@ -875,14 +912,11 @@ impl<S: ByteSource> RepairSession<S> {
         let window = settings.fetch_window.max(1);
         let staging_slices = 2 * window + 2;
         let overhead = staging_slices + STREAM_SOLVE_GROUP;
-        let budget_slices = usize::try_from(settings.memory_bytes / block).unwrap_or(usize::MAX);
-        // The bank and the recovery slices on their way into it each hold `t`
-        // blocks at once, so `t` is bounded by half of what is left.
-        let max_t = budget_slices.saturating_sub(overhead) / 2;
+        let max_t = settings.max_tracked_exponents(block);
         let target = &self.descriptors[target_index];
         let gap_slices = usize::try_from((end - 1) / block - begin / block + 1)
             .map_err(|_| RepairFailure::TooLarge)?;
-        if max_t < gap_slices {
+        if !settings.damage_fits(block, gap_slices as u64) {
             self.counters.too_large();
             return Err(RepairFailure::TooLarge);
         }
@@ -1584,6 +1618,7 @@ pub struct RepairPolicy {
     budget: Arc<RepairBudget>,
     stream: StreamSettings,
     streamed: Arc<StreamedStats>,
+    background: Arc<tokio::sync::Semaphore>,
 }
 
 impl RepairPolicy {
@@ -1596,7 +1631,13 @@ impl RepairPolicy {
             budget: Arc::new(RepairBudget::new(max_blocks_per_hour)),
             stream: StreamSettings::default(),
             streamed: Arc::new(StreamedStats::default()),
+            background: Arc::new(tokio::sync::Semaphore::new(BACKGROUND_REPAIRS)),
         }
+    }
+
+    /// The streamed-repair limits, which intake judges damage against.
+    pub fn stream_settings(&self) -> StreamSettings {
+        self.stream
     }
 
     /// Set the streamed-repair limits (see [`StreamSettings`]).
@@ -1650,6 +1691,7 @@ impl RepairPolicy {
             deadline: self.deadline,
             stream: self.stream,
             streamed: self.streamed.clone(),
+            background: self.background.clone(),
             busy: AtomicBool::new(false),
             idle: tokio::sync::Notify::new(),
             release: release.to_string(),
@@ -1775,6 +1817,7 @@ mod resolve_tests {
             deadline: Duration::from_secs(5),
             stream: StreamSettings::default(),
             streamed: Arc::new(StreamedStats::default()),
+            background: Arc::new(tokio::sync::Semaphore::new(BACKGROUND_REPAIRS)),
             busy: AtomicBool::new(false),
             idle: tokio::sync::Notify::new(),
             release: "test".into(),

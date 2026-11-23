@@ -21,7 +21,7 @@ use crate::member::Member;
 use crate::open;
 use crate::prefetch::{PrefetchPool, PrefetchStats};
 use crate::probe::{self, ProbeStore};
-use crate::recovery::{RepairContext, RepairPolicy, RepairState, RepairStatus};
+use crate::recovery::{RepairContext, RepairFailure, RepairPolicy, RepairState, RepairStatus};
 use crate::source::ByteSource;
 use crate::volume::Volume;
 
@@ -80,6 +80,23 @@ impl<S: ByteSource> Release<S> {
 
     pub fn member(&self, index: usize) -> Option<&Arc<Member<S>>> {
         self.members.get(index)
+    }
+
+    /// Queue a repair at the Background class (at most two run at once
+    /// process-wide) for the article at `seg_index` of data volume
+    /// `volume_index`. `None` when the release has no repair session.
+    pub fn queue_repair(
+        &self,
+        volume_index: usize,
+        seg_index: usize,
+    ) -> Option<tokio::task::JoinHandle<Result<crate::recovery::RepairOutcome, RepairFailure>>>
+    where
+        S: 'static,
+    {
+        let name = &self.layout.volumes.get(volume_index)?.name;
+        let session = self.members.iter().find_map(|m| m.repair_session(name))?;
+        let name = name.clone();
+        Some(tokio::spawn(session.repair_background(name, seg_index)))
     }
 
     pub fn member_by_name(&self, name: &str) -> Option<&Arc<Member<S>>> {
@@ -266,6 +283,14 @@ impl<S: ByteSource> Engine<S> {
             .lock()
             .map(|cache| cache.members.len())
             .unwrap_or(0)
+    }
+
+    /// The streamed-repair limits (the defaults when repair is off).
+    pub fn stream_settings(&self) -> crate::recovery::StreamSettings {
+        self.repair
+            .as_ref()
+            .map(RepairPolicy::stream_settings)
+            .unwrap_or_default()
     }
 
     /// The process-wide repair counters, when repair is enabled.
