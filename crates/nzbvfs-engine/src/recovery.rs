@@ -65,6 +65,10 @@ pub struct ParityFileLayout {
     pub size: u64,
     pub first_slice: u64,
     pub slices: u64,
+    /// MD5 of the file's first 16 KiB, from its FileDesc packet. All zeros
+    /// for a layout stored before this was recorded: unknown, never matched.
+    #[serde(default)]
+    pub md5_16k: [u8; 16],
 }
 
 impl ParityLayout {
@@ -283,16 +287,16 @@ pub(crate) async fn discover<S: ByteSource>(source: Arc<S>, nzb: &Nzb) -> Option
     let block_size = main.slice_size;
     // The Main packet's recovery_set order is what numbers the slices; the
     // inventory's own order is a hash map and must not be used for this.
-    let by_id: HashMap<[u8; 16], (String, u64)> = inspection
+    let by_id: HashMap<[u8; 16], (String, u64, [u8; 16])> = inspection
         .files
         .iter()
         .filter(|file| file.set_id == set_id)
-        .map(|file| (file.file_id, (file.name.clone(), file.length)))
+        .map(|file| (file.file_id, (file.name.clone(), file.length, file.md5_16k)))
         .collect();
     let mut files = Vec::with_capacity(main.recovery_set.len());
     let mut next_slice = 0u64;
     for file_id in &main.recovery_set {
-        let Some((name, size)) = by_id.get(file_id) else {
+        let Some((name, size, md5_16k)) = by_id.get(file_id) else {
             // A Main that names a file without its FileDesc is not repairable.
             return None;
         };
@@ -302,6 +306,7 @@ pub(crate) async fn discover<S: ByteSource>(source: Arc<S>, nzb: &Nzb) -> Option
             size: *size,
             first_slice: next_slice,
             slices,
+            md5_16k: *md5_16k,
         });
         next_slice = next_slice.saturating_add(slices);
     }
@@ -410,6 +415,7 @@ impl<S: ByteSource> RepairSession<S> {
         self: Arc<Self>,
         volume: String,
         seg_index: usize,
+        cause: String,
     ) -> Result<RepairOutcome, RepairFailure> {
         if self
             .busy
@@ -429,7 +435,7 @@ impl<S: ByteSource> RepairSession<S> {
         self.status.set(RepairState::Repairing);
         self.counters.attempt();
         log::debug!(
-            "nzbvfs: repair attempt release={} volume={} segment={seg_index}",
+            "nzbvfs: repair attempt release={} volume={} segment={seg_index} cause={cause}",
             self.release,
             volume
         );
@@ -447,8 +453,8 @@ impl<S: ByteSource> RepairSession<S> {
                 volume,
                 done.blocks
             ),
-            Err(error) => log::debug!(
-                "nzbvfs: repair outcome release={} volume={} segment={seg_index} outcome=failed reason={error:?}",
+            Err(error) => log::warn!(
+                "nzbvfs: repair outcome release={} volume={} segment={seg_index} outcome=failed reason={error:?} ({error}); the article failed with: {cause}",
                 self.release,
                 volume
             ),
@@ -477,11 +483,17 @@ impl<S: ByteSource> RepairSession<S> {
             .iter()
             .find(|descriptor| descriptor.name == volume)
             .ok_or(RepairFailure::NotCovered)?;
-        let plan = self
-            .layout
-            .files
+        let resolved = self.resolve_files().await;
+        let target_index = self
+            .descriptors
             .iter()
-            .find(|file| base_name(&file.name) == base_name(&target.name))
+            .position(|descriptor| descriptor.name == volume)
+            .ok_or(RepairFailure::NotCovered)?;
+        let plan = resolved
+            .get(target_index)
+            .copied()
+            .flatten()
+            .and_then(|file| self.layout.files.get(file))
             .ok_or(RepairFailure::NotCovered)?;
         let total_bytes: u64 = self.descriptors.iter().map(|d| d.length).sum();
         if total_bytes > REPAIR_MAX_BYTES {
@@ -511,12 +523,12 @@ impl<S: ByteSource> RepairSession<S> {
         // absent, which is what recovery covers.
         let mut source_bytes: HashMap<String, Vec<u8>> = HashMap::new();
         let mut spans: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
-        for descriptor in &self.descriptors {
-            let Some(file) = self
-                .layout
-                .files
-                .iter()
-                .find(|file| base_name(&file.name) == base_name(&descriptor.name))
+        for (descriptor_index, descriptor) in self.descriptors.iter().enumerate() {
+            let Some(file) = resolved
+                .get(descriptor_index)
+                .copied()
+                .flatten()
+                .and_then(|file| self.layout.files.get(file))
             else {
                 continue;
             };
@@ -745,6 +757,81 @@ impl<S: ByteSource> RepairSession<S> {
             )));
         }
         Ok(out)
+    }
+
+    /// For each descriptor, the index of the PAR2 file that describes it.
+    ///
+    /// A PAR2 set names its files as the poster's tool saw them, and the NZB
+    /// names the same bytes however the uploader's subject did, so the names
+    /// are only the first guess. What identifies a file is its length and the
+    /// MD5 of its first 16 KiB, so a volume the names do not place is matched
+    /// by length, and by the 16 KiB hash when several files share a length.
+    async fn resolve_files(&self) -> Vec<Option<usize>> {
+        let files = &self.layout.files;
+        let mut resolved: Vec<Option<usize>> = self
+            .descriptors
+            .iter()
+            .map(|descriptor| {
+                files
+                    .iter()
+                    .position(|file| base_name(&file.name) == base_name(&descriptor.name))
+            })
+            .collect();
+        for index in 0..self.descriptors.len() {
+            if resolved[index].is_some() {
+                continue;
+            }
+            let descriptor = &self.descriptors[index];
+            let candidates: Vec<usize> = files
+                .iter()
+                .enumerate()
+                .filter(|(position, file)| {
+                    file.size == descriptor.length && !resolved.contains(&Some(*position))
+                })
+                .map(|(position, _)| position)
+                .collect();
+            resolved[index] = match candidates.as_slice() {
+                [] => None,
+                [only] => Some(*only),
+                several => {
+                    let head = self.head_hash(descriptor).await;
+                    let mut matching = several
+                        .iter()
+                        .copied()
+                        .filter(|&position| Some(files[position].md5_16k) == head);
+                    match (matching.next(), matching.next()) {
+                        (Some(one), None) => Some(one),
+                        _ => None,
+                    }
+                }
+            };
+            if resolved[index].is_some() {
+                log::debug!(
+                    "nzbvfs: repair release={} volume={} matched to PAR2 file {:?} by length and hash",
+                    self.release,
+                    descriptor.name,
+                    resolved[index].and_then(|i| files.get(i)).map(|f| &f.name)
+                );
+            }
+        }
+        resolved
+    }
+
+    /// MD5 of the first 16 KiB of a volume, `None` when its head cannot be read.
+    async fn head_hash(&self, descriptor: &VolumeDescriptor) -> Option<[u8; 16]> {
+        let mut head: Vec<u8> = Vec::new();
+        for segment in &descriptor.segments {
+            let decoded = self.fetch_decoded(segment).await.ok()?;
+            if decoded.begin != head.len() as u64 {
+                return None;
+            }
+            head.extend_from_slice(&decoded.data);
+            if head.len() >= 16 * 1024 {
+                break;
+            }
+        }
+        (head.len() as u64 >= descriptor.length.min(16 * 1024))
+            .then(|| par_rs::hasher::md5_16k(&head))
     }
 
     async fn fetch_span(&self, segment: &SegmentRef) -> Result<crate::volume::Span, RepairFailure> {

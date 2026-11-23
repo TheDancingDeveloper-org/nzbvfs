@@ -278,7 +278,7 @@ impl<S: ByteSource> FileReader for CatalogReader<S> {
             match self.member.read_at(offset, buf).await {
                 Ok(read) => Ok(read),
                 Err(error) => {
-                    log::debug!(
+                    log::warn!(
                         "nzbvfs-http: read title_id={} release={} offset={offset} len={} failed: {error}",
                         self.member_id,
                         self.release_id,

@@ -764,8 +764,8 @@ impl<S: ByteSource + 'static> Inner<S> {
                 match outcome {
                     Ok(data) => reply.data(&data),
                     Err(error) => {
-                        log::debug!(
-                            "nzbvfs: read title_id={member_id} release={release_name} offset={offset} len={size} failed: {error}"
+                        log::warn!(
+                            "nzbvfs: read title_id={member_id} release={release_name} offset={offset} len={size} failed (EIO to the player): {error}"
                         );
                         if is_missing_article(&error) {
                             // A playback read found an article gone: the title
