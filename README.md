@@ -150,6 +150,7 @@ module where noted.
 | --- | --- | --- |
 | `NZBVFS_NNTP_CLIENT` | `atlas` | Article client: `atlas`, `a4f` or `nzb-nntp`. Production: `nzb-nntp`. Atlas still does repair, RAR and zip. |
 | `NZBVFS_NNTP_PIPELINE` | `4` | Requests in flight per connection for `nzb-nntp`. Production: `1`. Pipelining measured slower. |
+| `NZBVFS_NNTP_STAT_DEPTH` | `64` | STATs one `nzb-nntp` lane sends before reading replies (1..=100), independent of the BODY pipeline. |
 | `NZBVFS_FETCH_PRIORITY` | off | `1` puts the priority wrapper in front of the client: urgent reads before read-ahead, a startup set on open, and a burst at the first read. Production: on. |
 | `NZBVFS_STARTUP_ARTICLES` | `4` | With priority on: how many articles after the one read are urgent on open. |
 | `NZBVFS_PREFETCH_CONCURRENCY` | `192` (0 without a cache) | Engine-wide read-ahead fetches in flight. |

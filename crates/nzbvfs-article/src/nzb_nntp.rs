@@ -56,10 +56,13 @@ pub const DEFAULT_PIPELINE_DEPTH: usize = 4;
 /// The deepest pipeline accepted. nzb-nntp's depth is a `u8`.
 const MAX_PIPELINE_DEPTH: usize = 64;
 
-/// The most STATs one lane sends before reading their replies. nzb-nntp's own
-/// batch limit is 100; staying well under it keeps a server that drops deep
-/// pipelines happy.
-const MAX_STAT_BATCH: usize = 32;
+/// How many `STAT` commands one lane sends before reading their replies unless
+/// `NZBVFS_NNTP_STAT_DEPTH` says otherwise. A STAT reply is one short status
+/// line, so this is far deeper than the BODY pipeline (WI-4525).
+pub const DEFAULT_STAT_DEPTH: usize = 64;
+
+/// The deepest STAT batch accepted: nzb-nntp's own batch limit.
+const MAX_STAT_DEPTH: usize = 100;
 
 /// A lane with nothing to do for this long gives its connection back.
 const LANE_IDLE: Duration = Duration::from_secs(30);
@@ -134,12 +137,14 @@ struct Mux {
     /// with telemetry as `nzbvfs_provider_in_flight`.
     outstanding: Arc<AtomicUsize>,
     /// The STATs among `outstanding` (WI-4524). A STAT batch needs a lane to
-    /// itself, so they ask for `MAX_STAT_BATCH`-sized lanes, up to the STAT cap.
+    /// itself, so they ask for `stat_depth`-sized lanes, up to the STAT cap.
     stats_outstanding: AtomicUsize,
     /// Lanes holding a STAT batch now, and the most that may (WI-4524 review:
     /// a quarter of `max_lanes`, at least 1), so ARTICLE work always has lanes.
     stat_lanes: AtomicUsize,
     max_stat_lanes: usize,
+    /// The most STATs one lane sends in a batch.
+    stat_depth: usize,
     /// Until when the server is penalised (auth failure, unreachable).
     penalty_until: Mutex<Option<Instant>>,
     clock: Arc<dyn Clock>,
@@ -174,7 +179,7 @@ impl Mux {
             // Articles share a lane `depth` deep; STATs are batched per lane
             // and may hold only `max_stat_lanes` of them, so the rest stay
             // free for ARTICLE work.
-            let stat_lanes = stats.div_ceil(MAX_STAT_BATCH).min(self.max_stat_lanes);
+            let stat_lanes = stats.div_ceil(self.stat_depth).min(self.max_stat_lanes);
             let wanted = (outstanding - stats.min(outstanding)).div_ceil(self.depth) + stat_lanes;
             if lanes >= self.max_lanes || (lanes > 0 && wanted <= lanes) {
                 return;
@@ -296,12 +301,12 @@ impl Mux {
     }
 
     /// How many STATs one lane sends in a batch: the STATs waiting spread
-    /// over the lanes that may hold them, at most `MAX_STAT_BATCH`.
+    /// over the lanes that may hold them, at most `stat_depth`.
     fn stat_batch(&self) -> usize {
         let queued = self.stats_outstanding.load(Ordering::Acquire);
         queued
             .div_ceil(self.max_stat_lanes)
-            .clamp(1, MAX_STAT_BATCH)
+            .clamp(1, self.stat_depth)
     }
 
     fn requeue_front(&self, job: Job) {
@@ -872,7 +877,19 @@ impl NzbNntpArticleSource {
     /// `depth` is how many `ARTICLE` commands each connection keeps in
     /// flight; `1` is no pipelining. It is held to `1..=64`.
     pub fn with_pipeline(servers: &[UsenetServer], config: SourceConfig, depth: usize) -> Self {
+        Self::with_depths(servers, config, depth, DEFAULT_STAT_DEPTH)
+    }
+
+    /// As [`Self::with_pipeline`], with the STAT batch depth set separately
+    /// (WI-4525). `stat_depth` is held to `1..=100`.
+    pub fn with_depths(
+        servers: &[UsenetServer],
+        config: SourceConfig,
+        depth: usize,
+        stat_depth: usize,
+    ) -> Self {
         let depth = depth.clamp(1, MAX_PIPELINE_DEPTH);
+        let stat_depth = stat_depth.clamp(1, MAX_STAT_DEPTH);
         let mut ordered = servers.to_vec();
         ordered.sort_by_key(|server| server.priority);
 
@@ -891,6 +908,7 @@ impl NzbNntpArticleSource {
                     stats_outstanding: AtomicUsize::new(0),
                     stat_lanes: AtomicUsize::new(0),
                     max_stat_lanes: (max_lanes / 4).max(1),
+                    stat_depth,
                     penalty_until: Mutex::new(None),
                     clock: config.clock.clone(),
                     lanes: AtomicUsize::new(0),
