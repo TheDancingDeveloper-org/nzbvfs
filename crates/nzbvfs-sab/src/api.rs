@@ -1293,7 +1293,9 @@ impl<S: ByteSource + 'static> SabService<S> {
         let body = body
             + &nzbvfs_article::viewer::render(
                 env!("CARGO_PKG_VERSION"),
-                option_env!("NZBVFS_GIT_SHA").unwrap_or("unknown"),
+                option_env!("NZBVFS_GIT_SHA")
+                    .filter(|sha| !sha.is_empty())
+                    .unwrap_or("unknown"),
             );
         Response::new(200, "text/plain; version=0.0.4", body)
     }

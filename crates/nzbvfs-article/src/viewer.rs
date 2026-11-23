@@ -24,12 +24,14 @@ pub const STALL_THRESHOLD: Duration = Duration::from_millis(300);
 /// history before a slow read can be judged against its own average rate.
 pub const RATE_WINDOW: Duration = Duration::from_secs(5);
 
-/// A wait is a stall only if the stream's delivery rate over the last window
-/// (the wait included) fell below this fraction of the stream's
-/// average rate since it began playing. A reader that reads ahead of real
-/// time, such as a Plex scan, waits on its reads by design but its recent rate
-/// stays near its average, so it is not starved.
-pub const STALL_RATE_FRACTION: f64 = 0.5;
+/// A wait is a stall only if, over the window that ended when the wait began
+/// (the wait itself excluded), the stream spent less than this fraction of the
+/// time waiting on reads. A reader that reads ahead of real time, such as a
+/// Plex scan or transcode, waits on nearly every read by design, so its
+/// waiting share is high and its waits are not starvation; a real-time
+/// reader that was being served promptly has a low share, so a long wait
+/// is a real stall.
+pub const STALL_WAIT_FRACTION: f64 = 0.5;
 
 /// A read starting within this distance of the highest offset dispatched, in
 /// either direction, still continues the stream: the kernel keeps several
@@ -339,56 +341,54 @@ impl ViewerMetrics {
     }
 }
 
-/// Bytes delivered while a stream plays: its total since playing began and the
-/// reads of the last `RATE_WINDOW`, for its recent rate.
+/// A stream's playing history: when it began and the reads of the last
+/// `RATE_WINDOW`, each with how long it waited before being served.
 struct Delivery {
     began: Instant,
-    total: u64,
-    recent: std::collections::VecDeque<(Instant, u64)>,
-    recent_bytes: u64,
+    recent: std::collections::VecDeque<(Instant, Duration)>,
 }
 
 impl Delivery {
     fn new(now: Instant) -> Self {
         Delivery {
             began: now,
-            total: 0,
             recent: std::collections::VecDeque::new(),
-            recent_bytes: 0,
         }
     }
 
     fn prune(&mut self, now: Instant) {
-        while let Some(&(at, len)) = self.recent.front() {
+        while let Some(&(at, _)) = self.recent.front() {
             if now.saturating_duration_since(at) <= RATE_WINDOW {
                 break;
             }
-            self.recent_bytes -= len;
             self.recent.pop_front();
         }
     }
 
-    /// Whether a wait that just ended at `now`, before its own bytes are
-    /// counted, left the stream starved: it has a full window of history and
-    /// its rate over the last window (the wait included) is below
-    /// `STALL_RATE_FRACTION` of its average since playing began.
-    fn starved(&mut self, now: Instant) -> bool {
-        let played = now.saturating_duration_since(self.began);
-        if played < RATE_WINDOW {
+    /// Whether a wait that began at `since` and ended at `now` left the stream
+    /// starved: it had a full window of history when the wait began, and over
+    /// the window that ended when the wait began (the wait excluded) it spent
+    /// less than `STALL_WAIT_FRACTION` of the time waiting on reads.
+    fn starved(&self, since: Instant, now: Instant) -> bool {
+        let since = since.min(now);
+        if since.saturating_duration_since(self.began) < RATE_WINDOW {
             // No baseline yet: judge as a plain wait.
             return true;
         }
-        self.prune(now);
-        let average = self.total as f64 / played.as_secs_f64();
-        let recent = self.recent_bytes as f64 / RATE_WINDOW.as_secs_f64();
-        recent < average * STALL_RATE_FRACTION
+        // Reads are only pruned by `add`, so the window ending at `since` is
+        // still held however long the wait lasted.
+        let waited: Duration = self
+            .recent
+            .iter()
+            .filter(|(at, _)| *at <= since && since.saturating_duration_since(*at) < RATE_WINDOW)
+            .map(|&(_, w)| w)
+            .sum();
+        waited.as_secs_f64() < RATE_WINDOW.as_secs_f64() * STALL_WAIT_FRACTION
     }
 
-    fn add(&mut self, now: Instant, len: u64) {
+    fn add(&mut self, now: Instant, waited: Duration) {
         self.prune(now);
-        self.total = self.total.saturating_add(len);
-        self.recent.push_back((now, len));
-        self.recent_bytes = self.recent_bytes.saturating_add(len);
+        self.recent.push_back((now, waited));
     }
 }
 
@@ -478,7 +478,7 @@ impl StreamTracker {
     /// The read of `len` bytes at `offset` finished OK at `now`. A wait while
     /// starting belongs to the start, not a stall; a playing stream that made
     /// no progress for the threshold is one stall, ended by this read, unless
-    /// the stream was still delivering at its usual rate (it reads ahead of
+    /// the stream was mostly waiting beforehand (it reads ahead of
     /// real time and waits by design), which counts as suppressed instead.
     pub fn read_served(&mut self, metrics: &ViewerMetrics, len: u64, now: Instant) {
         self.in_flight = self.in_flight.saturating_sub(1);
@@ -499,17 +499,17 @@ impl StreamTracker {
             }
             Phase::Playing(delivery) => {
                 metrics.read_bytes(true, len);
-                if let Some(since) = self.waiting_since {
-                    let waited = now.saturating_duration_since(since);
-                    if waited >= STALL_THRESHOLD {
-                        if delivery.starved(now) {
-                            metrics.stream_stalled(waited);
-                        } else {
-                            metrics.stall_suppressed();
-                        }
+                let waited = self
+                    .waiting_since
+                    .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+                if let Some(since) = self.waiting_since.filter(|_| waited >= STALL_THRESHOLD) {
+                    if delivery.starved(since, now) {
+                        metrics.stream_stalled(waited);
+                    } else {
+                        metrics.stall_suppressed();
                     }
                 }
-                delivery.add(now, len);
+                delivery.add(now, waited);
                 self.waiting_since = (self.in_flight > 0).then_some(now);
             }
         }
@@ -869,6 +869,27 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(total, secs(4.0));
         assert_eq!(m.stalls_suppressed_total(), 0);
+    }
+
+    #[test]
+    fn real_time_reader_waiting_one_or_two_seconds_stalls_once() {
+        for wait in [1.0, 2.0] {
+            let t0 = Instant::now();
+            let m = ViewerMetrics::new(t0);
+            let mut s = StreamTracker::open(&m, t0);
+            let mut now = playing(&m, &mut s, t0);
+            let mut off = 4 * MIB;
+            for _ in 0..20 {
+                now += secs(1.0);
+                now = read(&m, &mut s, off, MIB, now, 0.0);
+                off += MIB;
+            }
+            read(&m, &mut s, off, MIB, now, wait);
+            let (count, total) = m.stall_totals();
+            assert_eq!(count, 1, "wait {wait}");
+            assert_eq!(total, secs(wait));
+            assert_eq!(m.stalls_suppressed_total(), 0);
+        }
     }
 
     #[test]
