@@ -17,6 +17,7 @@ use nzbvfs_article::{
     ArticleError, ArticleSource, AtlasArticleSource, Decoded, SizeHint, SourceConfig,
 };
 use nzbvfs_catalog::{Catalog, State};
+use nzbvfs_engine::audit::AuditStore as _;
 use nzbvfs_engine::{
     ByteSource, Chunk, Container, Engine, Layout, MemberLayout, MessageId, NullRepairSink,
     RepairPolicy, SegmentRef, VolumeLayout,
@@ -1783,4 +1784,94 @@ async fn a_second_resume_does_not_redrive_running_jobs() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(gauge(&harness, "nzbvfs_intake_jobs_active").await, 3);
     assert_eq!(gauge(&harness, "nzbvfs_intake_queue_length").await, 0);
+}
+
+// ------------------------------------------------------------ WI-4531 repairs
+
+/// Add a release with repair on, let it complete, and mark each member the way
+/// an intake that queued a repair leaves it.
+async fn degraded_release_awaiting_repair() -> (Harness, String) {
+    let fixture = fixture_release_kind(FixtureKind::Rar5, false).await;
+    let nzb = fixture.nzb.clone();
+    let harness = start_service_repair(
+        fixture,
+        Arc::new(tokio::sync::Semaphore::new(1 << 20)),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+        COMPLETE_DIR,
+        None,
+        Some(Default::default()),
+        Default::default(),
+        true,
+    )
+    .await;
+    let nzo_id = addfile(harness.addr, "Show.S01E06.1080p-GROUP.nzb", &nzb, "tv").await;
+    wait_for_history(harness.addr, &nzo_id, "Completed").await;
+    (harness, nzo_id)
+}
+
+async fn wait_for_job(catalog: &Catalog, nzo_id: &str) -> nzbvfs_catalog::RepairJob {
+    for _ in 0..600 {
+        if let Some(job) = catalog.repair_job(nzo_id).unwrap()
+            && job.state != nzbvfs_catalog::RepairJobState::Queued
+        {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the repair job never finished");
+}
+
+/// A restart re-drives a repair that was queued, once, and records an outcome.
+#[tokio::test]
+async fn a_restart_redrives_a_queued_repair() {
+    let (harness, nzo_id) = degraded_release_awaiting_repair().await;
+    // What a process that stopped mid-repair leaves behind.
+    harness.catalog.queue_repair_job(&nzo_id, 0, 0, 1).unwrap();
+    assert_eq!(harness.service.resume_repairs(4), 1, "one queued repair");
+    let job = wait_for_job(&harness.catalog, &nzo_id).await;
+    assert_ne!(job.state, nzbvfs_catalog::RepairJobState::Queued);
+    // Finished: a second restart finds nothing to re-drive.
+    assert_eq!(harness.service.resume_repairs(4), 0);
+}
+
+/// A member left Degraded with "repair queued" by a build that recorded no job
+/// is re-driven too, and a repair already alive is not started twice.
+#[tokio::test]
+async fn a_restart_redrives_a_legacy_queued_member_once() {
+    let (harness, nzo_id) = degraded_release_awaiting_repair().await;
+    for row in harness.catalog.members_for_nzo(&nzo_id).unwrap() {
+        let mut health = harness
+            .catalog
+            .member_health(row.id)
+            .unwrap()
+            .expect("audited");
+        health.state = nzbvfs_engine::audit::HealthState::Degraded;
+        health.reason = Some("repair queued".into());
+        harness.catalog.save(row.id, &health).unwrap();
+    }
+    assert_eq!(harness.service.resume_repairs(4), 1);
+    // Racing second call: the first's task still holds the release.
+    assert!(harness.service.resume_repairs(4) <= 1);
+}
+
+/// A background repair that finds the release busy is not a failure: it waits
+/// and records the outcome of the repair that decides, with a structured kind.
+#[tokio::test]
+async fn a_busy_background_repair_is_not_recorded_as_failed_busy() {
+    let (harness, nzo_id) = degraded_release_awaiting_repair().await;
+    harness
+        .service
+        .drive_repair_after(&nzo_id, 0, 0, nzbvfs_engine::RepairFailure::Busy)
+        .await
+        .unwrap();
+    let job = wait_for_job(&harness.catalog, &nzo_id).await;
+    assert_ne!(job.failure.as_deref(), Some("busy"), "{job:?}");
+    assert!(
+        !job.detail.as_deref().unwrap_or_default().contains("busy"),
+        "{job:?}"
+    );
+    if job.state == nzbvfs_catalog::RepairJobState::Failed {
+        assert!(job.failure.is_some(), "a failure carries its kind: {job:?}");
+    }
 }

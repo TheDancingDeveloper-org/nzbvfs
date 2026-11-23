@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::classify;
 use crate::error::{OpenError, ReadError};
 use crate::layout::{SegmentRef, VolumeLayout};
-use crate::source::ByteSource;
+use crate::source::{ByteSource, Presence};
 
 /// How much of the PAR2 index is read at open. An index is file descriptions
 /// and slice hashes; a few hundred kilobytes covers a large set.
@@ -84,24 +84,61 @@ impl Default for StreamSettings {
     }
 }
 
+/// The damage a streamed repair must solve, summed over the whole release
+/// (every damaged slice, not only the one a read asked for).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Damage {
+    /// Recovery blocks the damage needs.
+    pub blocks: u64,
+    /// Encoded bytes of the damaged articles, which bound the buffers the
+    /// repair holds for them.
+    pub bytes: u64,
+}
+
+impl Damage {
+    /// Add `articles` missing articles of `encoded` bytes in total. Each spans
+    /// its bytes in blocks, plus one for a block straddling its edge.
+    pub fn add(&mut self, block_size: u64, articles: u64, encoded: u64) {
+        let block = block_size.max(1);
+        self.blocks = self
+            .blocks
+            .saturating_add(encoded.div_ceil(block).saturating_add(articles));
+        self.bytes = self.bytes.saturating_add(encoded);
+    }
+}
+
 impl StreamSettings {
-    /// The most recovery exponents a streamed repair may track: the bank and
-    /// the recovery slices on their way into it each hold one block per
-    /// exponent, so it is half of what the budget leaves after the staging
-    /// slices and the solver output. This is the one budget rule: the repair
-    /// and the intake feasibility check both use it.
-    pub fn max_tracked_exponents(&self, block_size: u64) -> usize {
+    /// The one budget rule: intake and `repair_streamed` both call it with the
+    /// same inputs. It returns how many recovery exponents the repair tracks,
+    /// or `None` when the release's damage does not fit.
+    ///
+    /// Peak memory is the tracked exponents (the bank and the recovery slices
+    /// on their way into it, one block each), the staging slices and the
+    /// solver output, plus the larger of the biggest recovery volume held
+    /// while it is read and the buffers for the damaged articles.
+    pub fn plan_repair(
+        &self,
+        block_size: u64,
+        damage: Damage,
+        usable_recovery: usize,
+        largest_recovery_volume: u64,
+    ) -> Option<usize> {
+        let block = block_size.max(1);
         let window = self.fetch_window.max(1);
         let overhead = 2 * window + 2 + STREAM_SOLVE_GROUP;
-        let budget_slices =
-            usize::try_from(self.memory_bytes / block_size.max(1)).unwrap_or(usize::MAX);
-        budget_slices.saturating_sub(overhead) / 2
+        let reserve = largest_recovery_volume.max(damage.bytes);
+        let slices = usize::try_from(self.memory_bytes.saturating_sub(reserve) / block)
+            .unwrap_or(usize::MAX);
+        let cap = (slices.saturating_sub(overhead) / 2).min(usable_recovery);
+        let needed = usize::try_from(damage.blocks).ok()?;
+        (needed <= cap).then(|| cap.min(needed.saturating_add(32)))
     }
 
-    /// Whether damage that needs `needed_blocks` recovery blocks fits the
-    /// streamed-repair budget at this block size.
-    pub fn damage_fits(&self, block_size: u64, needed_blocks: u64) -> bool {
-        needed_blocks <= self.max_tracked_exponents(block_size) as u64
+    /// The tracked bytes for `exponents` recovery slices of `block_size`.
+    fn tracked_bytes(&self, block_size: u64, exponents: usize) -> u64 {
+        let window = self.fetch_window.max(1);
+        let overhead = 2 * window + 2 + STREAM_SOLVE_GROUP;
+        ((2 * exponents + overhead) as u64).saturating_mul(block_size)
     }
 }
 
@@ -194,6 +231,22 @@ pub enum RepairFailure {
     /// The recovered bytes did not match the PAR2 checksums, or the set has
     /// nothing to check them against. They are never served.
     Unverified(String),
+}
+
+impl RepairFailure {
+    /// A stable machine-readable name for the failure, for recording it so
+    /// it can be retried or shown without parsing the message.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            RepairFailure::NotCovered => "not_covered",
+            RepairFailure::Geometry(_) => "geometry",
+            RepairFailure::Budget => "budget",
+            RepairFailure::TooLarge => "too_large",
+            RepairFailure::Busy => "busy",
+            RepairFailure::Repair(_) => "repair",
+            RepairFailure::Unverified(_) => "unverified",
+        }
+    }
 }
 
 impl std::fmt::Display for RepairFailure {
@@ -517,6 +570,11 @@ async fn fetch_volume<S: ByteSource>(
 }
 
 impl<S: ByteSource> RepairSession<S> {
+    /// The session's repair state.
+    pub fn state(&self) -> RepairState {
+        self.status.get()
+    }
+
     /// Repair the article at `seg_index` of the volume called `volume`.
     ///
     /// Runs to completion; the caller bounds it with `deadline()`. On success
@@ -651,7 +709,7 @@ impl<S: ByteSource> RepairSession<S> {
             // Too big to hold: fold every slice into the syndromes as it
             // streams past, and never load the set.
             return self
-                .repair_streamed(target_index, seg_index, begin, end, &resolved)
+                .repair_streamed(target_index, seg_index, &resolved)
                 .await;
         }
         // Assemble every other article of the set. A slice is present when
@@ -862,6 +920,49 @@ impl<S: ByteSource> RepairSession<S> {
         })
     }
 
+    /// STAT every data article of the set and sum the damage: the same
+    /// per-article rule intake uses. The target is known missing. A STAT that
+    /// went unanswered says nothing, so it counts as present: the fetch pass
+    /// finds a real loss and the solver refuses what the tracked slices
+    /// cannot cover.
+    async fn survey_damage(
+        &self,
+        target_index: usize,
+        seg_index: usize,
+        resolved: &[Option<usize>],
+    ) -> Result<Damage, RepairFailure> {
+        let block = self.layout.block_size;
+        let window = self.stream.fetch_window.max(1);
+        let mut jobs: Vec<(usize, u64, MessageId)> = Vec::new();
+        let mut damage = Damage::default();
+        for (di, descriptor) in self.descriptors.iter().enumerate() {
+            if resolved.get(di).copied().flatten().is_none() {
+                continue;
+            }
+            for (si, segment) in descriptor.segments.iter().enumerate() {
+                if di == target_index && si == seg_index {
+                    damage.add(block, 1, segment.encoded_bytes);
+                    continue;
+                }
+                let id = MessageId::parse(&segment.message_id)
+                    .map_err(|error| RepairFailure::Geometry(error.to_string()))?;
+                jobs.push((di, segment.encoded_bytes, id));
+            }
+        }
+        let mut answers = futures_util::stream::iter(jobs)
+            .map(|(_, encoded, id)| async move {
+                let presence = with_class(FetchClass::Background, self.source.exists(&id)).await;
+                (encoded, presence)
+            })
+            .buffer_unordered(window);
+        while let Some((encoded, presence)) = answers.next().await {
+            if matches!(presence, Presence::Missing { .. }) {
+                damage.add(block, 1, encoded);
+            }
+        }
+        Ok(damage)
+    }
+
     /// Repair by streaming: every slice of the set is fetched once, folded
     /// into the syndrome bank and dropped, so memory follows the damage and
     /// the block size, never the release size. Every damaged slice is solved
@@ -874,13 +975,11 @@ impl<S: ByteSource> RepairSession<S> {
         &self,
         target_index: usize,
         seg_index: usize,
-        begin: u64,
-        end: u64,
         resolved: &[Option<usize>],
     ) -> Result<RepairOutcome, RepairFailure> {
         with_class(
             FetchClass::Background,
-            self.repair_streamed_inner(target_index, seg_index, begin, end, resolved),
+            self.repair_streamed_inner(target_index, seg_index, resolved),
         )
         .await
     }
@@ -889,8 +988,6 @@ impl<S: ByteSource> RepairSession<S> {
         &self,
         target_index: usize,
         seg_index: usize,
-        begin: u64,
-        end: u64,
         resolved: &[Option<usize>],
     ) -> Result<RepairOutcome, RepairFailure> {
         fn join<T>(
@@ -911,18 +1008,32 @@ impl<S: ByteSource> RepairSession<S> {
         let block = self.layout.block_size;
         let window = settings.fetch_window.max(1);
         let staging_slices = 2 * window + 2;
-        let overhead = staging_slices + STREAM_SOLVE_GROUP;
-        let max_t = settings.max_tracked_exponents(block);
         let target = &self.descriptors[target_index];
-        let gap_slices = usize::try_from((end - 1) / block - begin / block + 1)
-            .map_err(|_| RepairFailure::TooLarge)?;
-        if !settings.damage_fits(block, gap_slices as u64) {
+        // The whole set's damage, measured the way intake measures it, so
+        // both apply `plan_repair` to the same input.
+        let damage = self
+            .survey_damage(target_index, seg_index, resolved)
+            .await?;
+        let largest_volume = self
+            .layout
+            .volumes
+            .iter()
+            .map(|volume| {
+                volume.segments.iter().fold(0u64, |total, segment| {
+                    total.saturating_add(segment.encoded_bytes)
+                })
+            })
+            .max()
+            .unwrap_or(0);
+        let Some(t) =
+            settings.plan_repair(block, damage, self.layout.usable_recovery, largest_volume)
+        else {
             self.counters.too_large();
             return Err(RepairFailure::TooLarge);
-        }
-        let t = max_t.min(self.layout.usable_recovery).min(gap_slices + 32);
+        };
+        let gap_slices = usize::try_from(damage.blocks).unwrap_or(usize::MAX);
         self.streamed.runs.fetch_add(1, Ordering::Relaxed);
-        let mut tracked = ((2 * t + overhead) as u64) * block;
+        let mut tracked = settings.tracked_bytes(block, t);
         self.streamed
             .peak_tracked_bytes
             .fetch_max(tracked, Ordering::Relaxed);
@@ -992,6 +1103,7 @@ impl<S: ByteSource> RepairSession<S> {
             let stated = volume.segments.iter().fold(0u64, |total, segment| {
                 total.saturating_add(segment.encoded_bytes)
             });
+            // `plan_repair` reserved the largest volume; this is a guard.
             if stated.saturating_add(tracked) > settings.memory_bytes {
                 self.counters.too_large();
                 return Err(RepairFailure::TooLarge);
