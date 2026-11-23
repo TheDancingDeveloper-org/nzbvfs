@@ -20,9 +20,10 @@ pub const START_BYTES: u64 = 4 * 1024 * 1024;
 /// A read that waits at least this long while the stream is playing is a stall.
 pub const STALL_THRESHOLD: Duration = Duration::from_millis(300);
 
-/// A read starting within this distance of the end of the previous read still
-/// continues the stream; the kernel reorders and overlaps its readahead.
-pub const SEEK_SLACK: u64 = 1024 * 1024;
+/// A read starting within this distance of the highest offset dispatched, in
+/// either direction, still continues the stream: the kernel keeps several
+/// readahead reads in flight per handle and completes them out of order.
+pub const SEEK_SLACK: u64 = 16 * 1024 * 1024;
 
 /// How a stream's start began.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,12 +314,19 @@ enum Phase {
 /// One open stream (a FUSE handle): decides what each read means.
 pub struct StreamTracker {
     phase: Phase,
-    /// Where the previous read ended; `None` before the first read.
+    /// The end of the highest read dispatched so far (in flight or done);
+    /// `None` before the first read. Only a seek moves it backwards.
     expected: Option<u64>,
     open: bool,
     /// Bytes served while starting: credited to `stream` once the start
     /// completes, to `other` if the stream closes first.
     pending: u64,
+    /// Reads dispatched and not yet served or failed.
+    in_flight: u64,
+    /// While playing with reads in flight: when the stream last made
+    /// progress (a read served, or the reads were dispatched to an idle
+    /// stream). One stall interval per stream, however many reads share it.
+    waiting_since: Option<Instant>,
 }
 
 impl StreamTracker {
@@ -334,38 +342,53 @@ impl StreamTracker {
             expected: None,
             open: true,
             pending: 0,
+            in_flight: 0,
+            waiting_since: None,
         }
     }
 
-    /// A read of `offset` is about to wait for data, at `now`. A read outside
-    /// the previous one's neighbourhood is a seek and restarts the start clock.
-    pub fn read_begun(&mut self, offset: u64, now: Instant) {
-        let Some(expected) = self.expected else {
-            return;
-        };
-        let near = offset >= expected.saturating_sub(SEEK_SLACK)
-            && offset <= expected.saturating_add(SEEK_SLACK);
-        if !near {
-            self.phase = Phase::Starting {
-                kind: StartKind::Seek,
-                since: now,
-                served: 0,
-            };
+    /// A read of `len` bytes at `offset` is dispatched at `now` and will wait
+    /// for data. A read beyond the readahead window of the highest offset
+    /// dispatched is a seek and restarts the start clock.
+    pub fn read_begun(&mut self, offset: u64, len: u64, now: Instant) {
+        let end = offset.saturating_add(len);
+        if let Some(high) = self.expected {
+            let near = offset >= high.saturating_sub(SEEK_SLACK)
+                && offset <= high.saturating_add(SEEK_SLACK);
+            if near {
+                self.expected = Some(high.max(end));
+            } else {
+                self.expected = Some(end);
+                self.phase = Phase::Starting {
+                    kind: StartKind::Seek,
+                    since: now,
+                    served: 0,
+                };
+                self.pending = 0;
+                self.waiting_since = None;
+            }
+        } else {
+            self.expected = Some(end);
+        }
+        if self.in_flight == 0 && matches!(self.phase, Phase::Playing) {
+            self.waiting_since = Some(now);
+        }
+        self.in_flight += 1;
+    }
+
+    /// A dispatched read failed at `now`; it no longer holds the stream waiting.
+    pub fn read_failed(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if self.in_flight == 0 {
+            self.waiting_since = None;
         }
     }
 
-    /// The read of `len` bytes at `offset` finished OK at `now`, having begun
-    /// `waited` earlier. A wait while starting belongs to the start, not a
-    /// stall; only a playing stream's slow read is one.
-    pub fn read_served(
-        &mut self,
-        metrics: &ViewerMetrics,
-        offset: u64,
-        len: u64,
-        waited: Duration,
-        now: Instant,
-    ) {
-        self.expected = Some(offset.saturating_add(len));
+    /// The read of `len` bytes at `offset` finished OK at `now`. A wait while
+    /// starting belongs to the start, not a stall; a playing stream that made
+    /// no progress for the threshold is one stall, ended by this read.
+    pub fn read_served(&mut self, metrics: &ViewerMetrics, len: u64, now: Instant) {
+        self.in_flight = self.in_flight.saturating_sub(1);
         match &mut self.phase {
             Phase::Starting {
                 kind,
@@ -378,13 +401,18 @@ impl StreamTracker {
                     metrics.stream_started(*kind, now.saturating_duration_since(*since));
                     metrics.read_bytes(true, std::mem::take(&mut self.pending));
                     self.phase = Phase::Playing;
+                    self.waiting_since = (self.in_flight > 0).then_some(now);
                 }
             }
             Phase::Playing => {
                 metrics.read_bytes(true, len);
-                if waited >= STALL_THRESHOLD {
-                    metrics.stream_stalled(waited);
+                if let Some(since) = self.waiting_since {
+                    let waited = now.saturating_duration_since(since);
+                    if waited >= STALL_THRESHOLD {
+                        metrics.stream_stalled(waited);
+                    }
                 }
+                self.waiting_since = (self.in_flight > 0).then_some(now);
             }
         }
     }
@@ -466,14 +494,28 @@ mod tests {
         assert!(text.contains("nzbvfs_stream_start_seconds_sum{kind=\"seek\"} 4"));
     }
 
+    /// Dispatch a read and serve it `wait` later; returns the serve time.
+    fn read(
+        m: &ViewerMetrics,
+        s: &mut StreamTracker,
+        off: u64,
+        len: u64,
+        at: Instant,
+        wait: f64,
+    ) -> Instant {
+        s.read_begun(off, len, at);
+        let done = at + secs(wait);
+        s.read_served(m, len, done);
+        done
+    }
+
     #[test]
     fn open_time_wait_is_a_start_not_a_stall() {
         let t0 = Instant::now();
         let m = ViewerMetrics::new(t0);
         let mut s = StreamTracker::open(&m, t0);
         // The first read waits 7 s for data and delivers 4 MiB.
-        s.read_begun(0, t0);
-        s.read_served(&m, 0, 4 * MIB, secs(7.0), t0 + secs(7.0));
+        read(&m, &mut s, 0, 4 * MIB, t0, 7.0);
         assert_eq!(m.stall_totals().0, 0);
         assert_eq!(m.start_count(StartKind::Open), 1);
         let text = m.render(t0 + secs(7.0), "v", "s");
@@ -488,13 +530,11 @@ mod tests {
         let mut s = StreamTracker::open(&m, t0);
         let mut now = t0;
         for i in 0..3u64 {
-            now += secs(1.0);
-            s.read_served(&m, i * MIB, MIB, secs(1.0), now);
+            now = read(&m, &mut s, i * MIB, MIB, now, 1.0);
         }
         assert_eq!(m.stall_totals().0, 0);
         assert_eq!(m.start_count(StartKind::Open), 0);
-        now += secs(1.0);
-        s.read_served(&m, 3 * MIB, MIB, secs(1.0), now);
+        read(&m, &mut s, 3 * MIB, MIB, now, 1.0);
         assert_eq!(m.start_count(StartKind::Open), 1);
         assert_eq!(m.stall_totals().0, 0);
     }
@@ -504,14 +544,11 @@ mod tests {
         let t0 = Instant::now();
         let m = ViewerMetrics::new(t0);
         let mut s = StreamTracker::open(&m, t0);
-        s.read_served(&m, 0, 4 * MIB, secs(0.1), t0 + secs(0.1));
-        s.read_begun(4 * MIB, t0 + secs(1.0));
-        s.read_served(&m, 4 * MIB, MIB, secs(0.299), t0 + secs(1.3));
+        read(&m, &mut s, 0, 4 * MIB, t0, 0.1);
+        read(&m, &mut s, 4 * MIB, MIB, t0 + secs(1.0), 0.299);
         assert_eq!(m.stall_totals().0, 0);
-        s.read_begun(5 * MIB, t0 + secs(2.0));
-        s.read_served(&m, 5 * MIB, MIB, secs(0.3), t0 + secs(2.3));
-        s.read_begun(6 * MIB, t0 + secs(3.0));
-        s.read_served(&m, 6 * MIB, MIB, secs(2.0), t0 + secs(5.0));
+        read(&m, &mut s, 5 * MIB, MIB, t0 + secs(2.0), 0.3);
+        read(&m, &mut s, 6 * MIB, MIB, t0 + secs(3.0), 2.0);
         let (count, total) = m.stall_totals();
         assert_eq!(count, 2);
         assert_eq!(total, secs(2.3));
@@ -521,15 +558,35 @@ mod tests {
     }
 
     #[test]
+    fn shared_wait_across_parallel_reads_is_one_stall() {
+        let t0 = Instant::now();
+        let m = ViewerMetrics::new(t0);
+        let mut s = StreamTracker::open(&m, t0);
+        read(&m, &mut s, 0, 4 * MIB, t0, 0.1);
+        // Eight 1 MiB readahead reads dispatched together, all served after
+        // the same 2 s wait.
+        let at = t0 + secs(1.0);
+        for i in 0..8u64 {
+            s.read_begun(4 * MIB + i * MIB, MIB, at);
+        }
+        for i in (0..8u64).rev() {
+            s.read_served(&m, MIB, at + secs(2.0));
+            let _ = i;
+        }
+        let (count, total) = m.stall_totals();
+        assert_eq!(count, 1);
+        assert_eq!(total, secs(2.0));
+    }
+
+    #[test]
     fn seek_outside_buffer_restarts_as_a_seek_start_without_stall() {
         let t0 = Instant::now();
         let m = ViewerMetrics::new(t0);
         let mut s = StreamTracker::open(&m, t0);
-        s.read_served(&m, 0, 4 * MIB, secs(0.1), t0 + secs(0.1));
+        read(&m, &mut s, 0, 4 * MIB, t0, 0.1);
         // Far jump: the 9 s wait is a seek start, not a stall.
         let at = t0 + secs(10.0);
-        s.read_begun(900 * MIB, at);
-        s.read_served(&m, 900 * MIB, 4 * MIB, secs(9.0), at + secs(9.0));
+        read(&m, &mut s, 900 * MIB, 4 * MIB, at, 9.0);
         assert_eq!(m.stall_totals().0, 0);
         assert_eq!(m.start_count(StartKind::Seek), 1);
         let text = m.render(at + secs(9.0), "v", "s");
@@ -538,14 +595,57 @@ mod tests {
     }
 
     #[test]
-    fn sequential_and_nearby_reads_are_not_seeks() {
+    fn overlapping_readahead_with_out_of_order_completion_is_not_a_seek() {
         let t0 = Instant::now();
         let m = ViewerMetrics::new(t0);
         let mut s = StreamTracker::open(&m, t0);
-        s.read_served(&m, 0, 4 * MIB, secs(0.1), t0);
-        // Overlapping, reordered kernel readahead stays within the slack.
-        s.read_begun(4 * MIB - 512 * 1024, t0);
-        s.read_served(&m, 4 * MIB - 512 * 1024, MIB, secs(0.5), t0 + secs(0.5));
+        read(&m, &mut s, 0, 4 * MIB, t0, 0.1);
+        // Sixteen sequential 1 MiB reads in flight at once, none served yet:
+        // each starts far past where any finished read ended.
+        for i in 0..16u64 {
+            s.read_begun(4 * MIB + i * MIB, MIB, t0 + secs(1.0));
+        }
+        for i in [5u64, 0, 9, 3, 15, 1, 2, 4, 6, 7, 8, 10, 11, 12, 13, 14] {
+            let _ = i;
+            s.read_served(&m, MIB, t0 + secs(1.05));
+        }
+        // The next sequential read is still not a seek.
+        read(&m, &mut s, 20 * MIB, MIB, t0 + secs(1.1), 0.05);
+        assert_eq!(m.start_count(StartKind::Seek), 0);
+        assert_eq!(m.stall_totals().0, 0);
+    }
+
+    #[test]
+    fn real_seek_beyond_the_window_is_still_detected() {
+        let t0 = Instant::now();
+        let m = ViewerMetrics::new(t0);
+        let mut s = StreamTracker::open(&m, t0);
+        read(&m, &mut s, 0, 4 * MIB, t0, 0.1);
+        for i in 0..4u64 {
+            s.read_begun(4 * MIB + i * MIB, MIB, t0 + secs(1.0));
+        }
+        // A jump well past the in-flight window, then one backwards.
+        let at = t0 + secs(2.0);
+        read(
+            &m,
+            &mut s,
+            4 * MIB + SEEK_SLACK + 64 * MIB,
+            4 * MIB,
+            at,
+            1.0,
+        );
+        assert_eq!(m.start_count(StartKind::Seek), 1);
+        read(&m, &mut s, 0, 4 * MIB, at + secs(2.0), 1.0);
+        assert_eq!(m.start_count(StartKind::Seek), 2);
+    }
+
+    #[test]
+    fn nearby_overlapping_read_is_not_a_seek() {
+        let t0 = Instant::now();
+        let m = ViewerMetrics::new(t0);
+        let mut s = StreamTracker::open(&m, t0);
+        read(&m, &mut s, 0, 4 * MIB, t0, 0.1);
+        read(&m, &mut s, 4 * MIB - 512 * 1024, MIB, t0 + secs(1.0), 0.5);
         assert_eq!(m.start_count(StartKind::Seek), 0);
         assert_eq!(m.stall_totals().0, 1);
     }
@@ -594,16 +694,20 @@ mod tests {
         let m = ViewerMetrics::new(t0);
         // A probe reads 1 MiB and closes before the start completes: other.
         let mut probe = StreamTracker::open(&m, t0);
-        probe.read_served(&m, 0, MIB, secs(0.1), t0);
+        probe.read_begun(0, MIB, t0);
+        probe.read_served(&m, MIB, t0);
         assert_eq!(m.read_bytes_total(true), 0);
         probe.close(&m, t0);
         assert_eq!(m.read_bytes_total(false), MIB);
         // A playback stream: the 4 MiB that start it, then 2 MiB more.
         let mut s = StreamTracker::open(&m, t0);
-        s.read_served(&m, 0, 2 * MIB, secs(0.1), t0);
+        s.read_begun(0, 2 * MIB, t0);
+        s.read_served(&m, 2 * MIB, t0);
         assert_eq!(m.read_bytes_total(true), 0);
-        s.read_served(&m, 2 * MIB, 2 * MIB, secs(0.1), t0);
-        s.read_served(&m, 4 * MIB, 2 * MIB, secs(0.1), t0);
+        s.read_begun(2 * MIB, 2 * MIB, t0);
+        s.read_served(&m, 2 * MIB, t0);
+        s.read_begun(4 * MIB, 2 * MIB, t0);
+        s.read_served(&m, 2 * MIB, t0);
         s.close(&m, t0);
         assert_eq!(m.read_bytes_total(true), 6 * MIB);
         assert_eq!(m.read_bytes_total(false), MIB);

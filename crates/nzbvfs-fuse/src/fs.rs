@@ -754,7 +754,7 @@ impl<S: ByteSource + 'static> Inner<S> {
             return reply.error(libc::EINVAL);
         }
         let timeouts = self.timeouts.clone();
-        lock(&stream).read_begun(offset, Instant::now());
+        lock(&stream).read_begun(offset, u64::from(size), Instant::now());
         self.reads.dispatch(
             member,
             offset,
@@ -775,14 +775,13 @@ impl<S: ByteSource + 'static> Inner<S> {
                     Ok(data) => {
                         lock(&stream).read_served(
                             viewer::global(),
-                            offset,
                             data.len() as u64,
-                            elapsed,
                             Instant::now(),
                         );
                         reply.data(&data)
                     }
                     Err(error) => {
+                        lock(&stream).read_failed();
                         log::warn!(
                             "nzbvfs: read title_id={member_id} release={release_name} offset={offset} len={size} failed (EIO to the player): {error}"
                         );
