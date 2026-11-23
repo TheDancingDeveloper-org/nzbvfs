@@ -24,6 +24,13 @@ COPY crates/ ./crates/
 # token. Only Appz4Fun/ URLs are rewritten.
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
+# The commit the image is built from. The binary reads it at compile time
+# (option_env!("NZBVFS_GIT_SHA") in nzbvfs-sab) for nzbvfs_build_info{sha=..}.
+# Declared after the dependency-independent layers so a new sha only
+# invalidates the build step; empty falls back to "unknown" in the binary.
+ARG GIT_SHA=""
+ENV NZBVFS_GIT_SHA=${GIT_SHA}
+
 RUN --mount=type=secret,id=APPZ4FUN_CI_READ_TOKEN \
     cfg=/tmp/appz4fun-git.gitconfig; \
     if [ ! -s /run/secrets/APPZ4FUN_CI_READ_TOKEN ]; then \

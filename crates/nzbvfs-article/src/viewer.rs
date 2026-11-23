@@ -20,6 +20,17 @@ pub const START_BYTES: u64 = 4 * 1024 * 1024;
 /// A read that waits at least this long while the stream is playing is a stall.
 pub const STALL_THRESHOLD: Duration = Duration::from_millis(300);
 
+/// Length of one delivery-rate window. A stream needs this much playing
+/// history before a slow read can be judged against its own average rate.
+pub const RATE_WINDOW: Duration = Duration::from_secs(5);
+
+/// A wait is a stall only if the stream's delivery rate over the last window
+/// (the wait included) fell below this fraction of the stream's
+/// average rate since it began playing. A reader that reads ahead of real
+/// time, such as a Plex scan, waits on its reads by design but its recent rate
+/// stays near its average, so it is not starved.
+pub const STALL_RATE_FRACTION: f64 = 0.5;
+
 /// A read starting within this distance of the highest offset dispatched, in
 /// either direction, still continues the stream: the kernel keeps several
 /// readahead reads in flight per handle and completes them out of order.
@@ -90,6 +101,9 @@ pub struct ViewerMetrics {
     start_sum_micros: [AtomicU64; 2],
     stalls: AtomicU64,
     stall_micros: AtomicU64,
+    /// Waits of at least `STALL_THRESHOLD` that were not counted as stalls
+    /// because the stream's delivery rate had not dropped.
+    stalls_suppressed: AtomicU64,
     active: Mutex<Active>,
     intake: [AtomicU64; 4],
     /// Bytes returned to FUSE readers: `stream`, then `other`.
@@ -121,6 +135,7 @@ impl ViewerMetrics {
             start_sum_micros: std::array::from_fn(|_| AtomicU64::new(0)),
             stalls: AtomicU64::new(0),
             stall_micros: AtomicU64::new(0),
+            stalls_suppressed: AtomicU64::new(0),
             active: Mutex::new(Active {
                 streams: 0,
                 since: now,
@@ -182,6 +197,17 @@ impl ViewerMetrics {
         self.stalls.fetch_add(1, Ordering::Relaxed);
         self.stall_micros
             .fetch_add(micros(elapsed), Ordering::Relaxed);
+    }
+
+    /// A playing stream's read waited at least the threshold but the stream
+    /// was still delivering at its usual rate, so it was not starved.
+    pub fn stall_suppressed(&self) {
+        self.stalls_suppressed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Lifetime waits not counted as stalls.
+    pub fn stalls_suppressed_total(&self) -> u64 {
+        self.stalls_suppressed.load(Ordering::Relaxed)
     }
 
     /// `n` bytes went back to a FUSE reader: a playback `stream` or `other`
@@ -263,10 +289,22 @@ impl ViewerMetrics {
              nzbvfs_stream_stalls_total {}\n\
              # HELP nzbvfs_stream_stall_seconds_total Seconds playing streams spent waiting in stalled reads.\n\
              # TYPE nzbvfs_stream_stall_seconds_total counter\n\
-             nzbvfs_stream_stall_seconds_total {}\n",
+             nzbvfs_stream_stall_seconds_total {}\n\
+             # HELP nzbvfs_stream_stalls_suppressed_total Waits of at least 0.3 s not counted as stalls because the stream's delivery rate had not dropped below half its average.\n\
+             # TYPE nzbvfs_stream_stalls_suppressed_total counter\n\
+             nzbvfs_stream_stalls_suppressed_total {}\n\
+             # HELP nzbvfs_stream_avg_rate_bytes_per_second Bytes returned to playback streams per stream-second played, over the process lifetime.\n\
+             # TYPE nzbvfs_stream_avg_rate_bytes_per_second gauge\n\
+             nzbvfs_stream_avg_rate_bytes_per_second {}\n",
             play_micros as f64 / 1_000_000.0,
             self.stalls.load(Ordering::Relaxed),
             self.stall_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            self.stalls_suppressed.load(Ordering::Relaxed),
+            if play_micros == 0 {
+                0.0
+            } else {
+                self.read_bytes[0].load(Ordering::Relaxed) as f64 * 1_000_000.0 / play_micros as f64
+            },
         );
         let _ = write!(
             out,
@@ -301,6 +339,59 @@ impl ViewerMetrics {
     }
 }
 
+/// Bytes delivered while a stream plays: its total since playing began and the
+/// reads of the last `RATE_WINDOW`, for its recent rate.
+struct Delivery {
+    began: Instant,
+    total: u64,
+    recent: std::collections::VecDeque<(Instant, u64)>,
+    recent_bytes: u64,
+}
+
+impl Delivery {
+    fn new(now: Instant) -> Self {
+        Delivery {
+            began: now,
+            total: 0,
+            recent: std::collections::VecDeque::new(),
+            recent_bytes: 0,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(at, len)) = self.recent.front() {
+            if now.saturating_duration_since(at) <= RATE_WINDOW {
+                break;
+            }
+            self.recent_bytes -= len;
+            self.recent.pop_front();
+        }
+    }
+
+    /// Whether a wait that just ended at `now`, before its own bytes are
+    /// counted, left the stream starved: it has a full window of history and
+    /// its rate over the last window (the wait included) is below
+    /// `STALL_RATE_FRACTION` of its average since playing began.
+    fn starved(&mut self, now: Instant) -> bool {
+        let played = now.saturating_duration_since(self.began);
+        if played < RATE_WINDOW {
+            // No baseline yet: judge as a plain wait.
+            return true;
+        }
+        self.prune(now);
+        let average = self.total as f64 / played.as_secs_f64();
+        let recent = self.recent_bytes as f64 / RATE_WINDOW.as_secs_f64();
+        recent < average * STALL_RATE_FRACTION
+    }
+
+    fn add(&mut self, now: Instant, len: u64) {
+        self.prune(now);
+        self.total = self.total.saturating_add(len);
+        self.recent.push_back((now, len));
+        self.recent_bytes = self.recent_bytes.saturating_add(len);
+    }
+}
+
 enum Phase {
     /// Waiting for the first 4 MiB since `since`.
     Starting {
@@ -308,7 +399,7 @@ enum Phase {
         since: Instant,
         served: u64,
     },
-    Playing,
+    Playing(Delivery),
 }
 
 /// One open stream (a FUSE handle): decides what each read means.
@@ -370,7 +461,7 @@ impl StreamTracker {
         } else {
             self.expected = Some(end);
         }
-        if self.in_flight == 0 && matches!(self.phase, Phase::Playing) {
+        if self.in_flight == 0 && matches!(self.phase, Phase::Playing(_)) {
             self.waiting_since = Some(now);
         }
         self.in_flight += 1;
@@ -386,7 +477,9 @@ impl StreamTracker {
 
     /// The read of `len` bytes at `offset` finished OK at `now`. A wait while
     /// starting belongs to the start, not a stall; a playing stream that made
-    /// no progress for the threshold is one stall, ended by this read.
+    /// no progress for the threshold is one stall, ended by this read, unless
+    /// the stream was still delivering at its usual rate (it reads ahead of
+    /// real time and waits by design), which counts as suppressed instead.
     pub fn read_served(&mut self, metrics: &ViewerMetrics, len: u64, now: Instant) {
         self.in_flight = self.in_flight.saturating_sub(1);
         match &mut self.phase {
@@ -400,18 +493,23 @@ impl StreamTracker {
                 if *served >= START_BYTES {
                     metrics.stream_started(*kind, now.saturating_duration_since(*since));
                     metrics.read_bytes(true, std::mem::take(&mut self.pending));
-                    self.phase = Phase::Playing;
+                    self.phase = Phase::Playing(Delivery::new(now));
                     self.waiting_since = (self.in_flight > 0).then_some(now);
                 }
             }
-            Phase::Playing => {
+            Phase::Playing(delivery) => {
                 metrics.read_bytes(true, len);
                 if let Some(since) = self.waiting_since {
                     let waited = now.saturating_duration_since(since);
                     if waited >= STALL_THRESHOLD {
-                        metrics.stream_stalled(waited);
+                        if delivery.starved(now) {
+                            metrics.stream_stalled(waited);
+                        } else {
+                            metrics.stall_suppressed();
+                        }
                     }
                 }
+                delivery.add(now, len);
                 self.waiting_since = (self.in_flight > 0).then_some(now);
             }
         }
@@ -722,6 +820,72 @@ mod tests {
         )));
     }
 
+    /// Start a stream at `t0` that has begun playing; returns the next time.
+    fn playing(m: &ViewerMetrics, s: &mut StreamTracker, t0: Instant) -> Instant {
+        read(m, s, 0, 4 * MIB, t0, 0.0)
+    }
+
+    #[test]
+    fn fast_reader_that_waits_on_each_read_is_not_stalling() {
+        let t0 = Instant::now();
+        let m = ViewerMetrics::new(t0);
+        let mut s = StreamTracker::open(&m, t0);
+        let mut now = playing(&m, &mut s, t0);
+        // 4 MiB reads, each waiting 0.5 s: ~8 MiB/s, far above any real-time
+        // bitrate, with a wait on every read. The first RATE_WINDOW has no
+        // baseline yet, so run past it before judging.
+        let mut off = 4 * MIB;
+        while now.duration_since(t0) < RATE_WINDOW + secs(1.0) {
+            now = read(&m, &mut s, off, 4 * MIB, now, 0.5);
+            off += 4 * MIB;
+        }
+        let warmup = m.stall_totals().0;
+        let suppressed = m.stalls_suppressed_total();
+        for _ in 0..60 {
+            now = read(&m, &mut s, off, 4 * MIB, now, 0.5);
+            off += 4 * MIB;
+        }
+        assert_eq!(m.stall_totals().0, warmup);
+        assert_eq!(m.stalls_suppressed_total() - suppressed, 60);
+    }
+
+    #[test]
+    fn real_time_reader_that_starves_is_stalling() {
+        let t0 = Instant::now();
+        let m = ViewerMetrics::new(t0);
+        let mut s = StreamTracker::open(&m, t0);
+        let mut now = playing(&m, &mut s, t0);
+        // 20 s of real-time delivery: 1 MiB read after each 1 s, no waits.
+        let mut off = 4 * MIB;
+        for _ in 0..20 {
+            now += secs(1.0);
+            now = read(&m, &mut s, off, MIB, now, 0.0);
+            off += MIB;
+        }
+        assert_eq!(m.stall_totals().0, 0);
+        // Then the provider starves it for 4 s.
+        read(&m, &mut s, off, MIB, now, 4.0);
+        let (count, total) = m.stall_totals();
+        assert_eq!(count, 1);
+        assert_eq!(total, secs(4.0));
+        assert_eq!(m.stalls_suppressed_total(), 0);
+    }
+
+    #[test]
+    fn avg_rate_is_exported() {
+        let t0 = Instant::now();
+        let m = ViewerMetrics::new(t0);
+        let mut s = StreamTracker::open(&m, t0);
+        playing(&m, &mut s, t0);
+        let text = m.render(t0 + secs(2.0), "v", "s");
+        // 4 MiB over 2 stream-seconds.
+        assert!(text.contains(&format!(
+            "nzbvfs_stream_avg_rate_bytes_per_second {}",
+            2 * MIB
+        )));
+        assert!(text.contains("nzbvfs_stream_stalls_suppressed_total 0"));
+    }
+
     #[test]
     fn every_metric_has_help_and_type() {
         let t0 = Instant::now();
@@ -732,6 +896,8 @@ mod tests {
             ("nzbvfs_stream_stall_seconds_total", "counter"),
             ("nzbvfs_stream_stalls_total", "counter"),
             ("nzbvfs_stream_play_seconds_total", "counter"),
+            ("nzbvfs_stream_stalls_suppressed_total", "counter"),
+            ("nzbvfs_stream_avg_rate_bytes_per_second", "gauge"),
             ("nzbvfs_streams_active", "gauge"),
             ("nzbvfs_intake_jobs_total", "counter"),
             ("nzbvfs_fuse_read_bytes_total", "counter"),
