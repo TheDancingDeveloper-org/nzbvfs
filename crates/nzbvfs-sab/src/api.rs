@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nzbvfs_catalog::{Catalog, Member, NewMember, State};
-use nzbvfs_engine::audit::{self, HealthState};
+use nzbvfs_engine::audit::{self, AuditStore, HealthState};
+use nzbvfs_engine::completeness::{self, Verdict};
 use nzbvfs_engine::{ByteSource, Engine, RepairState};
 use nzbvfs_nzb::Nzb;
 use serde_json::{Value, json};
@@ -167,6 +168,7 @@ struct Inner<S: ByteSource> {
     mount_probe: OnceLock<MountProbe>,
     mount_slot: ProbeSlot,
     counters: Counters,
+    intake_concurrency: OnceLock<usize>,
 }
 
 /// The API service. Cheap to clone; every clone shares one catalogue, engine
@@ -196,8 +198,16 @@ impl<S: ByteSource + 'static> SabService<S> {
                 mount_probe: OnceLock::new(),
                 mount_slot: Arc::new(Mutex::new(None)),
                 counters: Counters::default(),
+                intake_concurrency: OnceLock::new(),
             }),
         }
+    }
+
+    /// How many STATs the intake completeness check keeps in flight. Set it
+    /// from the connection budget; the default is deliberately small.
+    pub fn with_intake_concurrency(self, concurrency: usize) -> Self {
+        let _ = self.inner.intake_concurrency.set(concurrency.max(1));
+        self
     }
 
     /// Wire the segment cache's fill into `/health`. Called before serving.
@@ -809,6 +819,34 @@ impl<S: ByteSource + 'static> SabService<S> {
         {
             Ok(release) => {
                 let layout = release.layout().clone();
+                // The job stays pending (Downloading in the queue) while every
+                // article is STATed, so Sonarr waits for the verdict.
+                let concurrency = self.inner.intake_concurrency.get().copied().unwrap_or(4);
+                let report = completeness::check_release(
+                    self.inner.engine.source().as_ref(),
+                    &layout,
+                    concurrency,
+                )
+                .await;
+                let (verdict_name, missing, recoverable) = match &report.verdict {
+                    Verdict::Complete => ("complete", 0, 0),
+                    Verdict::Degraded {
+                        missing,
+                        recoverable,
+                    } => ("degraded", *missing, *recoverable),
+                    Verdict::Unrecoverable { .. } => ("failed", report.counts.data_missing, 0),
+                    Verdict::Inconclusive => ("inconclusive", report.counts.data_missing, 0),
+                };
+                log::info!(
+                    "nzbvfs: intake check title_id={row_id} release={release_name} articles={} missing={} recoverable={} verdict={verdict_name}",
+                    report.counts.articles(),
+                    missing,
+                    recoverable,
+                );
+                if let Verdict::Unrecoverable { message } = &report.verdict {
+                    self.finish_failed(row_id, message);
+                    return;
+                }
                 if let Err(error) = self.publish(
                     row_id,
                     &nzo_id,
@@ -819,6 +857,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                 ) {
                     self.finish_failed(row_id, &error);
                 } else {
+                    self.record_intake_health(&nzo_id, &report);
                     self.bump_history();
                 }
             }
@@ -893,6 +932,44 @@ impl<S: ByteSource + 'static> SabService<S> {
             )
             .map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    /// Record the intake check for the auditor: `healthy` for a complete
+    /// release (its first audit is done), `degraded` for a damaged but
+    /// recoverable one. An inconclusive check records nothing.
+    fn record_intake_health(&self, nzo_id: &str, report: &completeness::Report) {
+        let verdict = match report.verdict {
+            Verdict::Complete => audit::Verdict::Healthy,
+            Verdict::Degraded { .. } => audit::Verdict::Degraded,
+            _ => return,
+        };
+        let counts = &report.counts;
+        let tally = audit::Tally {
+            data_present: counts.data_total - counts.data_missing,
+            data_missing: counts.data_missing,
+            data_unknown: 0,
+            recovery_present: counts.recovery_total - counts.recovery_missing,
+            recovery_missing: counts.recovery_missing,
+            recovery_unknown: 0,
+        };
+        let health = audit::apply_full(
+            &audit::Health::unchecked(),
+            verdict,
+            &tally,
+            unix_now(),
+            false,
+        );
+        let Ok(rows) = self.inner.catalog.members_for_nzo(nzo_id) else {
+            return;
+        };
+        for row in rows.iter().filter(|row| row.state == State::Ready) {
+            if let Err(error) = self.inner.catalog.save(row.id, &health) {
+                log::warn!(
+                    "nzbvfs: intake health title_id={} not saved: {error}",
+                    row.id
+                );
+            }
+        }
     }
 
     fn finish_failed(&self, row_id: i64, message: &str) {

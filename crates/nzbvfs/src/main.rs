@@ -597,6 +597,12 @@ async fn run() -> io::Result<()> {
                 catalogue.clone(),
                 Arc::clone(&engine),
             );
+            service = service.with_intake_concurrency(
+                servers
+                    .iter()
+                    .map(|s| s.connections() as usize)
+                    .sum::<usize>(),
+            );
             if let Some(cache) = cache {
                 service = service.with_cache_probe(Arc::new(move || {
                     let stats = cache.stats();

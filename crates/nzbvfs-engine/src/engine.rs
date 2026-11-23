@@ -252,6 +252,11 @@ impl<S: ByteSource> Engine<S> {
         self.prefetch.as_ref().map(PrefetchPool::stats)
     }
 
+    /// The article source the engine reads through.
+    pub fn source(&self) -> &Arc<S> {
+        &self.source
+    }
+
     pub fn max_open(&self) -> usize {
         self.max_open
     }
