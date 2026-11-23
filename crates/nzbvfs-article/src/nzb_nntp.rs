@@ -133,9 +133,13 @@ struct Mux {
     /// Requests submitted and not yet answered (queued or in flight). Shared
     /// with telemetry as `nzbvfs_provider_in_flight`.
     outstanding: Arc<AtomicUsize>,
-    /// The STATs among `outstanding` (WI-4524). A STAT needs a lane to itself,
-    /// so each one asks for a lane of its own, up to `max_lanes`.
+    /// The STATs among `outstanding` (WI-4524). A STAT batch needs a lane to
+    /// itself, so they ask for `MAX_STAT_BATCH`-sized lanes, up to the STAT cap.
     stats_outstanding: AtomicUsize,
+    /// Lanes holding a STAT batch now, and the most that may (WI-4524 review:
+    /// a quarter of `max_lanes`, at least 1), so ARTICLE work always has lanes.
+    stat_lanes: AtomicUsize,
+    max_stat_lanes: usize,
     /// Until when the server is penalised (auth failure, unreachable).
     penalty_until: Mutex<Option<Instant>>,
     clock: Arc<dyn Clock>,
@@ -167,9 +171,11 @@ impl Mux {
             let lanes = self.lanes.load(Ordering::Acquire);
             let outstanding = self.outstanding.load(Ordering::Acquire);
             let stats = self.stats_outstanding.load(Ordering::Acquire);
-            // Articles share a lane `depth` deep; every STAT wants its own
-            // lane, so intake can use its whole share of connections.
-            let wanted = (outstanding - stats.min(outstanding)).div_ceil(self.depth) + stats;
+            // Articles share a lane `depth` deep; STATs are batched per lane
+            // and may hold only `max_stat_lanes` of them, so the rest stay
+            // free for ARTICLE work.
+            let stat_lanes = stats.div_ceil(MAX_STAT_BATCH).min(self.max_stat_lanes);
+            let wanted = (outstanding - stats.min(outstanding)).div_ceil(self.depth) + stat_lanes;
             if lanes >= self.max_lanes || (lanes > 0 && wanted <= lanes) {
                 return;
             }
@@ -215,57 +221,87 @@ impl Mux {
     }
 
     /// The next job a lane may take. A STAT runs alone, so it is taken only
-    /// when the lane has nothing in flight; an article only while there is
-    /// room. Jobs whose caller has gone are dropped here.
+    /// when the lane has nothing in flight and fewer than `max_stat_lanes`
+    /// lanes hold STATs (the claim is released with `release_stat`); an
+    /// article only while there is room. A job that cannot be taken is
+    /// skipped, so ARTICLEs queued behind STATs still get lanes. Jobs whose
+    /// caller has gone are dropped here.
     fn take(&self, in_flight: usize) -> Option<Job> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let front = queue.front()?;
-            if front.reply.is_closed() {
-                if let Some(gone) = queue.pop_front() {
+        let mut i = 0;
+        while i < queue.len() {
+            if queue[i].reply.is_closed() {
+                if let Some(gone) = queue.remove(i) {
                     self.forget(&gone);
                 }
                 continue;
             }
-            let room = match front.kind {
+            let ok = match queue[i].kind {
                 Kind::Article => in_flight < self.depth,
-                Kind::Stat => in_flight == 0,
+                Kind::Stat => in_flight == 0 && self.claim_stat(),
             };
-            return if room { queue.pop_front() } else { None };
+            if ok {
+                return queue.remove(i);
+            }
+            i += 1;
         }
+        None
     }
 
-    /// Up to `max` further STATs from the front of the queue, for a lane that
-    /// is about to pipeline them with the one it already holds. Stops at the
-    /// first article request (order is kept) and drops jobs whose caller has
-    /// gone.
+    fn claim_stat(&self) -> bool {
+        let mut held = self.stat_lanes.load(Ordering::Acquire);
+        while held < self.max_stat_lanes {
+            match self.stat_lanes.compare_exchange(
+                held,
+                held + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(now) => held = now,
+            }
+        }
+        false
+    }
+
+    fn release_stat(&self) {
+        self.stat_lanes.fetch_sub(1, Ordering::AcqRel);
+        // A STAT the cap held back may be takeable now.
+        self.wake.notify_one();
+    }
+
+    /// Up to `max` further STATs from the queue, for a lane that is about to
+    /// pipeline them with the one it already holds. Articles are left in
+    /// place; jobs whose caller has gone are dropped.
     fn take_stats(&self, max: usize) -> Vec<Job> {
         let mut taken = Vec::new();
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        while taken.len() < max {
-            let Some(front) = queue.front() else { break };
-            if front.reply.is_closed() {
-                if let Some(gone) = queue.pop_front() {
+        let mut i = 0;
+        while taken.len() < max && i < queue.len() {
+            if queue[i].reply.is_closed() {
+                if let Some(gone) = queue.remove(i) {
                     self.forget(&gone);
                 }
                 continue;
             }
-            if front.kind != Kind::Stat {
-                break;
+            if queue[i].kind == Kind::Stat {
+                if let Some(job) = queue.remove(i) {
+                    taken.push(job);
+                }
+                continue;
             }
-            if let Some(job) = queue.pop_front() {
-                taken.push(job);
-            }
+            i += 1;
         }
         taken
     }
 
-    /// How many queued STATs one lane takes in a batch: its fair share of
-    /// what is waiting, so a short queue still spreads over the lanes.
+    /// How many STATs one lane sends in a batch: the STATs waiting spread
+    /// over the lanes that may hold them, at most `MAX_STAT_BATCH`.
     fn stat_batch(&self) -> usize {
-        let queued = self.queue_len();
-        let lanes = self.lanes.load(Ordering::Acquire).max(1);
-        queued.div_ceil(lanes).clamp(0, MAX_STAT_BATCH)
+        let queued = self.stats_outstanding.load(Ordering::Acquire);
+        queued
+            .div_ceil(self.max_stat_lanes)
+            .clamp(1, MAX_STAT_BATCH)
     }
 
     fn requeue_front(&self, job: Job) {
@@ -327,6 +363,7 @@ async fn lane(mux: Arc<Mux>) {
             if matches!(error, ArticleError::Auth | ArticleError::Timeout) {
                 mux.penalize(&error);
             }
+            release_if_stat(&mux, &first);
             mux.finish(first, Reply::Failed(error));
             fail_queue_if_last(&mux);
             retire(&mux);
@@ -334,6 +371,7 @@ async fn lane(mux: Arc<Mux>) {
         }
         Err(_) => {
             mux.penalize(&ArticleError::Timeout);
+            release_if_stat(&mux, &first);
             mux.finish(first, Reply::Failed(ArticleError::Timeout));
             fail_queue_if_last(&mux);
             retire(&mux);
@@ -348,6 +386,13 @@ async fn lane(mux: Arc<Mux>) {
         Stop::Broken => mux.pool.discard(pooled),
     }
     retire(&mux);
+}
+
+/// Gives back the STAT-lane claim a job carries when its lane never used it.
+fn release_if_stat(mux: &Mux, job: &Job) {
+    if job.kind == Kind::Stat {
+        mux.release_stat();
+    }
 }
 
 /// A lane that could not get a connection is the only way the queue gets
@@ -397,7 +442,8 @@ async fn serve(
             && let Some(job) = carry.take()
         {
             let mut batch = vec![job];
-            batch.extend(mux.take_stats(mux.stat_batch()));
+            batch.extend(mux.take_stats(mux.stat_batch() - 1));
+            telemetry.stat_batch(lane_id, &mux.label, batch.len());
             let broken = if batch.len() == 1 {
                 let job = batch.remove(0);
                 let reply = stat(conn, &job.id, mux.body_deadline).await;
@@ -407,6 +453,7 @@ async fn serve(
             } else {
                 stat_batch(mux, conn, batch).await
             };
+            mux.release_stat();
             if broken {
                 return Stop::Broken;
             }
@@ -423,6 +470,7 @@ async fn serve(
                 Some(job) if job.kind == Kind::Article => Some(job),
                 Some(job) => {
                     // A STAT behind in-flight articles waits its turn.
+                    mux.release_stat();
                     mux.requeue_front(job);
                     None
                 }
@@ -437,6 +485,7 @@ async fn serve(
                     carry = Some(job);
                     continue 'serve;
                 }
+                mux.release_stat();
                 mux.requeue_front(job);
                 break;
             }
@@ -840,6 +889,8 @@ impl NzbNntpArticleSource {
                     wake: Notify::new(),
                     outstanding: Arc::new(AtomicUsize::new(0)),
                     stats_outstanding: AtomicUsize::new(0),
+                    stat_lanes: AtomicUsize::new(0),
+                    max_stat_lanes: (max_lanes / 4).max(1),
                     penalty_until: Mutex::new(None),
                     clock: config.clock.clone(),
                     lanes: AtomicUsize::new(0),
