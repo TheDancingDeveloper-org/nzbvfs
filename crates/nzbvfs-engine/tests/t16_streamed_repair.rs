@@ -341,3 +341,87 @@ async fn a_streamed_repair_never_fetches_at_urgent_class() {
         "a streamed repair must not take urgent slots"
     );
 }
+
+fn scattered(indices: &[usize]) -> Vec<ArticleRef> {
+    indices.iter().map(|&i| ArticleRef::Index(i)).collect()
+}
+
+#[tokio::test]
+async fn scattered_damage_over_the_budget_is_refused_before_any_allocation() {
+    let harness = harness_opts(
+        FixtureKind::Plain,
+        media_bytes(BIG),
+        ARTICLE,
+        SLICE,
+        true,
+        scattered(&[DROPPED, 20, 50, 90]),
+        Vec::new(),
+    )
+    .await;
+    // 8 recovery slices tracked, plus 100 KiB: less than the recovery volume
+    // and the gap buffers need together.
+    let settings = StreamSettings {
+        in_memory_cap: 1024 * 1024,
+        memory_bytes: (2 * 8 + 2 * 4 + 2 + 16) * SLICE + 100 * 1024,
+        fetch_window: 4,
+    };
+    let stored = Arc::new(AtomicUsize::new(0));
+    let policy = RepairPolicy::new(
+        64,
+        Duration::from_secs(60),
+        Arc::new(CountingSink(stored.clone())),
+    )
+    .with_stream_settings(settings);
+    let counters = policy.counters();
+    let stats = policy.streamed_stats();
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("plain", &harness.nzb).await.unwrap();
+    let member = release.member(0).unwrap();
+    let mut buf = vec![0u8; 4096];
+    let error = member
+        .read_at((DROPPED * ARTICLE) as u64, &mut buf)
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, ReadError::Repair { .. }), "got {error:?}");
+    assert_eq!(counters.snapshot().too_large, 1, "refused as too large");
+    assert_eq!(stored.load(Ordering::Relaxed), 0, "nothing was written");
+    assert!(
+        stats.peak_tracked_bytes() <= settings.memory_bytes,
+        "tracked {} B over the {} B budget",
+        stats.peak_tracked_bytes(),
+        settings.memory_bytes
+    );
+}
+
+#[tokio::test]
+async fn damage_beyond_the_recovery_slices_fails_cleanly() {
+    let harness = harness_opts(
+        FixtureKind::Plain,
+        media_bytes(BIG),
+        ARTICLE,
+        SLICE,
+        true,
+        scattered(&[DROPPED, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110]),
+        Vec::new(),
+    )
+    .await;
+    let stored = Arc::new(AtomicUsize::new(0));
+    let policy = RepairPolicy::new(
+        64,
+        Duration::from_secs(60),
+        Arc::new(CountingSink(stored.clone())),
+    )
+    .with_stream_settings(tight());
+    let counters = policy.counters();
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("plain", &harness.nzb).await.unwrap();
+    let member = release.member(0).unwrap();
+    let mut buf = vec![0u8; 4096];
+    let error = member
+        .read_at((DROPPED * ARTICLE) as u64, &mut buf)
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, ReadError::Repair { .. }), "got {error:?}");
+    assert_eq!(stored.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.snapshot().failed, 1);
+}

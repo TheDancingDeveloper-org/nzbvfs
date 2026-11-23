@@ -958,10 +958,13 @@ impl<S: ByteSource> RepairSession<S> {
             let stated = volume.segments.iter().fold(0u64, |total, segment| {
                 total.saturating_add(segment.encoded_bytes)
             });
-            if stated > settings.memory_bytes {
+            if stated.saturating_add(tracked) > settings.memory_bytes {
                 self.counters.too_large();
                 return Err(RepairFailure::TooLarge);
             }
+            self.streamed
+                .peak_tracked_bytes
+                .fetch_max(stated.saturating_add(tracked), Ordering::Relaxed);
             let bytes = fetch_volume(self.source.as_ref(), volume, RECOVERY_SCAN_CAP)
                 .await
                 .map_err(RepairFailure::Repair)?;
@@ -1090,6 +1093,7 @@ impl<S: ByteSource> RepairSession<S> {
             descriptor: usize,
             segment: usize,
             begin: u64,
+            len: u64,
             data: Vec<u8>,
         }
         let mut gaps: Vec<Gap> = Vec::new();
@@ -1133,14 +1137,13 @@ impl<S: ByteSource> RepairSession<S> {
                     guard.mark_range_damaged(&file_ids[li], from, to - from);
                     let is_target = di == target_index && (first..=last).contains(&seg_index);
                     if first == last {
-                        let size =
-                            usize::try_from(to - from).map_err(|_| RepairFailure::TooLarge)?;
                         gaps.push(Gap {
                             file: assembled[li],
                             descriptor: di,
                             segment: first,
                             begin: from,
-                            data: vec![0u8; size],
+                            len: to - from,
+                            data: Vec::new(),
                         });
                     } else if is_target {
                         return Err(RepairFailure::Repair(
@@ -1150,11 +1153,7 @@ impl<S: ByteSource> RepairSession<S> {
                 }
             }
         }
-        let gap_bytes: u64 = gaps.iter().map(|gap| gap.data.len() as u64).sum();
-        tracked = tracked.saturating_add(gap_bytes);
-        self.streamed
-            .peak_tracked_bytes
-            .fetch_max(tracked, Ordering::Relaxed);
+        let gap_bytes: u64 = gaps.iter().map(|gap| gap.len).sum();
         let target_gap = gaps
             .iter()
             .position(|gap| gap.descriptor == target_index && gap.segment == seg_index)
@@ -1177,17 +1176,30 @@ impl<S: ByteSource> RepairSession<S> {
                 "no slice of the set is damaged".into(),
             ));
         }
-        if !self.budget.try_take(wanted.len()) {
-            self.counters.budget_denied();
-            return Err(RepairFailure::Budget);
-        }
-        if !ready {
+        // Decide before allocating anything for the gaps: the damage must be
+        // coverable and its buffers must fit what is left of the budget.
+        if !ready || wanted.len() > exponents.len() {
             return Err(RepairFailure::Repair(format!(
                 "{} slices are damaged and {} recovery slices are tracked",
                 wanted.len(),
                 exponents.len()
             )));
         }
+        if tracked.saturating_add(gap_bytes) > settings.memory_bytes {
+            self.counters.too_large();
+            return Err(RepairFailure::TooLarge);
+        }
+        if !self.budget.try_take(wanted.len()) {
+            self.counters.budget_denied();
+            return Err(RepairFailure::Budget);
+        }
+        for gap in gaps.iter_mut() {
+            gap.data = vec![0u8; usize::try_from(gap.len).map_err(|_| RepairFailure::TooLarge)?];
+        }
+        tracked = tracked.saturating_add(gap_bytes);
+        self.streamed
+            .peak_tracked_bytes
+            .fetch_max(tracked, Ordering::Relaxed);
         for group in wanted.chunks(STREAM_SOLVE_GROUP) {
             let (solver, group) = (assembler.clone(), group.to_vec());
             let solved = join(
@@ -1223,7 +1235,7 @@ impl<S: ByteSource> RepairSession<S> {
                 let slice_start = (local as u64) * block;
                 let slice_end = slice_start.saturating_add(block);
                 for gap in gaps.iter_mut().filter(|gap| gap.file == file) {
-                    let gap_end = gap.begin + gap.data.len() as u64;
+                    let gap_end = gap.begin + gap.len;
                     let (from, to) = (slice_start.max(gap.begin), slice_end.min(gap_end));
                     if to <= from {
                         continue;
@@ -1236,12 +1248,17 @@ impl<S: ByteSource> RepairSession<S> {
         }
 
         // Every slice verified: now, and only now, write.
+        let mut ids = Vec::with_capacity(gaps.len());
+        for gap in &gaps {
+            ids.push(
+                MessageId::parse(
+                    &self.descriptors[gap.descriptor].segments[gap.segment].message_id,
+                )
+                .map_err(|error| RepairFailure::Geometry(error.to_string()))?,
+            );
+        }
         let mut outcome = None;
-        for (index, gap) in gaps.into_iter().enumerate() {
-            let id = MessageId::parse(
-                &self.descriptors[gap.descriptor].segments[gap.segment].message_id,
-            )
-            .map_err(|error| RepairFailure::Geometry(error.to_string()))?;
+        for (index, (gap, id)) in gaps.into_iter().zip(ids).enumerate() {
             let decoded = Decoded {
                 begin: gap.begin,
                 end: gap.begin + gap.data.len() as u64,
