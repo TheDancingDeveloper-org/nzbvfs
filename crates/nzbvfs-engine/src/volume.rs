@@ -224,6 +224,11 @@ impl<S: ByteSource> Volume<S> {
     /// Attach the release's repair session. Called once, after the layout and
     /// the parity set are both known; a volume with no session behaves exactly
     /// as it did before repair existed.
+    /// The release's repair session, once attached.
+    pub(crate) fn repair_session(&self) -> Option<Arc<RepairSession<S>>> {
+        self.repair.get().cloned()
+    }
+
     pub fn attach_repair(&self, session: Arc<RepairSession<S>>) {
         let _ = self.repair.set(session);
     }
