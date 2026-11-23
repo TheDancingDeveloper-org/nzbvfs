@@ -6,7 +6,7 @@
 //! and a `failed` row is a failed one. Nothing is held in a second in-memory
 //! table, so a restart keeps every job SAB had.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -167,6 +167,37 @@ impl Drop for ActiveIntake<'_> {
     }
 }
 
+/// Holds one nzo id in the service's running set for the life of its intake
+/// task, so a job is never driven twice (a second `resume_pending`, or a
+/// resume racing an `enqueue`). Released on drop, finished or panicked.
+struct RunningClaim {
+    set: Arc<Mutex<HashSet<String>>>,
+    nzo_id: String,
+}
+
+impl RunningClaim {
+    /// `None` when the job is already running.
+    fn claim(set: &Arc<Mutex<HashSet<String>>>, nzo_id: &str) -> Option<Self> {
+        let fresh = set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(nzo_id.to_string());
+        fresh.then(|| RunningClaim {
+            set: Arc::clone(set),
+            nzo_id: nzo_id.to_string(),
+        })
+    }
+}
+
+impl Drop for RunningClaim {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.nzo_id);
+    }
+}
+
 /// How often an intake job logs its progress while it STATs.
 const INTAKE_PROGRESS_EVERY: Duration = Duration::from_secs(30);
 
@@ -222,6 +253,8 @@ struct Inner<S: ByteSource> {
     counters: Counters,
     intake_concurrency: OnceLock<usize>,
     open_retry_base: OnceLock<Duration>,
+    /// nzo ids whose intake task is alive (see [`RunningClaim`]).
+    running: Arc<Mutex<HashSet<String>>>,
 }
 
 /// The API service. Cheap to clone; every clone shares one catalogue, engine
@@ -253,6 +286,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                 counters: Counters::default(),
                 intake_concurrency: OnceLock::new(),
                 open_retry_base: OnceLock::new(),
+                running: Arc::new(Mutex::new(HashSet::new())),
             }),
         }
     }
@@ -858,8 +892,14 @@ impl<S: ByteSource + 'static> SabService<S> {
         // instead of asking `tokio::spawn` to prove something it cannot.
         let service = self.clone();
         let nzo_for_task = nzo_id.clone();
+        // A fresh id, but a resume may already have found the row we just
+        // inserted: whoever claims it first drives it.
+        let Some(claim) = RunningClaim::claim(&self.inner.running, &nzo_id) else {
+            return Ok(nzo_id);
+        };
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
+            let _claim = claim;
             handle.block_on(service.run_open(
                 nzo_for_task,
                 nzb_bytes,
@@ -1018,7 +1058,9 @@ impl<S: ByteSource + 'static> SabService<S> {
                     .category
                     .clone()
                     .unwrap_or_else(|| self.inner.config.default_category().name);
-                Some((nzo_id, row.nzb_blob, row.id, release_dir, category))
+                // Skip a job whose task is already alive.
+                let claim = RunningClaim::claim(&self.inner.running, &nzo_id)?;
+                Some((nzo_id, row.nzb_blob, row.id, release_dir, category, claim))
             })
             .collect();
         let found = jobs.len();
@@ -1037,19 +1079,22 @@ impl<S: ByteSource + 'static> SabService<S> {
             use futures_util::StreamExt;
             handle.block_on(
                 futures_util::stream::iter(jobs)
-                    .map(|(nzo_id, nzb_bytes, row_id, release_dir, category)| {
-                        let service = service.clone();
-                        async move {
-                            service
-                                .inner
-                                .counters
-                                .intake_queue
-                                .fetch_sub(1, Ordering::Relaxed);
-                            service
-                                .run_open(nzo_id, nzb_bytes, row_id, release_dir, category)
-                                .await;
-                        }
-                    })
+                    .map(
+                        |(nzo_id, nzb_bytes, row_id, release_dir, category, claim)| {
+                            let service = service.clone();
+                            async move {
+                                let _claim = claim;
+                                service
+                                    .inner
+                                    .counters
+                                    .intake_queue
+                                    .fetch_sub(1, Ordering::Relaxed);
+                                service
+                                    .run_open(nzo_id, nzb_bytes, row_id, release_dir, category)
+                                    .await;
+                            }
+                        },
+                    )
                     .buffer_unordered(width)
                     .for_each(|()| async {}),
             );

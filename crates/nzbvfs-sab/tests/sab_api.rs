@@ -1611,3 +1611,93 @@ async fn pending_jobs_are_resumed_after_a_restart() {
     assert!(text.contains("nzbvfs_intake_jobs_active 0"), "{text}");
     assert!(text.contains("nzbvfs_intake_queue_length 0"), "{text}");
 }
+
+/// A gauge's value from the `/metrics` text.
+async fn gauge(harness: &Harness, name: &str) -> u64 {
+    let text = http(harness.addr, "GET", "/metrics", &[], &[]).await.text();
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} ")))
+        .unwrap_or_else(|| panic!("no {name} in {text}"))
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// A harness whose article fetches never answer (the gate is closed), so
+/// every job it drives stays running, blocked in its open, until the returned
+/// releaser drops at the end of the test.
+async fn stalled_harness() -> (Harness, Vec<u8>, GateReleaser) {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fixture = fixture_release(false).await;
+    let nzb = fixture.nzb.clone();
+    let harness = start_service_stat(
+        fixture,
+        gate.clone(),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+        COMPLETE_DIR,
+        None,
+        Some(Default::default()),
+        Default::default(),
+    )
+    .await;
+    (harness, nzb, GateReleaser(gate))
+}
+
+/// `resume_pending` never runs more than `concurrency` jobs at once; the rest
+/// wait in the queue gauge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_pending_respects_its_concurrency_limit() {
+    let (harness, nzb, _release) = stalled_harness().await;
+    for n in 0..5 {
+        insert_job(
+            &harness,
+            &format!("SABnzbd_nzo_cap{n}"),
+            "tv",
+            100 + n,
+            &nzb,
+            false,
+        );
+    }
+    assert_eq!(harness.service.resume_pending(2), 5);
+    let mut peak = 0;
+    for _ in 0..30 {
+        peak = peak.max(gauge(&harness, "nzbvfs_intake_jobs_active").await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(peak, 2, "two run, never more");
+    assert_eq!(gauge(&harness, "nzbvfs_intake_queue_length").await, 3);
+}
+
+/// A second `resume_pending` (or a resume racing an enqueue) must not drive a
+/// job whose task is still running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_resume_does_not_redrive_running_jobs() {
+    let (harness, nzb, _release) = stalled_harness().await;
+    for n in 0..3 {
+        insert_job(
+            &harness,
+            &format!("SABnzbd_nzo_twice{n}"),
+            "tv",
+            100 + n,
+            &nzb,
+            false,
+        );
+    }
+    assert_eq!(harness.service.resume_pending(3), 3);
+    for _ in 0..100 {
+        if gauge(&harness, "nzbvfs_intake_jobs_active").await == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(gauge(&harness, "nzbvfs_intake_jobs_active").await, 3);
+    assert_eq!(
+        harness.service.resume_pending(3),
+        0,
+        "all three are running"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(gauge(&harness, "nzbvfs_intake_jobs_active").await, 3);
+    assert_eq!(gauge(&harness, "nzbvfs_intake_queue_length").await, 0);
+}

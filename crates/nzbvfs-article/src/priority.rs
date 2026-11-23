@@ -165,8 +165,17 @@ impl Shared {
         // cannot starve intake.
         let intake_min = (self.slots / 4).max(1);
         let intake_held = intake_min.min(state.intake_inflight + state.intake_queue.len());
-        let readahead_cap = cap.saturating_sub(intake_held).max(1);
-        while state.readahead_inflight + state.background_inflight < readahead_cap {
+        // With no intake work the read-ahead cap keeps one slot; with intake
+        // work it may drop to zero (slots = 1), so the two never exceed the
+        // slots between them.
+        let readahead_cap = if intake_held == 0 {
+            cap
+        } else {
+            cap.saturating_sub(intake_held)
+        };
+        while state.readahead_inflight + state.background_inflight < readahead_cap
+            && state.readahead_inflight + state.background_inflight + state.intake_inflight < cap
+        {
             let Some(entry) = state.queue.pop_front() else {
                 break;
             };
@@ -177,15 +186,19 @@ impl Shared {
         // Intake: its guaranteed share regardless of read-ahead, then any
         // idle slot outside the urgent reserve once read-ahead has drained.
         let bg_cap = self.slots.saturating_sub(self.reserve).max(1);
-        while !state.intake_queue.is_empty()
-            && (state.intake_inflight < intake_min
-                || (state.queue.is_empty()
-                    && state.urgent_inflight
-                        + state.readahead_inflight
-                        + state.intake_inflight
-                        + state.background_inflight
-                        < bg_cap))
-        {
+        // The total in flight stays under the slots either way: the
+        // guaranteed share under `cap` (like read-ahead, it may use the
+        // reserve only while no urgent request is in flight), the idle-slot
+        // branch under `bg_cap`, so intake never exceeds the slots or takes
+        // the urgent reserve from an urgent request.
+        while !state.intake_queue.is_empty() && {
+            let total = state.urgent_inflight
+                + state.readahead_inflight
+                + state.intake_inflight
+                + state.background_inflight;
+            (state.intake_inflight < intake_min && total < cap)
+                || (state.queue.is_empty() && total < bg_cap)
+        } {
             let Some(entry) = state.intake_queue.pop_front() else {
                 break;
             };
@@ -690,6 +703,7 @@ mod tests {
         connections: Semaphore,
         order: Mutex<Vec<String>>,
         active: AtomicUsize,
+        peak: AtomicUsize,
     }
 
     impl ArticleSource for Stat {
@@ -709,7 +723,8 @@ mod tests {
         async fn exists(&self, id: &MessageId) -> Presence {
             let _permit = self.connections.acquire().await.unwrap();
             self.order.lock().unwrap().push(id.as_str().to_string());
-            self.active.fetch_add(1, Ordering::SeqCst);
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(ARTICLE).await;
             self.active.fetch_sub(1, Ordering::SeqCst);
             Presence::Present
@@ -725,6 +740,7 @@ mod tests {
                 connections: Semaphore::new(SLOTS),
                 order: Mutex::new(Vec::new()),
                 active: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
             },
             SLOTS,
             RESERVE,
@@ -779,10 +795,98 @@ mod tests {
                 connections: Semaphore::new(slots),
                 order: Mutex::new(Vec::new()),
                 active: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
             },
             slots,
             reserve,
         ))
+    }
+
+    /// A client with far more connections than the wrapper's `slots`, so any
+    /// over-admission shows in `peak` instead of queueing at the client.
+    fn wide_stat_source(slots: usize, reserve: usize) -> Arc<PriorityArticleSource<Stat>> {
+        Arc::new(PriorityArticleSource::with_reserve(
+            Stat {
+                connections: Semaphore::new(1000),
+                order: Mutex::new(Vec::new()),
+                active: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            },
+            slots,
+            reserve,
+        ))
+    }
+
+    fn stat_tasks(
+        source: &Arc<PriorityArticleSource<Stat>>,
+        class: FetchClass,
+        prefix: &str,
+        count: usize,
+    ) -> Vec<tokio::task::JoinHandle<Presence>> {
+        (0..count)
+            .map(|n| {
+                let source = source.clone();
+                let id = id(&format!("{prefix}{n}"));
+                tokio::spawn(
+                    async move { with_class(class, async { source.exists(&id).await }).await },
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn readahead_gets_every_unreserved_slot_when_no_intake_is_queued() {
+        let source = wide_stat_source(10, 2);
+        let urgent = {
+            let source = source.clone();
+            tokio::spawn(async move { source.exists(&id("u")).await })
+        };
+        let ra = stat_tasks(&source, FetchClass::Readahead, "r", 40);
+        tokio::time::sleep(ARTICLE / 2).await;
+        // One urgent in flight: read-ahead is capped at slots - reserve
+        // (10 - 2 = 8), with no intake holding any back.
+        let active = source.inner().active.load(Ordering::SeqCst);
+        assert_eq!(active, 8 + 1, "8 read-ahead + the urgent one");
+        urgent.await.unwrap();
+        for task in ra {
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn intake_alone_never_exceeds_the_cap_or_the_urgent_reserve() {
+        let source = wide_stat_source(10, 2);
+        let intake = stat_tasks(&source, FetchClass::Intake, "i", 60);
+        for task in intake {
+            task.await.unwrap();
+        }
+        let peak = source.inner().peak.load(Ordering::SeqCst);
+        assert!(peak <= 8, "intake peaked at {peak}, cap is 8");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn intake_with_readahead_never_exceeds_the_cap_or_the_urgent_reserve() {
+        let source = wide_stat_source(10, 2);
+        let ra = stat_tasks(&source, FetchClass::Readahead, "r", 60);
+        tokio::task::yield_now().await;
+        let intake = stat_tasks(&source, FetchClass::Intake, "i", 60);
+        for task in intake.into_iter().chain(ra) {
+            task.await.unwrap();
+        }
+        let peak = source.inner().peak.load(Ordering::SeqCst);
+        assert!(peak <= 10, "peaked at {peak}, slots are 10");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_slot_never_runs_two() {
+        let source = wide_stat_source(1, 2);
+        let ra = stat_tasks(&source, FetchClass::Readahead, "r", 10);
+        tokio::task::yield_now().await;
+        let intake = stat_tasks(&source, FetchClass::Intake, "i", 10);
+        for task in intake.into_iter().chain(ra) {
+            task.await.unwrap();
+        }
+        assert_eq!(source.inner().peak.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]
