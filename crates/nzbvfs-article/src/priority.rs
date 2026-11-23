@@ -6,7 +6,13 @@
 //! speculative read-ahead. [`PriorityArticleSource`] wraps any
 //! [`ArticleSource`] and decides what reaches the client:
 //!
-//! * **Background.** Below read-ahead sits [`FetchClass::Background`] (the
+//! * **Intake.** [`FetchClass::Intake`] (intake completeness STATs, which a
+//!   Sonarr/Radarr job waits on) sits between read-ahead and background. It
+//!   keeps a guaranteed minimum share of the slots (a quarter, at least one)
+//!   even while read-ahead is queued, because read-ahead is then held back to
+//!   leave that share free; and it runs ahead of background in any idle slot.
+//!   It never takes the urgent reserve.
+//! * **Background.** Below intake sits [`FetchClass::Background`] (the
 //!   auditor, backfill and intake STATs). Background work is admitted only
 //!   while no read-ahead is queued, and only into slots outside the urgent
 //!   reserve, so it can never delay playback or read-ahead.
@@ -43,6 +49,9 @@ pub enum FetchClass {
     Urgent,
     /// Speculative: nobody is waiting yet.
     Readahead,
+    /// User-facing intake checks: a minimum share of slots even while
+    /// read-ahead is queued, and ahead of [`FetchClass::Background`].
+    Intake,
     /// Housekeeping that nobody waits on: runs only in slots that urgent and
     /// read-ahead work leave idle, and never in the urgent reserve.
     Background,
@@ -75,6 +84,8 @@ pub struct PriorityStats {
     pub urgent_dispatched: u64,
     /// Background requests handed to the client.
     pub background_dispatched: u64,
+    /// Intake requests handed to the client.
+    pub intake_dispatched: u64,
 }
 
 // An entry's place in the wrapper.
@@ -84,13 +95,15 @@ const PROMOTED: u8 = 2; // was queued, a reader now waits on it
 const DIRECT: u8 = 3; // urgent from the start
 const BG_QUEUED: u8 = 4; // background, waiting for an idle slot
 const BG_ADMITTED: u8 = 5; // background, handed to the client
+const IN_QUEUED: u8 = 6; // intake, waiting for a slot
+const IN_ADMITTED: u8 = 7; // intake, handed to the client
 
 fn queued(phase: u8) -> bool {
-    phase == QUEUED || phase == BG_QUEUED
+    phase == QUEUED || phase == BG_QUEUED || phase == IN_QUEUED
 }
 
 fn admitted_non_urgent(phase: u8) -> bool {
-    phase == ADMITTED || phase == BG_ADMITTED
+    phase == ADMITTED || phase == BG_ADMITTED || phase == IN_ADMITTED
 }
 
 struct Entry {
@@ -110,8 +123,10 @@ struct State {
     readahead_inflight: usize,
     urgent_inflight: usize,
     background_inflight: usize,
+    intake_inflight: usize,
     queue: VecDeque<Arc<Entry>>,
     bg_queue: VecDeque<Arc<Entry>>,
+    intake_queue: VecDeque<Arc<Entry>>,
     flights: HashMap<MessageId, Arc<Flight>>,
 }
 
@@ -124,6 +139,7 @@ struct Shared {
     readahead_dispatched: AtomicU64,
     urgent_dispatched: AtomicU64,
     background_dispatched: AtomicU64,
+    intake_dispatched: AtomicU64,
 }
 
 impl Shared {
@@ -144,7 +160,13 @@ impl Shared {
     /// first, then background into slots that remain.
     fn pump(&self, state: &mut State) {
         let cap = self.cap(state);
-        while state.readahead_inflight + state.background_inflight < cap {
+        // Intake's guaranteed share: while intake work exists, read-ahead
+        // leaves that many slots to it, so a saturated read-ahead queue
+        // cannot starve intake.
+        let intake_min = (self.slots / 4).max(1);
+        let intake_held = intake_min.min(state.intake_inflight + state.intake_queue.len());
+        let readahead_cap = cap.saturating_sub(intake_held).max(1);
+        while state.readahead_inflight + state.background_inflight < readahead_cap {
             let Some(entry) = state.queue.pop_front() else {
                 break;
             };
@@ -152,11 +174,35 @@ impl Shared {
             state.readahead_inflight += 1;
             entry.wake.notify_one();
         }
-        // Background never runs while read-ahead waits, and never takes the
-        // urgent reserve, whether or not an urgent request is in flight.
+        // Intake: its guaranteed share regardless of read-ahead, then any
+        // idle slot outside the urgent reserve once read-ahead has drained.
         let bg_cap = self.slots.saturating_sub(self.reserve).max(1);
+        while !state.intake_queue.is_empty()
+            && (state.intake_inflight < intake_min
+                || (state.queue.is_empty()
+                    && state.urgent_inflight
+                        + state.readahead_inflight
+                        + state.intake_inflight
+                        + state.background_inflight
+                        < bg_cap))
+        {
+            let Some(entry) = state.intake_queue.pop_front() else {
+                break;
+            };
+            entry.phase.store(IN_ADMITTED, Ordering::SeqCst);
+            state.intake_inflight += 1;
+            entry.wake.notify_one();
+        }
+        // Background never runs while read-ahead or intake waits, and never
+        // takes the urgent reserve, whether or not an urgent request is in
+        // flight.
         while state.queue.is_empty()
-            && state.urgent_inflight + state.readahead_inflight + state.background_inflight < bg_cap
+            && state.intake_queue.is_empty()
+            && state.urgent_inflight
+                + state.readahead_inflight
+                + state.intake_inflight
+                + state.background_inflight
+                < bg_cap
         {
             let Some(entry) = state.bg_queue.pop_front() else {
                 break;
@@ -191,7 +237,14 @@ impl Drop for Leader {
                 self.shared.cancellations.fetch_add(1, Ordering::Relaxed);
                 crate::telemetry::global().priority_cancellation();
             }
+            IN_QUEUED => {
+                let seq = self.flight.entry.seq;
+                state.intake_queue.retain(|entry| entry.seq != seq);
+                self.shared.cancellations.fetch_add(1, Ordering::Relaxed);
+                crate::telemetry::global().priority_cancellation();
+            }
             ADMITTED => state.readahead_inflight -= 1,
+            IN_ADMITTED => state.intake_inflight -= 1,
             BG_ADMITTED => state.background_inflight -= 1,
             _ => state.urgent_inflight -= 1,
         }
@@ -233,6 +286,7 @@ impl<S> PriorityArticleSource<S> {
                 readahead_dispatched: AtomicU64::new(0),
                 urgent_dispatched: AtomicU64::new(0),
                 background_dispatched: AtomicU64::new(0),
+                intake_dispatched: AtomicU64::new(0),
             }),
         }
     }
@@ -248,6 +302,7 @@ impl<S> PriorityArticleSource<S> {
             readahead_dispatched: self.shared.readahead_dispatched.load(Ordering::Relaxed),
             urgent_dispatched: self.shared.urgent_dispatched.load(Ordering::Relaxed),
             background_dispatched: self.shared.background_dispatched.load(Ordering::Relaxed),
+            intake_dispatched: self.shared.intake_dispatched.load(Ordering::Relaxed),
         }
     }
 }
@@ -263,7 +318,7 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
         let mut state = shared.lock();
         if let Some(flight) = state.flights.get(id).cloned() {
             if class == FetchClass::Urgent
-                && [QUEUED, BG_QUEUED].into_iter().any(|from| {
+                && [QUEUED, BG_QUEUED, IN_QUEUED].into_iter().any(|from| {
                     flight
                         .entry
                         .phase
@@ -274,6 +329,7 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
                 let seq = flight.entry.seq;
                 state.queue.retain(|entry| entry.seq != seq);
                 state.bg_queue.retain(|entry| entry.seq != seq);
+                state.intake_queue.retain(|entry| entry.seq != seq);
                 state.urgent_inflight += 1;
                 shared.promotions.fetch_add(1, Ordering::Relaxed);
                 crate::telemetry::global().priority_promotion();
@@ -287,6 +343,7 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
             FetchClass::Urgent => DIRECT,
             FetchClass::Readahead => QUEUED,
             FetchClass::Background => BG_QUEUED,
+            FetchClass::Intake => IN_QUEUED,
         };
         let entry = Arc::new(Entry {
             seq,
@@ -309,6 +366,10 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
                 state.bg_queue.push_back(entry);
                 shared.pump(&mut state);
             }
+            FetchClass::Intake => {
+                state.intake_queue.push_back(entry);
+                shared.pump(&mut state);
+            }
         }
         Role::Lead(Leader {
             shared: shared.clone(),
@@ -329,6 +390,7 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
             FetchClass::Urgent => DIRECT,
             FetchClass::Readahead => QUEUED,
             FetchClass::Background => BG_QUEUED,
+            FetchClass::Intake => IN_QUEUED,
         };
         let entry = Arc::new(Entry {
             seq,
@@ -350,6 +412,10 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
                 state.bg_queue.push_back(entry);
                 shared.pump(&mut state);
             }
+            FetchClass::Intake => {
+                state.intake_queue.push_back(entry);
+                shared.pump(&mut state);
+            }
         }
         Leader {
             shared: shared.clone(),
@@ -362,6 +428,7 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
         match phase {
             ADMITTED => &self.shared.readahead_dispatched,
             BG_ADMITTED => &self.shared.background_dispatched,
+            IN_ADMITTED => &self.shared.intake_dispatched,
             _ => &self.shared.urgent_dispatched,
         }
     }
@@ -771,6 +838,94 @@ mod tests {
                 assert!(
                     position > last_readahead,
                     "{name} ran at {position} before the last read-ahead at {last_readahead}: {order:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn intake_progresses_while_readahead_is_continuously_queued() {
+        const SLOTS: usize = 8;
+        let source = stat_source(SLOTS, 2);
+        // Far more read-ahead than the pool can drain, queued first.
+        let ra: Vec<_> = (0..80)
+            .map(|n| {
+                let source = source.clone();
+                tokio::spawn(async move {
+                    with_class(FetchClass::Readahead, async {
+                        source.exists(&id(&format!("r{n}"))).await
+                    })
+                    .await
+                })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        let intake: Vec<_> = (0..6)
+            .map(|n| {
+                let source = source.clone();
+                tokio::spawn(async move {
+                    with_class(FetchClass::Intake, async {
+                        source.exists(&id(&format!("i{n}"))).await
+                    })
+                    .await
+                })
+            })
+            .collect();
+        for task in intake {
+            assert!(matches!(task.await.unwrap(), Presence::Present));
+        }
+        // Every intake STAT finished while read-ahead was still queued.
+        let order = source.inner().order.lock().unwrap().clone();
+        let readahead_started = order
+            .iter()
+            .filter(|n| n.trim_start_matches('<').starts_with('r'))
+            .count();
+        assert!(
+            readahead_started < 80,
+            "intake only ran after read-ahead drained: {order:?}"
+        );
+        for task in ra {
+            task.await.unwrap();
+        }
+        assert_eq!(source.stats().intake_dispatched, 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn intake_runs_before_background_in_idle_slots() {
+        let source = stat_source(4, 1);
+        let bg: Vec<_> = (0..12)
+            .map(|n| background(&source, &format!("b{n}")))
+            .collect();
+        tokio::task::yield_now().await;
+        let intake: Vec<_> = (0..6)
+            .map(|n| {
+                let source = source.clone();
+                tokio::spawn(async move {
+                    with_class(FetchClass::Intake, async {
+                        source.exists(&id(&format!("i{n}"))).await
+                    })
+                    .await
+                })
+            })
+            .collect();
+        for task in intake.into_iter().chain(bg) {
+            task.await.unwrap();
+        }
+        let order = source.inner().order.lock().unwrap().clone();
+        let last_intake = order
+            .iter()
+            .rposition(|n| n.trim_start_matches('<').starts_with('i'))
+            .unwrap();
+        let first_queued_bg = order
+            .iter()
+            .position(|n| n.trim_start_matches('<').starts_with('b'))
+            .unwrap();
+        // Background that began after intake queued waits for intake to drain.
+        for (position, name) in order.iter().enumerate() {
+            if name.trim_start_matches('<').starts_with('b') && position > first_queued_bg + 3 {
+                assert!(
+                    position > last_intake,
+                    "{name} before intake drained: {order:?}"
                 );
             }
         }

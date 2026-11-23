@@ -159,8 +159,8 @@ pub fn articles_checked() -> u64 {
     ARTICLES_STATTED.load(Ordering::Relaxed)
 }
 
-async fn stat<S: ByteSource>(source: &S, id: &MessageId) -> Presence {
-    let presence = with_class(FetchClass::Background, source.exists(id)).await;
+async fn stat<S: ByteSource>(source: &S, id: &MessageId, class: FetchClass) -> Presence {
+    let presence = with_class(class, source.exists(id)).await;
     ARTICLES_STATTED.fetch_add(1, Ordering::Relaxed);
     presence
 }
@@ -221,6 +221,7 @@ async fn stat_budgeted<S: ByteSource>(
     source: &S,
     id: &MessageId,
     budget: Option<&Semaphore>,
+    class: FetchClass,
 ) -> Presence {
     // The permit is held across the STAT, so every release sharing the budget
     // draws on one in-flight limit.
@@ -228,7 +229,7 @@ async fn stat_budgeted<S: ByteSource>(
         Some(budget) => budget.acquire().await.ok(),
         None => None,
     };
-    stat(source, id).await
+    stat(source, id, class).await
 }
 
 async fn stat_all<S: ByteSource>(
@@ -236,20 +237,29 @@ async fn stat_all<S: ByteSource>(
     ids: &[&MessageId],
     window: usize,
     budget: Option<&Semaphore>,
+    class: FetchClass,
+    progress: Option<&Progress<'_>>,
 ) -> Vec<Presence> {
     let window = window.max(1);
+    let total = ids.len();
     let mut in_flight = FuturesOrdered::new();
     let mut answers = Vec::with_capacity(ids.len());
     for id in ids {
-        in_flight.push_back(stat_budgeted(source, id, budget));
+        in_flight.push_back(stat_budgeted(source, id, budget, class));
         if in_flight.len() >= window
             && let Some(answer) = in_flight.next().await
         {
             answers.push(answer);
+            if let Some(progress) = progress {
+                progress(answers.len(), total);
+            }
         }
     }
     while let Some(answer) = in_flight.next().await {
         answers.push(answer);
+        if let Some(progress) = progress {
+            progress(answers.len(), total);
+        }
     }
     answers
 }
@@ -285,14 +295,39 @@ fn tally(work: &[&Work], answers: &[Presence], layout: &Layout) -> Report {
 }
 
 /// STAT every data and recovery article of the release with up to
-/// `concurrency` in flight, at the background class so playback is never
-/// queued behind it, and return the verdict.
+/// `concurrency` in flight, at the intake class (a guaranteed share of the
+/// slots, never the urgent reserve), and return the verdict.
 pub async fn check_release<S: ByteSource>(
     source: &S,
     layout: &Layout,
     concurrency: usize,
 ) -> Report {
-    check_release_mode(source, layout, concurrency, Mode::Full).await
+    check_release_intake(source, layout, concurrency, None).await
+}
+
+/// Called after each answered STAT with (articles checked, articles in the
+/// pass). The caller decides how often to act on it.
+pub type Progress<'a> = dyn Fn(usize, usize) + Send + Sync + 'a;
+
+/// The intake check: every article at [`FetchClass::Intake`], so a job a
+/// client is waiting on keeps a guaranteed share of the connections even
+/// while read-ahead is queued (WI-4521). `progress` reports each answer.
+pub async fn check_release_intake<S: ByteSource>(
+    source: &S,
+    layout: &Layout,
+    concurrency: usize,
+    progress: Option<&Progress<'_>>,
+) -> Report {
+    run_check(
+        source,
+        layout,
+        concurrency,
+        Mode::Full,
+        None,
+        FetchClass::Intake,
+        progress,
+    )
+    .await
 }
 
 /// [`check_release`] with a choice of [`Mode`]. A sampled check that finds
@@ -317,6 +352,27 @@ pub async fn check_release_budgeted<S: ByteSource>(
     mode: Mode,
     budget: Option<&Semaphore>,
 ) -> Report {
+    run_check(
+        source,
+        layout,
+        concurrency,
+        mode,
+        budget,
+        FetchClass::Background,
+        None,
+    )
+    .await
+}
+
+async fn run_check<S: ByteSource>(
+    source: &S,
+    layout: &Layout,
+    concurrency: usize,
+    mode: Mode,
+    budget: Option<&Semaphore>,
+    class: FetchClass,
+    progress: Option<&Progress<'_>>,
+) -> Report {
     let stride = match mode {
         Mode::Sampled { stride } => stride,
         Mode::Full => 1,
@@ -325,7 +381,7 @@ pub async fn check_release_budgeted<S: ByteSource>(
     if matches!(mode, Mode::Sampled { .. }) && layout.parity.is_some() {
         let picked: Vec<&Work> = work.iter().filter(|(_, m)| *m).map(|(w, _)| w).collect();
         let ids: Vec<&MessageId> = picked.iter().map(|w| &w.0).collect();
-        let answers = stat_all(source, &ids, concurrency, budget).await;
+        let answers = stat_all(source, &ids, concurrency, budget, class, progress).await;
         let mut report = tally(&picked, &answers, layout);
         if report.counts.data_missing == 0 {
             report.sampled = true;
@@ -334,6 +390,6 @@ pub async fn check_release_budgeted<S: ByteSource>(
     }
     let all: Vec<&Work> = work.iter().map(|(w, _)| w).collect();
     let ids: Vec<&MessageId> = all.iter().map(|w| &w.0).collect();
-    let answers = stat_all(source, &ids, concurrency, budget).await;
+    let answers = stat_all(source, &ids, concurrency, budget, class, progress).await;
     tally(&all, &answers, layout)
 }

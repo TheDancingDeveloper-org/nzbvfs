@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nzbvfs_catalog::{Catalog, Member, NewMember, State};
 use nzbvfs_engine::audit::{self, AuditStore, HealthState};
@@ -144,7 +144,34 @@ struct Counters {
     opens: AtomicU64,
     failures: AtomicU64,
     bytes_served: AtomicU64,
+    /// Jobs in `run_open` now: opening, or STAT-checking their articles.
+    intake_active: AtomicU64,
+    /// Jobs known to the service that have not started yet (a resume waiting
+    /// for one of its bounded slots).
+    intake_queue: AtomicU64,
 }
+
+/// Holds one `intake_active` count for the life of an intake run.
+struct ActiveIntake<'a>(&'a AtomicU64);
+
+impl<'a> ActiveIntake<'a> {
+    fn new(gauge: &'a AtomicU64) -> Self {
+        gauge.fetch_add(1, Ordering::Relaxed);
+        ActiveIntake(gauge)
+    }
+}
+
+impl Drop for ActiveIntake<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// How often an intake job logs its progress while it STATs.
+const INTAKE_PROGRESS_EVERY: Duration = Duration::from_secs(30);
+
+/// How many resumed jobs run at once after a restart.
+pub const RESUME_CONCURRENCY: usize = 4;
 
 /// How long `/health` waits for the mount stat before it calls the mount
 /// unhealthy. A live mount answers in microseconds.
@@ -259,6 +286,8 @@ impl<S: ByteSource + 'static> SabService<S> {
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+        // GitHub #54: jobs left pending by the last process get a task again.
+        self.resume_pending(RESUME_CONCURRENCY);
         http::serve(listener, self).await
     }
 
@@ -851,6 +880,7 @@ impl<S: ByteSource + 'static> SabService<S> {
         category: String,
     ) {
         self.inner.counters.opens.fetch_add(1, Ordering::Relaxed);
+        let _active = ActiveIntake::new(&self.inner.counters.intake_active);
         let nzb = match Nzb::parse_bytes(&nzb_bytes) {
             Ok(nzb) => nzb,
             Err(error) => {
@@ -902,10 +932,22 @@ impl<S: ByteSource + 'static> SabService<S> {
                 // The job stays pending (Downloading in the queue) while every
                 // article is STATed, so Sonarr waits for the verdict.
                 let concurrency = self.inner.intake_concurrency.get().copied().unwrap_or(4);
-                let report = completeness::check_release(
+                let last_log = Mutex::new(Instant::now());
+                let progress = |done: usize, total: usize| {
+                    let mut last = last_log.lock().unwrap_or_else(|e| e.into_inner());
+                    if last.elapsed() >= INTAKE_PROGRESS_EVERY {
+                        *last = Instant::now();
+                        log::info!(
+                            "nzbvfs: intake progress title_id={row_id} release={release_name} \
+                             checked={done}/{total}"
+                        );
+                    }
+                };
+                let report = completeness::check_release_intake(
                     self.inner.engine.source().as_ref(),
                     &layout,
                     concurrency,
+                    Some(&progress),
                 )
                 .await;
                 let (verdict_name, missing, recoverable) = match &report.verdict {
@@ -951,6 +993,68 @@ impl<S: ByteSource + 'static> SabService<S> {
             }
             Err(error) => self.finish_failed(row_id, &error.to_string()),
         }
+    }
+
+    /// Re-drive every job still pending in the catalogue (GitHub #54): a job
+    /// that was in flight when the process stopped has its NZB stored but no
+    /// task. Call once after construction and before serving. At most
+    /// `concurrency` jobs run at once, oldest first; the rest wait in the
+    /// `nzbvfs_intake_queue_length` gauge. Returns how many jobs it found.
+    pub fn resume_pending(&self, concurrency: usize) -> usize {
+        let rows = match self.inner.catalog.members_with_nzo() {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::error!("nzbvfs: resume: cannot list pending jobs: {error}");
+                return 0;
+            }
+        };
+        let jobs: Vec<_> = rows
+            .into_iter()
+            .filter(|row| row.state == State::Pending)
+            .filter_map(|row| {
+                let nzo_id = row.sab_nzo_id.clone()?;
+                let release_dir = parent_of(&row.path)?.to_string();
+                let category = row
+                    .category
+                    .clone()
+                    .unwrap_or_else(|| self.inner.config.default_category().name);
+                Some((nzo_id, row.nzb_blob, row.id, release_dir, category))
+            })
+            .collect();
+        let found = jobs.len();
+        if found == 0 {
+            return 0;
+        }
+        log::info!("nzbvfs: resume: re-driving {found} pending intake job(s)");
+        self.inner
+            .counters
+            .intake_queue
+            .fetch_add(found as u64, Ordering::Relaxed);
+        let service = self.clone();
+        let handle = tokio::runtime::Handle::current();
+        let width = concurrency.max(1);
+        tokio::task::spawn_blocking(move || {
+            use futures_util::StreamExt;
+            handle.block_on(
+                futures_util::stream::iter(jobs)
+                    .map(|(nzo_id, nzb_bytes, row_id, release_dir, category)| {
+                        let service = service.clone();
+                        async move {
+                            service
+                                .inner
+                                .counters
+                                .intake_queue
+                                .fetch_sub(1, Ordering::Relaxed);
+                            service
+                                .run_open(nzo_id, nzb_bytes, row_id, release_dir, category)
+                                .await;
+                        }
+                    })
+                    .buffer_unordered(width)
+                    .for_each(|()| async {}),
+            );
+        });
+        found
     }
 
     fn publish(
@@ -1297,6 +1401,12 @@ impl<S: ByteSource + 'static> SabService<S> {
              # HELP nzbvfs_sab_opens_total Background release opens started.\n\
              # TYPE nzbvfs_sab_opens_total counter\n\
              nzbvfs_sab_opens_total {}\n\
+             # HELP nzbvfs_intake_jobs_active Intake jobs opening or STAT-checking now.\n\
+             # TYPE nzbvfs_intake_jobs_active gauge\n\
+             nzbvfs_intake_jobs_active {}\n\
+             # HELP nzbvfs_intake_queue_length Intake jobs waiting for a slot to start.\n\
+             # TYPE nzbvfs_intake_queue_length gauge\n\
+             nzbvfs_intake_queue_length {}\n\
              # HELP nzbvfs_sab_failures_total Release opens that failed.\n\
              # TYPE nzbvfs_sab_failures_total counter\n\
              nzbvfs_sab_failures_total {}\n\
@@ -1329,6 +1439,8 @@ impl<S: ByteSource + 'static> SabService<S> {
              nzbvfs_repair_too_large_total {}\n",
             counters.requests.load(Ordering::Relaxed),
             counters.opens.load(Ordering::Relaxed),
+            counters.intake_active.load(Ordering::Relaxed),
+            counters.intake_queue.load(Ordering::Relaxed),
             counters.failures.load(Ordering::Relaxed),
             counters.bytes_served.load(Ordering::Relaxed),
             repair.attempts,
@@ -1640,6 +1752,13 @@ fn parent_path(path: &str) -> Option<String> {
     } else {
         Some(path[..index].to_string())
     }
+}
+
+/// The directory part of a catalogue path.
+fn parent_of(path: &str) -> Option<&str> {
+    path.rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .filter(|parent| !parent.is_empty())
 }
 
 fn name_of(path: &str) -> Option<&str> {
