@@ -105,6 +105,9 @@ pub enum RepairFailure {
     Busy,
     /// The parity arithmetic or the input fetch failed.
     Repair(String),
+    /// The recovered bytes did not match the PAR2 checksums, or the set has
+    /// nothing to check them against. They are never served.
+    Unverified(String),
 }
 
 impl std::fmt::Display for RepairFailure {
@@ -116,6 +119,9 @@ impl std::fmt::Display for RepairFailure {
             RepairFailure::TooLarge => write!(f, "the recovery set needs more memory than allowed"),
             RepairFailure::Busy => write!(f, "another repair is running for this title"),
             RepairFailure::Repair(detail) => write!(f, "repair failed: {detail}"),
+            RepairFailure::Unverified(detail) => {
+                write!(f, "recovered data failed verification: {detail}")
+            }
         }
     }
 }
@@ -670,6 +676,24 @@ impl<S: ByteSource> RepairSession<S> {
             &wanted,
         )
         .map_err(|error| RepairFailure::Repair(error.to_string()))?;
+        let missing_in_file = (0..plan.slices)
+            .filter(|local| {
+                let start = local * block_size_u64;
+                !covers(
+                    &plan.name,
+                    start,
+                    start.saturating_add(block_size_u64),
+                    plan.size,
+                )
+            })
+            .count();
+        self.verify_recovered(
+            plan,
+            &repaired,
+            source_bytes.get(&plan.name),
+            missing_in_file,
+        )
+        .await?;
         // Fill the gap from the reconstructed slices.
         let mut gap = vec![0u8; usize::try_from(end - begin).map_err(|_| RepairFailure::TooLarge)?];
         for (global, data) in &repaired {
@@ -697,7 +721,8 @@ impl<S: ByteSource> RepairSession<S> {
             begin,
             end,
             data: Bytes::from(gap),
-            crc_ok: None,
+            // Verified against the PAR2 checksums above; never reached otherwise.
+            crc_ok: Some(true),
             meta: YencMeta::default(),
         };
         self.sink.store(&id, &decoded);
@@ -705,6 +730,99 @@ impl<S: ByteSource> RepairSession<S> {
             decoded,
             blocks: wanted.len(),
         })
+    }
+
+    /// Check the reconstructed slices against what the PAR2 set recorded for
+    /// the file, before any byte is served. Per-slice MD5 and CRC-32 (IFSC)
+    /// when the set has them; otherwise the whole file's MD5 and 16 KiB hash,
+    /// which needs every other slice of the file to be present. Anything else
+    /// fails closed.
+    async fn verify_recovered(
+        &self,
+        plan: &ParityFileLayout,
+        repaired: &[(usize, Vec<u8>)],
+        file_bytes: Option<&Vec<u8>>,
+        missing_in_file: usize,
+    ) -> Result<(), RepairFailure> {
+        let bytes = fetch_volume(self.source.as_ref(), &self.layout.index, INDEX_SCAN_CAP)
+            .await
+            .map_err(|error| {
+                RepairFailure::Unverified(format!("PAR2 index unreadable: {error}"))
+            })?;
+        let inspection = parity::inspect(&bytes);
+        let desc = inspection
+            .files
+            .iter()
+            .find(|file| {
+                file.set_id == self.layout.set_id
+                    && file.name == plan.name
+                    && file.length == plan.size
+                    && (plan.md5_16k == [0u8; 16] || file.md5_16k == plan.md5_16k)
+            })
+            .ok_or_else(|| {
+                RepairFailure::Unverified("the PAR2 index no longer describes this file".into())
+            })?;
+        let slices = usize::try_from(plan.slices).unwrap_or(usize::MAX);
+        let ifsc = inspection.ifsc.iter().find(|ifsc| {
+            ifsc.set_id == self.layout.set_id
+                && ifsc.file_id == desc.file_id
+                && ifsc.slices.len() == slices
+        });
+        if let Some(ifsc) = ifsc {
+            for (global, data) in repaired {
+                let local = u64::try_from(*global)
+                    .ok()
+                    .and_then(|global| global.checked_sub(plan.first_slice))
+                    .and_then(|local| usize::try_from(local).ok())
+                    .ok_or_else(|| {
+                        RepairFailure::Unverified("recovered slice outside the file".into())
+                    })?;
+                let (md5, crc) = ifsc.slices.get(local).copied().ok_or_else(|| {
+                    RepairFailure::Unverified("recovered slice outside the file".into())
+                })?;
+                let (got_crc, got_md5) = par_rs::hasher::slice_checksums(data);
+                if got_crc != crc || got_md5 != md5 {
+                    return Err(RepairFailure::Unverified(format!(
+                        "slice {local} of {:?} does not match its PAR2 checksum",
+                        plan.name
+                    )));
+                }
+            }
+            return Ok(());
+        }
+        // No usable IFSC: assemble the whole file and compare its MD5s. Every
+        // slice must be either read or recovered, or there is nothing to hash.
+        let file_bytes = file_bytes
+            .ok_or_else(|| RepairFailure::Unverified("no source bytes for the file".into()))?;
+        let mut whole = file_bytes.clone();
+        let block = usize::try_from(self.layout.block_size).map_err(|_| RepairFailure::TooLarge)?;
+        for (global, data) in repaired {
+            let local = usize::try_from(*global as u64 - plan.first_slice).unwrap_or(usize::MAX);
+            let start = local.saturating_mul(block);
+            let stop = start.saturating_add(block).min(whole.len());
+            let Some(room) = whole.get_mut(start..stop) else {
+                return Err(RepairFailure::Unverified(
+                    "recovered slice outside the file".into(),
+                ));
+            };
+            let count = room.len();
+            room.copy_from_slice(&data[..count]);
+        }
+        // Any slice still missing makes the whole-file hash meaningless.
+        if missing_in_file > repaired.len() {
+            return Err(RepairFailure::Unverified(
+                "the set has no per-slice checksums and other parts of the file are missing".into(),
+            ));
+        }
+        if par_rs::hasher::md5_16k(&whole) != desc.md5_16k
+            || par_rs::hasher::md5(&whole) != desc.md5
+        {
+            return Err(RepairFailure::Unverified(format!(
+                "{:?} does not match its PAR2 file hash",
+                plan.name
+            )));
+        }
+        Ok(())
     }
 
     async fn recovery_slices(&self, need: usize) -> Result<Vec<(u32, Vec<u8>)>, RepairFailure> {
@@ -777,25 +895,53 @@ impl<S: ByteSource> RepairSession<S> {
                     .position(|file| base_name(&file.name) == base_name(&descriptor.name))
             })
             .collect();
+        // Counted once, after the name pass: how many unresolved descriptors
+        // share each length. A length is only evidence of identity when no
+        // other descriptor could claim the same PAR2 file.
+        let unresolved_lengths: Vec<u64> = (0..self.descriptors.len())
+            .filter(|&index| resolved[index].is_none())
+            .map(|index| self.descriptors[index].length)
+            .collect();
         for index in 0..self.descriptors.len() {
             if resolved[index].is_some() {
                 continue;
             }
             let descriptor = &self.descriptors[index];
-            let candidates: Vec<usize> = files
+            let length = descriptor.length;
+            let par2_with_length: Vec<usize> = files
                 .iter()
                 .enumerate()
-                .filter(|(position, file)| {
-                    file.size == descriptor.length && !resolved.contains(&Some(*position))
-                })
+                .filter(|(_, file)| file.size == length)
                 .map(|(position, _)| position)
                 .collect();
-            resolved[index] = match candidates.as_slice() {
-                [] => None,
-                [only] => Some(*only),
-                several => {
+            let descriptors_with_length = unresolved_lengths
+                .iter()
+                .filter(|&&other| other == length)
+                .count();
+            let by_length = match par2_with_length.as_slice() {
+                [only] if descriptors_with_length == 1 && !resolved.contains(&Some(*only)) => {
+                    Some(*only)
+                }
+                _ => None,
+            };
+            let matched = if by_length.is_some() {
+                by_length
+            } else {
+                // Ambiguous or colliding lengths: only the 16 KiB hash can
+                // decide, and an all-zero stored hash means "unknown".
+                let candidates: Vec<usize> = par2_with_length
+                    .iter()
+                    .copied()
+                    .filter(|position| {
+                        !resolved.contains(&Some(*position))
+                            && files[*position].md5_16k != [0u8; 16]
+                    })
+                    .collect();
+                if candidates.is_empty() {
+                    None
+                } else {
                     let head = self.head_hash(descriptor).await;
-                    let mut matching = several
+                    let mut matching = candidates
                         .iter()
                         .copied()
                         .filter(|&position| Some(files[position].md5_16k) == head);
@@ -805,12 +951,18 @@ impl<S: ByteSource> RepairSession<S> {
                     }
                 }
             };
-            if resolved[index].is_some() {
+            resolved[index] = matched;
+            if matched.is_some() {
                 log::debug!(
-                    "nzbvfs: repair release={} volume={} matched to PAR2 file {:?} by length and hash",
+                    "nzbvfs: repair release={} volume={} matched to PAR2 file {:?} by {}",
                     self.release,
                     descriptor.name,
-                    resolved[index].and_then(|i| files.get(i)).map(|f| &f.name)
+                    matched.and_then(|i| files.get(i)).map(|f| &f.name),
+                    if by_length.is_some() {
+                        "unique length"
+                    } else {
+                        "length and hash"
+                    }
                 );
             }
         }
@@ -951,5 +1103,156 @@ impl From<RepairFailure> for OpenError {
         OpenError::InvalidLayout {
             detail: failure.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+    use crate::layout::VolumeLayout;
+
+    /// Serves each posted blob as one article, keyed by its message-id.
+    struct Blobs(HashMap<String, Vec<u8>>);
+
+    impl ByteSource for Blobs {
+        async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            let data = self
+                .0
+                .get(id.as_str())
+                .cloned()
+                .ok_or_else(|| ArticleError::Missing { tried: Vec::new() })?;
+            Ok(Decoded {
+                begin: 0,
+                end: data.len() as u64,
+                data: Bytes::from(data),
+                crc_ok: Some(true),
+                meta: YencMeta::default(),
+            })
+        }
+    }
+
+    fn blob(seed: u8, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|n| (n as u8).wrapping_mul(seed).wrapping_add(seed ^ 0x5a))
+            .collect()
+    }
+
+    fn par2_file(name: &str, data: &[u8], hash: bool) -> ParityFileLayout {
+        ParityFileLayout {
+            name: name.into(),
+            size: data.len() as u64,
+            first_slice: 0,
+            slices: 1,
+            md5_16k: if hash {
+                par_rs::hasher::md5_16k(data)
+            } else {
+                [0u8; 16]
+            },
+        }
+    }
+
+    /// A session over `par2` files and the NZB volumes `nzb` (name, bytes).
+    fn session(par2: Vec<ParityFileLayout>, nzb: &[(&str, Vec<u8>)]) -> RepairSession<Blobs> {
+        let mut blobs = HashMap::new();
+        let mut descriptors = Vec::new();
+        for (index, (name, data)) in nzb.iter().enumerate() {
+            let id = format!("<vol{index}@test>");
+            blobs.insert(id.clone(), data.clone());
+            descriptors.push(VolumeDescriptor {
+                name: (*name).into(),
+                length: data.len() as u64,
+                segments: vec![SegmentRef {
+                    message_id: id,
+                    number: 1,
+                    encoded_bytes: data.len() as u64,
+                }],
+            });
+        }
+        let empty = VolumeLayout {
+            name: "set.par2".into(),
+            length: 0,
+            segments: Vec::new(),
+        };
+        RepairSession {
+            source: Arc::new(Blobs(blobs)),
+            layout: ParityLayout {
+                set_id: [1; 16],
+                block_size: 4096,
+                usable_recovery: 1,
+                index: empty,
+                volumes: Vec::new(),
+                files: par2,
+            },
+            descriptors,
+            budget: Arc::new(RepairBudget::new(64)),
+            counters: Arc::new(RepairCounters::default()),
+            status: Arc::new(RepairStatus::default()),
+            sink: Arc::new(NullRepairSink),
+            deadline: Duration::from_secs(5),
+            busy: AtomicBool::new(false),
+            release: "test".into(),
+            repaired_logged: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Equal-length volumes, every name differing from the PAR2 set, plus an
+    /// extra equal-length volume that is not in the set. Elimination used to
+    /// hand the leftover PAR2 file to the extra volume.
+    #[tokio::test]
+    async fn an_extra_equal_length_volume_never_takes_a_par2_file_by_elimination() {
+        let (a, b, extra) = (blob(3, 20_000), blob(7, 20_000), blob(11, 20_000));
+        let session = session(
+            vec![
+                par2_file("p.part1.rar", &a, true),
+                par2_file("p.part2.rar", &b, true),
+            ],
+            &[("x.1.rar", a), ("x.extra.rar", extra), ("x.2.rar", b)],
+        );
+        let resolved = session.resolve_files().await;
+        assert_eq!(resolved, vec![Some(0), None, Some(1)]);
+    }
+
+    /// Equal lengths: the 16 KiB hash decides, whatever the order.
+    #[tokio::test]
+    async fn equal_length_volumes_are_matched_by_hash() {
+        let (a, b, c) = (blob(3, 20_000), blob(7, 20_000), blob(13, 20_000));
+        let session = session(
+            vec![
+                par2_file("p.part1.rar", &a, true),
+                par2_file("p.part2.rar", &b, true),
+                par2_file("p.part3.rar", &c, true),
+            ],
+            &[("x.3.rar", c), ("x.1.rar", a), ("x.2.rar", b)],
+        );
+        assert_eq!(
+            session.resolve_files().await,
+            vec![Some(2), Some(0), Some(1)]
+        );
+    }
+
+    /// A unique length is enough on its own.
+    #[tokio::test]
+    async fn a_unique_length_matches_without_a_hash() {
+        let a = blob(3, 20_000);
+        let session = session(
+            vec![par2_file("p.part1.rar", &a, false)],
+            &[("renamed.rar", a)],
+        );
+        assert_eq!(session.resolve_files().await, vec![Some(0)]);
+    }
+
+    /// Layouts stored before the hash existed hold zeros: equal lengths then
+    /// decline instead of guessing.
+    #[tokio::test]
+    async fn equal_lengths_with_unknown_hashes_decline() {
+        let (a, b) = (blob(3, 20_000), blob(7, 20_000));
+        let session = session(
+            vec![
+                par2_file("p.part1.rar", &a, false),
+                par2_file("p.part2.rar", &b, false),
+            ],
+            &[("x.1.rar", a), ("x.2.rar", b)],
+        );
+        assert_eq!(session.resolve_files().await, vec![None, None]);
     }
 }
