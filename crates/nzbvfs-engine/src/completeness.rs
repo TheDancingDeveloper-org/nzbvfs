@@ -309,7 +309,10 @@ pub async fn check_release<S: ByteSource>(
 /// pass). The caller decides how often to act on it.
 pub type Progress<'a> = dyn Fn(usize, usize) + Send + Sync + 'a;
 
-/// The intake check: every article at [`FetchClass::Intake`], so a job a
+/// Every `INTAKE_SAMPLE_STRIDE`-th data article is STATted first at intake.
+pub const INTAKE_SAMPLE_STRIDE: usize = 20;
+
+/// The full intake check: every article at [`FetchClass::Intake`], so a job a
 /// client is waiting on keeps a guaranteed share of the connections even
 /// while read-ahead is queued (WI-4521). `progress` reports each answer.
 pub async fn check_release_intake<S: ByteSource>(
@@ -323,6 +326,30 @@ pub async fn check_release_intake<S: ByteSource>(
         layout,
         concurrency,
         Mode::Full,
+        None,
+        FetchClass::Intake,
+        progress,
+    )
+    .await
+}
+
+/// The check a SAB job runs at intake (WI-4523): at the intake class, a
+/// release with a PAR2 set is sampled first and checked in full only if a
+/// sampled data article is missing (about 20x cheaper); one without a PAR2 set
+/// is always checked in full. `progress` reports each answer.
+pub async fn check_intake<S: ByteSource>(
+    source: &S,
+    layout: &Layout,
+    concurrency: usize,
+    progress: Option<&Progress<'_>>,
+) -> Report {
+    run_check(
+        source,
+        layout,
+        concurrency,
+        Mode::Sampled {
+            stride: INTAKE_SAMPLE_STRIDE,
+        },
         None,
         FetchClass::Intake,
         progress,
