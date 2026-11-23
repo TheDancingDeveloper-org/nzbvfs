@@ -1,5 +1,7 @@
 # Performance history, 2026-11-21 to 2026-11-23
 
+> **Superseded where it overlaps by [`docs/current/`](../../current/).** Written 2026-11-23 as a maintainer handover; kept as history. Where this page and `docs/current/` disagree, `docs/current/` wins (production has moved on from the `63287433` pin described here).
+
 Every number below was measured on Node B against the real providers, through FUSE with `dd bs=1M` unless noted.
 "12 readers" means 12 cold readers on different files, 32 or 64 MiB each. We report the total delivered and the
 slowest single stream. From 2026-11-22 evening on, A/Bs run on a **throwaway bench instance**: the same image,

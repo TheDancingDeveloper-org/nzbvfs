@@ -1,5 +1,7 @@
 # Architecture
 
+> **Superseded where it overlaps by [`docs/current/`](../../current/).** Written 2026-11-23 as a maintainer handover; kept as history. Where this page and `docs/current/` disagree, `docs/current/` wins (production has moved on from the `63287433` pin described here).
+
 ## Data path (today)
 
 ```

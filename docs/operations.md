@@ -77,25 +77,23 @@ writable. Without it the apps report the folder as "not writable by user
 3. Plex needs one restart after the mount appears, because its bind of
    `/mnt/4tnvme/nzbvfs/mnt` was created before the submount existed.
 
-### Deploying is a two-step job
+### Deploying
 
 Recreating the `nzbvfs` container drops its FUSE session but leaves the host
-mountpoint registered, and the *new* container cannot bind
-`stat /mnt/4tnvme/nzbvfs/mnt: transport endpoint is not connected`. Komodo
-reports `Compose Up` failed and leaves the old container running.
-
-Clear it before deploying, as uid 1000 on Node B (no sudo needed):
+mountpoint registered, and the *new* container could not bind
+`stat /mnt/4tnvme/nzbvfs/mnt: transport endpoint is not connected`. A one-shot
+mount-guard in the stack (ops #726, issue #36) now lazily unmounts the mount
+point only on that error and leaves a healthy mount alone, so a deploy is one
+step. The manual clear is the fallback, as uid 1000 on Node B:
 
 ```sh
 ssh winrarhost 'fusermount3 -uz /mnt/4tnvme/nzbvfs/mnt'
 ```
 
-Then deploy the stack. After the container is healthy, restart `sonarr-nzb`
-and Plex so they pick up the new session; a pod that held the dead connection
-reports `Socket not connected` on every path under the mount until it is
-restarted.
-
-The manual clear is a workaround for a missing Komodo `pre_deploy` hook (#36).
+After the container is healthy, check that `sonarr-nzb` and Plex can still list
+the mount. A pod that held the dead connection reports `Socket not connected` on
+every path until it is restarted (issue #53 tracks making that unnecessary).
+See `docs/current/operations.md` for the current procedure.
 
 The stack must not point at a host path that is some other filesystem (an
 rclone or network mount). The container mounts FUSE on that path, and docker
@@ -160,8 +158,8 @@ serves repair, RAR and zip either way.
 The cache counters stay at zero when no cache is configured, and the
 prefetch gauges do too, since readahead runs only with a cache.
 
-`NZBVFS_PREFETCH_MAX_WINDOW_MIB` (default 16) caps each stream's window.
-`NZBVFS_PREFETCH_CONCURRENCY` (default 16) is one budget shared by every
+`NZBVFS_PREFETCH_MAX_WINDOW_MIB` (code default 256; this page predates that) caps each stream's window.
+`NZBVFS_PREFETCH_CONCURRENCY` (code default 192) is one budget shared by every
 open stream. Each stream queues its own readahead and holds at most one
 place in line for the next permit, so N streams each get about 1/N of the
 budget and a stream reading alone gets all of it. `queued` divided by
@@ -258,7 +256,7 @@ the FUSE mount down with it (WI-4477).
 | --- | --- | --- |
 | `mount path … is not a directory`, container restarts | a previous container was killed and left a stale FUSE mount | clear it on the host before deploying: `fusermount3 -uz /mnt/4tnvme/nzbvfs/mnt` as uid 1000. The binary clears it on start, but docker must be able to `stat` the path first |
 | `stat /mnt/4tnvme/nzbvfs/mnt: permission denied` at start | another FUSE mount owned by a different uid occupies the path, or a previous attempt left a half-created tree owned by root | unmount it as its owner, then start the stack |
-| `Compose Up` fails with `transport endpoint is not connected` | the mountpoint from the previous container is still registered | `fusermount3 -uz /mnt/4tnvme/nzbvfs/mnt` before deploying; see "Deploying is a two-step job" |
+| `Compose Up` fails with `transport endpoint is not connected` | the mountpoint from the previous container is still registered and the mount-guard did not clear it | `fusermount3 -uz /mnt/4tnvme/nzbvfs/mnt`, then redeploy; see "Deploying" |
 | a pod sees `Socket not connected` under `/mnt/nzbvfs` | the pod held the old FUSE session across a container recreate | `kubectl -n personal-arr rollout restart deploy/sonarr-nzb`, restart Plex |
 | Sonarr: "No files found are eligible for import" | catalogue rows carry the host mount prefix, or the pod is on a dead session | check `ls /mnt/nzbvfs/complete/tv` from the pod; a prefixed catalogue is repaired at startup, a dead session by a restart |
 | Sonarr "import failed", destination on a different device | the layout rule above is broken | point the root folder at the mount |
@@ -275,11 +273,12 @@ Environment (read by the `nzbvfs` process):
 | Name | Default | Meaning |
 |---|---|---|
 | `NZBVFS_AUDIT` | off | `1` starts the auditor. Anything else leaves it off. |
-| `NZBVFS_AUDIT_CONCURRENCY` | `4` | STAT checks in flight. |
+| `NZBVFS_AUDIT_CONCURRENCY` | `2` | STAT checks in flight. |
 | `NZBVFS_AUDIT_RATE` | `200` | STAT checks per second. |
 
-The auditor pauses while any stream has read in the last 30 s, and never
-uses the prefetch budget. A playback read that ends in a missing article
+The auditor never pauses for streams (WI-4507); it runs at a small fixed
+concurrency at the read-ahead class, so playback's urgent fetches go first, and
+it never uses the prefetch budget. A playback read that ends in a missing article
 marks its member `suspect` and due for a full audit at once, whether or
 not the auditor is enabled.
 
