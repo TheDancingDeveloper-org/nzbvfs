@@ -25,7 +25,7 @@ pub use atlas::{AtlasArticleSource, SizeHint, SourceConfig};
 pub use error::ArticleError;
 pub use metrics::{ArticleMetrics, Metrics};
 pub use miss::{Clock, MissCache, SystemClock};
-pub use nzb_nntp::{DEFAULT_PIPELINE_DEPTH, NzbNntpArticleSource};
+pub use nzb_nntp::{DEFAULT_PIPELINE_DEPTH, NzbNntpArticleSource, apply_direct_caps, direct_cap};
 pub use nzbvfs_nzb::MessageId;
 pub use priority::{FetchClass, PriorityArticleSource, PriorityStats};
 pub use repair::{

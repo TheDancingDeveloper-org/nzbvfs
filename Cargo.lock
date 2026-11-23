@@ -2501,6 +2501,7 @@ dependencies = [
  "atlas",
  "bytes",
  "crc32fast",
+ "log",
  "nntmux-yenc",
  "nzb-nntp",
  "nzbvfs-fixture",

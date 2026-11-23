@@ -7,8 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Upper bounds, in seconds, of the fetch-latency histogram buckets.
@@ -206,6 +206,9 @@ pub struct Telemetry {
     read_wait_micros: AtomicU64,
     read_wait_count: AtomicU64,
     providers: Mutex<BTreeMap<(String, ProviderOutcome), u64>>,
+    /// WI-4522: per provider, its connection cap and the requests outstanding
+    /// (queued or in flight) against it.
+    provider_slots: Mutex<BTreeMap<String, (usize, Arc<AtomicUsize>)>>,
     /// WI-4519: article retries after a transient reply, by reason.
     retries: Mutex<BTreeMap<&'static str, u64>>,
 }
@@ -248,6 +251,7 @@ impl Telemetry {
             read_wait_micros: AtomicU64::new(0),
             read_wait_count: AtomicU64::new(0),
             providers: Mutex::new(BTreeMap::new()),
+            provider_slots: Mutex::new(BTreeMap::new()),
             retries: Mutex::new(BTreeMap::new()),
         }
     }
@@ -464,6 +468,26 @@ impl Telemetry {
             prefetch_wasted: self.prefetch_wasted.load(Ordering::Relaxed),
             read_wait_count: self.read_wait_count.load(Ordering::Relaxed),
         }
+    }
+
+    /// WI-4522: registers a provider's outstanding-request gauge and its
+    /// connection cap, exported as `nzbvfs_provider_in_flight` and
+    /// `nzbvfs_provider_cap`. A later source with the same label replaces it.
+    pub fn register_provider(&self, provider: &str, cap: usize, gauge: Arc<AtomicUsize>) {
+        self.provider_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(provider.to_string(), (cap, gauge));
+    }
+
+    /// Requests outstanding against one provider now.
+    pub fn provider_in_flight(&self, provider: &str) -> usize {
+        let map = self
+            .provider_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(provider)
+            .map_or(0, |(_, gauge)| gauge.load(Ordering::Relaxed))
     }
 
     /// Attempts against one provider with one outcome.
@@ -727,6 +751,34 @@ impl Telemetry {
                 "nzbvfs_provider_fetches_total{{provider=\"{}\",outcome=\"{}\"}} {count}",
                 escape_label(provider),
                 outcome.label()
+            );
+        }
+        drop(map);
+        out.push_str(
+            "# HELP nzbvfs_provider_in_flight Requests outstanding (queued or on the wire) per provider.\n\
+             # TYPE nzbvfs_provider_in_flight gauge\n",
+        );
+        let slots = self
+            .provider_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (provider, (_, gauge)) in slots.iter() {
+            let _ = writeln!(
+                out,
+                "nzbvfs_provider_in_flight{{provider=\"{}\"}} {}",
+                escape_label(provider),
+                gauge.load(Ordering::Relaxed)
+            );
+        }
+        out.push_str(
+            "# HELP nzbvfs_provider_cap Connection cap per provider (80% of the account allowance in direct mode).\n\
+             # TYPE nzbvfs_provider_cap gauge\n",
+        );
+        for (provider, (cap, _)) in slots.iter() {
+            let _ = writeln!(
+                out,
+                "nzbvfs_provider_cap{{provider=\"{}\"}} {cap}",
+                escape_label(provider)
             );
         }
         out

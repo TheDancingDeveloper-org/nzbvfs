@@ -45,7 +45,7 @@ use crate::Presence;
 use crate::atlas::{SizeHint, SourceConfig, article_body};
 use crate::error::ArticleError;
 use crate::metrics::{ArticleMetrics, Metrics};
-use crate::miss::MissCache;
+use crate::miss::{Clock, MissCache};
 use crate::telemetry::{self, Client, Phase, ProviderOutcome};
 use crate::yenc::{Decoded, decode_article};
 
@@ -62,6 +62,34 @@ const LANE_IDLE: Duration = Duration::from_secs(30);
 /// A request is replayed on a fresh connection this many times when its
 /// connection dies under it. A verified desync is never replayed.
 const MAX_REPLAYS: u8 = 1;
+
+/// nzb-nntp's penalty lengths (`server.rs`): a server that rejects the
+/// credentials or cannot be reached is left alone this long.
+const PENALTY_AUTH: Duration = Duration::from_secs(10 * 60);
+const PENALTY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Direct mode takes this share of each account's `connections` allowance, as
+/// the nntp-proxy renderer did (WI-4522).
+const CAP_PERCENT: u32 = 80;
+
+/// A provider's connection cap in direct mode: 80% of its allowance, at least
+/// one.
+pub fn direct_cap(connections: u32) -> u32 {
+    (connections.saturating_mul(CAP_PERCENT) / 100).max(1)
+}
+
+/// The servers with each `connections` allowance cut to its [`direct_cap`].
+/// Credentials are carried through untouched and never formatted.
+pub fn apply_direct_caps(servers: &[UsenetServer]) -> Vec<UsenetServer> {
+    servers
+        .iter()
+        .map(|server| {
+            let mut capped = server.clone();
+            capped.connections = Some(direct_cap(server.connections()));
+            capped
+        })
+        .collect()
+}
 
 static NEXT_LANE: AtomicU64 = AtomicU64::new(1);
 
@@ -97,8 +125,12 @@ struct Mux {
     pool: ConnectionPool,
     queue: Mutex<VecDeque<Job>>,
     wake: Notify,
-    /// Requests submitted and not yet answered (queued or in flight).
-    outstanding: AtomicUsize,
+    /// Requests submitted and not yet answered (queued or in flight). Shared
+    /// with telemetry as `nzbvfs_provider_in_flight`.
+    outstanding: Arc<AtomicUsize>,
+    /// Until when the server is penalised (auth failure, unreachable).
+    penalty_until: Mutex<Option<Instant>>,
+    clock: Arc<dyn Clock>,
     lanes: AtomicUsize,
     max_lanes: usize,
     depth: usize,
@@ -135,6 +167,32 @@ impl Mux {
                 return;
             }
         }
+    }
+
+    fn penalize(&self, error: &ArticleError) {
+        let length = match error {
+            ArticleError::Auth => PENALTY_AUTH,
+            _ => PENALTY_TIMEOUT,
+        };
+        let until = self.clock.now() + length;
+        let mut slot = self.penalty_until.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none_or(|current| current < until) {
+            log::warn!(
+                "nzb-nntp: server {} penalised for {}s ({})",
+                self.label,
+                length.as_secs(),
+                match error {
+                    ArticleError::Auth => "auth",
+                    _ => "unreachable",
+                }
+            );
+            *slot = Some(until);
+        }
+    }
+
+    fn is_penalised(&self) -> bool {
+        let slot = self.penalty_until.lock().unwrap_or_else(|e| e.into_inner());
+        slot.is_some_and(|until| self.clock.now() < until)
     }
 
     fn queue_len(&self) -> usize {
@@ -209,12 +267,16 @@ async fn lane(mux: Arc<Mux>) {
         Ok(Ok(pooled)) => pooled,
         Ok(Err(error)) => {
             let error = classify(&error, &mux.label);
+            if matches!(error, ArticleError::Auth | ArticleError::Timeout) {
+                mux.penalize(&error);
+            }
             mux.finish(first, Reply::Failed(error));
             fail_queue_if_last(&mux);
             retire(&mux);
             return;
         }
         Err(_) => {
+            mux.penalize(&ArticleError::Timeout);
             mux.finish(first, Reply::Failed(ArticleError::Timeout));
             fail_queue_if_last(&mux);
             retire(&mux);
@@ -580,6 +642,7 @@ fn classify(error: &NntpError, server: &str) -> ArticleError {
 
 struct Server {
     label: String,
+    priority: i64,
     mux: Arc<Mux>,
 }
 
@@ -603,9 +666,18 @@ pub struct NzbNntpArticleSource {
     misses: MissCache,
     metrics: ArticleMetrics,
     depth: usize,
+    /// Rotates the tie-break among equally loaded servers of one priority.
+    rotation: AtomicUsize,
 }
 
 impl NzbNntpArticleSource {
+    /// Direct provider mode (WI-4522): one pool per provider, each held to
+    /// 80% of its `connections` allowance, priority groups tried in order and
+    /// the least-loaded server first within a group.
+    pub fn direct(servers: &[UsenetServer], config: SourceConfig, depth: usize) -> Self {
+        Self::with_pipeline(&apply_direct_caps(servers), config, depth)
+    }
+
     pub fn new(servers: &[UsenetServer]) -> Self {
         Self::with_config(servers, SourceConfig::default())
     }
@@ -632,14 +704,21 @@ impl NzbNntpArticleSource {
                     pool: ConnectionPool::new(Arc::new(server_config)),
                     queue: Mutex::new(VecDeque::new()),
                     wake: Notify::new(),
-                    outstanding: AtomicUsize::new(0),
+                    outstanding: Arc::new(AtomicUsize::new(0)),
+                    penalty_until: Mutex::new(None),
+                    clock: config.clock.clone(),
                     lanes: AtomicUsize::new(0),
                     max_lanes,
                     depth,
                     connect_timeout: config.connect_timeout,
                     body_deadline: config.body_deadline,
                 });
-                Server { label, mux }
+                telemetry::global().register_provider(&label, max_lanes, mux.outstanding.clone());
+                Server {
+                    label,
+                    priority: server.priority,
+                    mux,
+                }
             })
             .collect();
 
@@ -649,6 +728,53 @@ impl NzbNntpArticleSource {
             config,
             metrics: ArticleMetrics::default(),
             depth,
+            rotation: AtomicUsize::new(0),
+        }
+    }
+
+    /// The order to try the servers in: priority groups ascending; within a
+    /// group the least loaded (outstanding per connection) first, ties
+    /// rotated. Penalised servers are left out while any other is available;
+    /// the flag says one was left out.
+    fn order(&self) -> (Vec<&Server>, bool) {
+        let spin = self.rotation.fetch_add(1, Ordering::Relaxed);
+        let mut ordered: Vec<&Server> = Vec::with_capacity(self.servers.len());
+        let mut start = 0;
+        while start < self.servers.len() {
+            let priority = self.servers[start].priority;
+            let end = self.servers[start..]
+                .iter()
+                .position(|server| server.priority != priority)
+                .map_or(self.servers.len(), |n| start + n);
+            let group = &self.servers[start..end];
+            let mut keyed: Vec<(usize, usize, &Server)> = group
+                .iter()
+                .enumerate()
+                .map(|(index, server)| {
+                    let load = server.mux.outstanding.load(Ordering::Relaxed) * 1024
+                        / server.mux.max_lanes.max(1);
+                    (
+                        load,
+                        (index + group.len() - spin % group.len()) % group.len(),
+                        server,
+                    )
+                })
+                .collect();
+            keyed.sort_by_key(|(load, turn, _)| (*load, *turn));
+            ordered.extend(keyed.into_iter().map(|(_, _, server)| server));
+            start = end;
+        }
+        let healthy: Vec<&Server> = ordered
+            .iter()
+            .copied()
+            .filter(|server| !server.mux.is_penalised())
+            .collect();
+        if healthy.is_empty() || healthy.len() == ordered.len() {
+            // Nothing penalised, or everything is: try them all rather than
+            // refuse to fetch.
+            (ordered, false)
+        } else {
+            (healthy, true)
         }
     }
 
@@ -748,7 +874,10 @@ impl NzbNntpArticleSource {
         let mut contacts = 0usize;
         let mut any_failure = false;
 
-        for server in &self.servers {
+        let (order, skipped) = self.order();
+        // A penalised server was not asked, so "missing" cannot be concluded:
+        // the verdict is then a transient error, never Missing.
+        for server in order {
             considered.push(server.label.clone());
 
             if self.misses.is_missing(id, &server.label) {
@@ -792,7 +921,9 @@ impl NzbNntpArticleSource {
             }
         }
 
-        Err(terminal.unwrap_or(ArticleError::Missing { tried: considered }))
+        Err(terminal
+            .or(skipped.then_some(ArticleError::Timeout))
+            .unwrap_or(ArticleError::Missing { tried: considered }))
     }
 }
 
@@ -825,7 +956,11 @@ impl crate::ArticleSource for NzbNntpArticleSource {
         // server that could not be asked never turns "absent" into "missing".
         let mut tried = Vec::with_capacity(self.servers.len());
         let mut unknown: Option<ArticleError> = None;
-        for server in &self.servers {
+        let (order, skipped) = self.order();
+        if skipped {
+            unknown = Some(ArticleError::Timeout);
+        }
+        for server in order {
             tried.push(server.label.clone());
             match self.probe(server, id).await {
                 Probe::Present => return Presence::Present,

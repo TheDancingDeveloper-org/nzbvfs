@@ -10,6 +10,7 @@ repository.workspace = true
 a4f-nntp.workspace = true
 atlas.workspace = true
 bytes = "1"
+log = "0.4"
 crc32fast = "1"
 nntmux-yenc.workspace = true
 nzb-nntp.workspace = true
