@@ -1220,6 +1220,13 @@ impl<S: ByteSource + 'static> SabService<S> {
             repair.deadline_exceeded,
             repair.too_large,
         );
+        let body = body
+            + &format!(
+                "# HELP nzbvfs_catalogue_wal_bytes Size of the catalogue's -wal file.\n\
+                 # TYPE nzbvfs_catalogue_wal_bytes gauge\n\
+                 nzbvfs_catalogue_wal_bytes {}\n",
+                self.inner.catalog.wal_bytes()
+            );
         let body = body + &self.audit_metrics();
         let body = body + &prefetch_metrics(self.inner.engine.prefetch_stats());
         let body = body + &nzbvfs_article::telemetry::render();

@@ -22,7 +22,7 @@ mod migrate;
 mod model;
 mod path;
 
-pub use catalog::{Catalog, ReleaseOrigin};
+pub use catalog::{Catalog, CheckpointOutcome, ReleaseOrigin};
 pub use error::{CatalogError, Result};
 pub use migrate::SCHEMA_VERSION;
 pub use model::{DirEntry, EntryKind, Member, NewMember, RebindConflict, Stat, State};
