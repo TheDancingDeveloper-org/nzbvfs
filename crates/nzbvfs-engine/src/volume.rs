@@ -749,6 +749,31 @@ impl<S: ByteSource> Volume<S> {
     /// `session.deadline()`. A timed-out repair keeps running and writes
     /// through the sink, so the retry finds the article in the cache.
     async fn fetch_with_repair(&self, index: usize) -> Result<(Span, Decoded), ReadError> {
+        // A repair already running for this title (started by another read)
+        // is waited for, within the read deadline, then the read is retried
+        // from the repaired map or cache instead of failing with EIO.
+        let start = std::time::Instant::now();
+        loop {
+            match self.fetch_with_repair_once(index).await {
+                Err(ReadError::RepairPending { id }) => {
+                    let Some(session) = self.repair.get().cloned() else {
+                        return Err(ReadError::RepairPending { id });
+                    };
+                    let remaining = session.deadline().saturating_sub(start.elapsed());
+                    if remaining.is_zero()
+                        || tokio::time::timeout(remaining, session.wait_idle())
+                            .await
+                            .is_err()
+                    {
+                        return Err(ReadError::RepairPending { id });
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn fetch_with_repair_once(&self, index: usize) -> Result<(Span, Decoded), ReadError> {
         if let Some(decoded) = self
             .repaired
             .lock()

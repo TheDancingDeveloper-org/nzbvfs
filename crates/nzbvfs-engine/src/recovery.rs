@@ -189,6 +189,9 @@ pub struct RepairSession<S: ByteSource> {
     sink: Arc<dyn RepairSink>,
     deadline: Duration,
     busy: AtomicBool,
+    /// Woken whenever a repair finishes, so a read that found the session
+    /// busy can wait instead of failing.
+    idle: tokio::sync::Notify,
     /// The release's name, the `release=` key on the repair log lines.
     release: String,
     /// `(volume, segment)` pairs whose successful repair has already been
@@ -197,6 +200,19 @@ pub struct RepairSession<S: ByteSource> {
 }
 
 impl<S: ByteSource> RepairSession<S> {
+    /// Resolve once no repair is running. The caller bounds the wait.
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.busy.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub fn deadline(&self) -> Duration {
         self.deadline
     }
@@ -431,13 +447,14 @@ impl<S: ByteSource> RepairSession<S> {
             return Err(RepairFailure::Busy);
         }
         /// Clears the busy flag even when the repair panics.
-        struct Busy<'a>(&'a AtomicBool);
+        struct Busy<'a>(&'a AtomicBool, &'a tokio::sync::Notify);
         impl Drop for Busy<'_> {
             fn drop(&mut self) {
                 self.0.store(false, Ordering::Release);
+                self.1.notify_waiters();
             }
         }
-        let _busy = Busy(&self.busy);
+        let _busy = Busy(&self.busy, &self.idle);
         self.status.set(RepairState::Repairing);
         self.counters.attempt();
         log::debug!(
@@ -1068,6 +1085,7 @@ impl RepairPolicy {
             sink: self.sink.clone(),
             deadline: self.deadline,
             busy: AtomicBool::new(false),
+            idle: tokio::sync::Notify::new(),
             release: release.to_string(),
             repaired_logged: Mutex::new(HashSet::new()),
         })
@@ -1190,6 +1208,7 @@ mod resolve_tests {
             sink: Arc::new(NullRepairSink),
             deadline: Duration::from_secs(5),
             busy: AtomicBool::new(false),
+            idle: tokio::sync::Notify::new(),
             release: "test".into(),
             repaired_logged: Mutex::new(HashSet::new()),
         }
@@ -1254,5 +1273,24 @@ mod resolve_tests {
             &[("x.1.rar", a), ("x.2.rar", b)],
         );
         assert_eq!(session.resolve_files().await, vec![None, None]);
+    }
+
+    /// A read that finds a repair running waits for it instead of failing.
+    #[tokio::test]
+    async fn wait_idle_resolves_when_the_running_repair_finishes() {
+        let session = Arc::new(session(Vec::new(), &[]));
+        session.busy.store(true, Ordering::Release);
+        let waiter = {
+            let session = session.clone();
+            tokio::spawn(async move { session.wait_idle().await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished());
+        session.busy.store(false, Ordering::Release);
+        session.idle.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter resolves")
+            .unwrap();
     }
 }
