@@ -100,7 +100,7 @@ struct Readahead {
     seek: bool,
     /// Head and tail article ranges of the open-time burst, if this read is
     /// the volume's first.
-    burst: Option<[(usize, usize); 2]>,
+    burst: Option<[(usize, usize); 3]>,
 }
 
 /// Readahead for one volume (#32). Articles are fetched one at a time by the
@@ -389,9 +389,22 @@ impl<S: ByteSource> Volume<S> {
                     .then(|| self.index_for(length.saturating_sub(tail)).ok())
                     .flatten()
                     .map(|first| (first, last_seg));
-                match (head_range, tail_range) {
-                    (None, None) => None,
-                    (h, t) => Some([h.unwrap_or((1, 0)), t.unwrap_or((1, 0))]),
+                // WI-4504: only the read's article and the next K are urgent.
+                let startup = pool.startup_articles();
+                let (startup_range, head_range) = match head_range {
+                    Some((first, last)) if at_read && startup > 0 => (
+                        Some((first, (first + startup).min(last))),
+                        ((first + startup + 1) <= last).then_some((first + startup + 1, last)),
+                    ),
+                    other => (None, other),
+                };
+                match (head_range, tail_range, startup_range) {
+                    (None, None, None) => None,
+                    (h, t, st) => Some([
+                        h.unwrap_or((1, 0)),
+                        t.unwrap_or((1, 0)),
+                        st.unwrap_or((1, 0)),
+                    ]),
                 }
             }
             _ => None,
@@ -427,6 +440,7 @@ impl<S: ByteSource> Volume<S> {
         // moov are in flight with the head rather than behind it.
         if let Some(ranges) = plan.burst {
             for (class, (first, last)) in [
+                (crate::prefetch::CLASS_STARTUP, ranges[2]),
                 (crate::prefetch::CLASS_BURST, ranges[1]),
                 (crate::prefetch::CLASS_HEAD, ranges[0]),
             ] {
@@ -448,6 +462,7 @@ impl<S: ByteSource> Volume<S> {
                         .push_class(class, index, (id, hint), &self.source, &handle);
                 }
             }
+            prefetch.lane.seal_startup();
         }
         for index in plan.first..=plan.last {
             if !prefetch.started.insert(index) {
@@ -657,6 +672,9 @@ impl<S: ByteSource> Volume<S> {
             && let Some(pool) = &prefetch.read_pool
         {
             pool.record_ttfb(opened.elapsed());
+            if pool.startup_articles() > 0 {
+                nzbvfs_article::telemetry::global().startup_wait(false, opened.elapsed());
+            }
         }
         Ok(())
     }
@@ -2187,5 +2205,146 @@ mod prefetch_tests {
         }
         assert!(peak <= 10, "peak {peak} in flight over the cap of 10");
         assert!(peak > 1);
+    }
+
+    /// WI-4504: a source with `slots` connections and one second per article,
+    /// behind the fetch-priority wrapper. Records when each article finished.
+    #[derive(Clone)]
+    struct Slots {
+        gate: Arc<tokio::sync::Semaphore>,
+        done: Arc<Mutex<HashMap<String, Instant>>>,
+    }
+
+    impl ArticleSource for Slots {
+        async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+            let _slot = self.gate.acquire().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.done
+                .lock()
+                .unwrap()
+                .insert(id.as_str().to_string(), Instant::now());
+            let n: u64 = id
+                .as_str()
+                .trim_matches(|c| c == '<' || c == '>')
+                .split('@')
+                .next()
+                .and_then(|s| {
+                    s.trim_start_matches(|c: char| !c.is_ascii_digit())
+                        .parse()
+                        .ok()
+                })
+                .unwrap();
+            let size = hint.encoded_bytes.unwrap_or(750_000);
+            Ok(Decoded {
+                begin: n * size,
+                end: (n + 1) * size,
+                data: Bytes::from(vec![0u8; size as usize]),
+                crc_ok: Some(true),
+                meta: Default::default(),
+            })
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
+        }
+    }
+
+    /// Open 12 volumes at once on a 6-slot source. Returns, per volume in open
+    /// order, when its startup set (articles 0..=k) finished, relative to the
+    /// start.
+    async fn twelve_opens(startup: usize, k: usize, slots: usize) -> Vec<Duration> {
+        const SIZE: u64 = 750_000;
+        let done = Arc::new(Mutex::new(HashMap::new()));
+        let source = Arc::new(nzbvfs_article::PriorityArticleSource::new(
+            Slots {
+                gate: Arc::new(tokio::sync::Semaphore::new(slots)),
+                done: done.clone(),
+            },
+            slots,
+        ));
+        let pool = PrefetchPool::new(192)
+            .with_burst_at_read(true)
+            .with_startup_articles(startup);
+        let started = Instant::now();
+        let mut tasks = Vec::new();
+        for n in 0..12usize {
+            let tag = char::from(b'a' + n as u8);
+            let segments = (0..100)
+                .map(|i| SegmentRef {
+                    message_id: format!("<{tag}{i}@slots.test>"),
+                    number: i as u32 + 1,
+                    encoded_bytes: SIZE,
+                })
+                .collect();
+            let volume = Volume::new("v".into(), segments, source.clone()).unwrap();
+            volume.set_length(100 * SIZE).unwrap();
+            volume.attach_prefetch(&pool);
+            tasks.push(tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                volume.read_at(0, &mut buf).await.unwrap();
+                volume
+            }));
+            // Fix the open order.
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        let mut volumes = Vec::new();
+        for task in tasks {
+            volumes.push(task.await.unwrap());
+        }
+        let done = done.lock().unwrap();
+        (0..12usize)
+            .map(|n| {
+                let tag = char::from(b'a' + n as u8);
+                (0..=k)
+                    .map(|i| done[&format!("<{tag}{i}@slots.test>")])
+                    .max()
+                    .unwrap()
+                    - started
+            })
+            .collect()
+    }
+
+    /// WI-4504: with 12 simultaneous opens, every startup set completes within
+    /// about ceil(12 x (K+1) / slots) article times, and earlier opens finish
+    /// first.
+    #[tokio::test(start_paused = true)]
+    async fn startup_sets_finish_fifo_within_the_bound() {
+        let (k, slots) = (4usize, 6usize);
+        let times = twelve_opens(k, k, slots).await;
+        let bound = Duration::from_secs((12 * (k as u64 + 1)).div_ceil(slots as u64) + k as u64);
+        for (n, time) in times.iter().enumerate() {
+            assert!(*time <= bound, "open {n} took {time:?}, bound {bound:?}");
+        }
+        assert!(
+            times.windows(2).all(|pair| pair[0] <= pair[1]),
+            "not FIFO: {times:?}"
+        );
+        assert!(times[0] < times[11], "all finished together: {times:?}");
+    }
+
+    /// WI-4504: off, the whole burst stays urgent and no startup set is
+    /// planned.
+    #[tokio::test(start_paused = true)]
+    async fn with_startup_off_the_burst_plan_is_unchanged() {
+        const SIZE: u64 = 750_000;
+        for (startup, want_startup) in [(0usize, false), (4, true)] {
+            let source = Link::new(SIZE);
+            let volume = link_volume(source, 'a', 100, SIZE);
+            volume.attach_prefetch(
+                &PrefetchPool::new(192)
+                    .with_burst_at_read(true)
+                    .with_startup_articles(startup),
+            );
+            let plan = volume.plan_readahead(10 * SIZE, 10 * SIZE + 4096).unwrap();
+            let burst = plan.burst.unwrap();
+            assert_eq!(burst[2] != (1, 0), want_startup, "{burst:?}");
+            if want_startup {
+                assert_eq!(burst[2], (10, 14));
+                assert_eq!(burst[0].0, 15);
+            } else {
+                assert_eq!(burst[0].0, 10);
+            }
+        }
     }
 }
