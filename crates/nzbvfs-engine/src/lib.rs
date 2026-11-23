@@ -25,6 +25,7 @@ pub mod probe;
 mod rar5_crypt;
 mod rar_layout;
 mod recovery;
+mod sevenz_map;
 mod source;
 mod volume;
 

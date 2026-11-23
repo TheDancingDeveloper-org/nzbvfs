@@ -691,45 +691,6 @@ impl<S: ByteSource> Volume<S> {
         Ok(out)
     }
 
-    /// The last `max` bytes of the volume, assembled from whole articles.
-    pub async fn tail(&self, max: usize) -> Result<(u64, Vec<u8>), OpenError> {
-        if self.segments.is_empty() {
-            return Err(invalid(format!("volume {:?} has no segments", self.name)));
-        }
-        let mut decoded_articles = Vec::new();
-        let mut total = 0usize;
-        let mut index = self.segments.len();
-        while index > 0 {
-            index -= 1;
-            let (span, decoded) = self.fetch_index(index).await?;
-            total = total.saturating_add(decoded.data.len());
-            decoded_articles.push((span, decoded));
-            if span.begin == 0 || total >= max {
-                break;
-            }
-        }
-        decoded_articles.reverse();
-        let start = decoded_articles
-            .first()
-            .map(|(span, _)| span.begin)
-            .unwrap_or(0);
-        let total: usize = decoded_articles
-            .iter()
-            .map(|(_, decoded)| decoded.data.len())
-            .sum();
-        let skip = total.saturating_sub(max);
-        let mut out = Vec::with_capacity(total.saturating_sub(skip));
-        for (_, decoded) in decoded_articles {
-            out.extend_from_slice(&decoded.data);
-        }
-        if skip > 0 && skip < out.len() {
-            out.drain(..skip);
-        } else if skip >= out.len() {
-            out.clear();
-        }
-        Ok((start.saturating_add(skip as u64), out))
-    }
-
     async fn fetch_index(&self, index: usize) -> Result<(Span, Decoded), OpenError> {
         let segment = self
             .segments
