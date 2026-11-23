@@ -109,7 +109,9 @@ async fn assert_byte_exact(kind: FixtureKind) {
     let expected_container = match kind {
         FixtureKind::Rar5 => Container::Rar5,
         FixtureKind::Rar4 => Container::Rar4,
-        FixtureKind::Sevenz => Container::SevenZip,
+        FixtureKind::Sevenz | FixtureKind::SevenzMulti | FixtureKind::SevenzCompressed => {
+            Container::SevenZip
+        }
         FixtureKind::Plain => Container::Plain,
     };
     assert_eq!(release.layout().container, expected_container);
@@ -210,6 +212,37 @@ async fn t8_rar4_sevenz_and_plain_layouts_are_byte_exact() {
         .unwrap();
     let chunk = release.member(0).unwrap().layout().chunks[0];
     assert_eq!(chunk.data_start, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4516_multi_volume_7z_maps_through_zipfast_and_is_byte_exact() {
+    assert_byte_exact(FixtureKind::SevenzMulti).await;
+
+    let data = media_bytes(200 * 1024 + 5);
+    let harness = harness(FixtureKind::SevenzMulti, data.clone()).await;
+    let release = Engine::with_default_capacity(harness.source.clone())
+        .open("7z-multi", &harness.nzb)
+        .await
+        .unwrap();
+    assert_eq!(release.layout().volumes.len(), 3);
+    let chunks = &release.member(0).unwrap().layout().chunks;
+    assert!(chunks.len() >= 2, "the member crosses volumes: {chunks:?}");
+    assert_eq!(chunks[0].data_start, 32);
+    assert_eq!(chunks.iter().map(|c| c.len).sum::<u64>(), data.len() as u64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi4516_compressed_7z_is_refused_with_the_reason() {
+    let harness = harness(FixtureKind::SevenzCompressed, media_bytes(64 * 1024)).await;
+    let error = Engine::with_default_capacity(harness.source.clone())
+        .open("7z-compressed", &harness.nzb)
+        .await
+        .err()
+        .expect("a compressed 7z must not open");
+    assert!(
+        matches!(&error, OpenError::Unsupported { reason } if reason.contains("compressed")),
+        "expected a compressed-member refusal, got {error}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

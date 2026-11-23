@@ -19,7 +19,6 @@ use crate::volume::Volume;
 
 const FIRST_PREFIX: usize = 4 * 1024;
 const HEAD_CAP: usize = 1024 * 1024;
-const TAIL_CAP: usize = 16 * 1024 * 1024;
 
 /// A built release: its stored layout and the live members over it.
 type Opened<S> = Result<(Arc<Layout>, Vec<Arc<Member<S>>>), OpenError>;
@@ -540,91 +539,47 @@ async fn open_sevenz<S: ByteSource>(
     analysis: &Analysis,
     repair: Option<RepairContext<'_>>,
 ) -> Opened<S> {
-    if analysis.sevenz.len() != 1 {
-        return Err(unsupported(
-            "multi-volume 7z sets are not supported; only a single stored .7z",
-        ));
+    // A single `.7z` is part 0; a split set is `.7z.001`, `.7z.002`, ... and
+    // must have no gap, because the archive is the volumes end to end.
+    let parts: Vec<u32> = analysis.sevenz.iter().map(|(part, _)| *part).collect();
+    if parts.len() > 1 {
+        for (position, part) in parts.iter().enumerate() {
+            let want = u32::try_from(position + 1).unwrap_or(u32::MAX);
+            if *part != want {
+                return Err(invalid(format!(
+                    "7z set is missing volume {want:03} (found {part:03})"
+                )));
+            }
+        }
     }
-    let index = analysis.sevenz[0].1;
-    let file = nzb.files.get(index).ok_or_else(|| OpenError::Nzb {
-        detail: format!("7z index {index} is outside the NZB"),
-    })?;
-    let (volume, _) = volume_for(source.clone(), file)?;
-    let (first, last) = volume.init().await?;
-    if first.begin != 0 {
-        return Err(invalid("7z volume does not begin at byte 0"));
+    let mut volumes = Vec::with_capacity(analysis.sevenz.len());
+    let mut lengths = Vec::with_capacity(analysis.sevenz.len());
+    let mut first_name = String::new();
+    for (position, (_, index)) in analysis.sevenz.iter().enumerate() {
+        let file = nzb.files.get(*index).ok_or_else(|| OpenError::Nzb {
+            detail: format!("7z index {index} is outside the NZB"),
+        })?;
+        let (volume, _) = volume_for(source.clone(), file)?;
+        let (first, last) = volume.init().await?;
+        if first.begin != 0 {
+            return Err(invalid("7z volume does not begin at byte 0"));
+        }
+        lengths.push(last.end);
+        if position == 0 {
+            first_name = classify::subject_name(&file.subject);
+        }
+        volumes.push(volume);
     }
-    let length = last.end;
-    let head = volume.prefix(FIRST_PREFIX).await?;
-    let start = atlas::archive::sevenz::start(&head)
-        .ok_or_else(|| invalid("7z signature header is missing or corrupt"))?;
-    let (tail_start, tail) = volume.tail(TAIL_CAP).await?;
-    let _ = tail_start;
-    let listing = atlas::archive::sevenz::list(&head, &tail);
-    if listing.encrypted {
-        return Err(unsupported("7z archive is encrypted"));
-    }
-    if listing.damaged || !listing.complete {
-        return Err(invalid("7z header is damaged or incomplete"));
-    }
-    let coders = listing
-        .packer
-        .as_deref()
-        .and_then(|packer| packer.split(" · coders ").nth(1));
-    if coders != Some("Copy") {
-        return Err(unsupported(format!(
-            "7z member is compressed or uses an unsupported coder ({:?})",
-            listing.packer
-        )));
-    }
-    let mut inner = listing
-        .files
-        .iter()
-        .filter(|file| file.size.unwrap_or(0) > 0);
-    let member = inner
-        .next()
-        .ok_or_else(|| invalid("7z archive has no non-empty file"))?;
-    if inner.next().is_some() {
-        return Err(unsupported(
-            "7z archive holds more than one non-empty file; only a single stored member is supported",
-        ));
-    }
-    let member_size = member
-        .size
-        .ok_or_else(|| invalid("7z member has no size"))?;
-    if member_size != start.offset {
-        return Err(unsupported(format!(
-            "7z stored member is {member_size} bytes but its packed stream is {}",
-            start.offset
-        )));
-    }
-    let expected = 32u64
-        .checked_add(start.offset)
-        .and_then(|n| n.checked_add(start.size))
-        .ok_or_else(|| invalid("7z length overflows"))?;
-    if expected != length {
-        return Err(mismatch(
-            expected,
-            length,
-            "7z header length and yEnc extents disagree",
-        ));
-    }
+    let members = crate::sevenz_map::map(&volumes, &lengths, &first_name).await?;
 
     let mut layout = Layout::new(Container::SevenZip);
-    layout
-        .volumes
-        .push(volume.layout().map_err(OpenError::from)?);
-    layout.members.push(MemberLayout {
-        name: member.name.clone(),
-        size: member_size,
-        chunks: vec![Chunk {
-            volume: 0,
-            data_start: 32,
-            len: start.offset,
-            iv: None,
-        }],
-    });
-    finish(layout, vec![volume], &source, nzb, repair).await
+    for volume in &volumes {
+        layout
+            .volumes
+            .push(volume.layout().map_err(OpenError::from)?);
+    }
+    layout.members = members;
+    finish(layout, volumes, &source, nzb, repair).await
 }
 
 async fn finish<S: ByteSource>(
