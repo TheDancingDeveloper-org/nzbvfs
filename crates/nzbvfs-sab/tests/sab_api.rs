@@ -1173,6 +1173,14 @@ async fn health_reports_pool_mount_and_cache_and_metrics_count() {
         ("nzbvfs_prefetch_in_flight", "gauge"),
         ("nzbvfs_prefetch_streams_waiting", "gauge"),
         ("nzbvfs_prefetch_dropped_total", "counter"),
+        ("nzbvfs_stream_start_seconds", "histogram"),
+        ("nzbvfs_stream_stalls_total", "counter"),
+        ("nzbvfs_stream_stall_seconds_total", "counter"),
+        ("nzbvfs_stream_play_seconds_total", "counter"),
+        ("nzbvfs_streams_active", "gauge"),
+        ("nzbvfs_intake_jobs_total", "counter"),
+        ("nzbvfs_fuse_read_bytes_total", "counter"),
+        ("nzbvfs_build_info", "gauge"),
     ] {
         assert!(text.contains(&format!("# HELP {name} ")), "{name} help");
         assert!(

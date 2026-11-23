@@ -12,6 +12,7 @@ repository.workspace = true
 fuser = { version = "0.16", default-features = false, features = ["abi-7-28"] }
 libc = "0.2"
 log = "0.4"
+nzbvfs-article.workspace = true
 nzbvfs-catalog.workspace = true
 nzbvfs-engine.workspace = true
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "signal", "sync", "time"] }
@@ -19,7 +20,6 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "signal", "sync", 
 [dev-dependencies]
 atlas.workspace = true
 libc = "0.2"
-nzbvfs-article.workspace = true
 nzbvfs-fixture.workspace = true
 nzbvfs-nzb.workspace = true
 tempfile = "3"
