@@ -184,8 +184,42 @@ impl WaitHist {
     }
 }
 
+/// WI-4526: a point-in-time copy of the fetch-priority wrapper's accounting.
+/// Class order is urgent, read-ahead, intake, background.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrioritySnapshot {
+    /// Admitted (with the client) per class.
+    pub inflight: [usize; 4],
+    /// Waiting for admission per class (urgent never queues).
+    pub queued: [usize; 4],
+    pub slots: usize,
+    pub reserve: usize,
+    pub intake_min: usize,
+    /// The read-ahead cap in force now (`slots`, or `slots - reserve` while
+    /// an urgent request is in flight).
+    pub cap: usize,
+}
+
+/// WI-4526: lanes of one NNTP server in use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaneSnapshot {
+    pub lanes: usize,
+    pub max_lanes: usize,
+    pub stat_lanes: usize,
+    pub max_stat_lanes: usize,
+}
+
+type PrioritySource = Arc<dyn Fn() -> PrioritySnapshot + Send + Sync>;
+type LaneSource = Arc<dyn Fn() -> LaneSnapshot + Send + Sync>;
+
+pub const PRIORITY_CLASSES: [&str; 4] = ["urgent", "readahead", "intake", "background"];
+
 pub struct Telemetry {
     clients: [ClientStats; 3],
+    /// WI-4526: the priority wrapper(s) whose gauges are exported.
+    priority_sources: Mutex<Vec<PrioritySource>>,
+    /// WI-4526: per NNTP server, its lane counts.
+    lane_sources: Mutex<BTreeMap<String, LaneSource>>,
     /// Queue wait of the fetch-priority wrapper: urgent, then read-ahead.
     queue_wait: [WaitHist; 2],
     /// WI-4504: open to first byte, open to startup set complete.
@@ -235,6 +269,8 @@ impl Telemetry {
     fn new() -> Self {
         Telemetry {
             clients: [ClientStats::new(), ClientStats::new(), ClientStats::new()],
+            priority_sources: Mutex::new(Vec::new()),
+            lane_sources: Mutex::new(BTreeMap::new()),
             queue_wait: [WaitHist::new(), WaitHist::new()],
             startup_wait: [WaitHist::new(), WaitHist::new()],
             priority_promotions: AtomicU64::new(0),
@@ -257,6 +293,25 @@ impl Telemetry {
             provider_slots: Mutex::new(BTreeMap::new()),
             retries: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// WI-4526: registers a priority wrapper's gauge source. Several wrappers
+    /// are summed.
+    pub fn register_priority(&self, source: PrioritySource) {
+        self.priority_sources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(source);
+    }
+
+    /// WI-4526: registers a server's lane counts, exported as
+    /// `nzbvfs_nntp_lanes{provider,kind}`. A later source with the same label
+    /// replaces it.
+    pub fn register_lanes(&self, provider: &str, source: LaneSource) {
+        self.lane_sources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(provider.to_string(), source);
     }
 
     /// The pipelined connection `connection` of `provider` has `depth`
@@ -673,6 +728,85 @@ impl Telemetry {
         }
 
         out.push_str(
+            "# HELP nzbvfs_priority_inflight Requests admitted to the client by the fetch-priority wrapper, by class.\n\
+             # TYPE nzbvfs_priority_inflight gauge\n\
+             # HELP nzbvfs_priority_queued Requests waiting in the fetch-priority wrapper for admission, by class.\n\
+             # TYPE nzbvfs_priority_queued gauge\n\
+             # HELP nzbvfs_priority_limit Fetch-priority limits: slots, reserve, intake_min and the read-ahead cap in force.\n\
+             # TYPE nzbvfs_priority_limit gauge\n",
+        );
+        {
+            let sources = self
+                .priority_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if !sources.is_empty() {
+                let mut sum = PrioritySnapshot::default();
+                for source in &sources {
+                    let one = source();
+                    for i in 0..4 {
+                        sum.inflight[i] += one.inflight[i];
+                        sum.queued[i] += one.queued[i];
+                    }
+                    sum.slots += one.slots;
+                    sum.reserve += one.reserve;
+                    sum.intake_min += one.intake_min;
+                    sum.cap += one.cap;
+                }
+                for (i, class) in PRIORITY_CLASSES.iter().enumerate() {
+                    let _ = writeln!(
+                        out,
+                        "nzbvfs_priority_inflight{{class=\"{class}\"}} {}",
+                        sum.inflight[i]
+                    );
+                }
+                for (i, class) in PRIORITY_CLASSES.iter().enumerate() {
+                    let _ = writeln!(
+                        out,
+                        "nzbvfs_priority_queued{{class=\"{class}\"}} {}",
+                        sum.queued[i]
+                    );
+                }
+                for (kind, value) in [
+                    ("slots", sum.slots),
+                    ("reserve", sum.reserve),
+                    ("intake_min", sum.intake_min),
+                    ("cap", sum.cap),
+                ] {
+                    let _ = writeln!(out, "nzbvfs_priority_limit{{kind=\"{kind}\"}} {value}");
+                }
+            }
+        }
+        out.push_str(
+            "# HELP nzbvfs_nntp_lanes NNTP lanes per server: open, the cap, those holding a STAT batch, and the STAT cap.\n\
+             # TYPE nzbvfs_nntp_lanes gauge\n",
+        );
+        {
+            let sources = self
+                .lane_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for (provider, source) in sources.iter() {
+                let lanes = source();
+                let provider = escape_label(provider);
+                for (kind, value) in [
+                    ("open", lanes.lanes),
+                    ("max", lanes.max_lanes),
+                    ("stat", lanes.stat_lanes),
+                    ("stat_max", lanes.max_stat_lanes),
+                    ("article", lanes.lanes.saturating_sub(lanes.stat_lanes)),
+                ] {
+                    let _ = writeln!(
+                        out,
+                        "nzbvfs_nntp_lanes{{provider=\"{provider}\",kind=\"{kind}\"}} {value}"
+                    );
+                }
+            }
+        }
+
+        out.push_str(
             "# HELP nzbvfs_fetch_latency_seconds Time to fetch one article, across providers.\n\
              # TYPE nzbvfs_fetch_latency_seconds histogram\n",
         );
@@ -830,4 +964,56 @@ pub(crate) fn escape_label(value: &str) -> String {
 /// Prometheus text for the global registry.
 pub fn render() -> String {
     global().render()
+}
+
+#[cfg(test)]
+mod gauge_tests {
+    use super::*;
+
+    #[test]
+    fn priority_and_lane_gauges_are_exposed_with_low_cardinality_labels() {
+        let t = Telemetry::new();
+        t.register_priority(Arc::new(|| PrioritySnapshot {
+            inflight: [1, 2, 3, 4],
+            queued: [0, 5, 6, 7],
+            slots: 40,
+            reserve: 4,
+            intake_min: 10,
+            cap: 36,
+        }));
+        t.register_lanes(
+            "news.example:563",
+            Arc::new(|| LaneSnapshot {
+                lanes: 30,
+                max_lanes: 40,
+                stat_lanes: 8,
+                max_stat_lanes: 10,
+            }),
+        );
+        let text = t.render();
+        for line in [
+            "nzbvfs_priority_inflight{class=\"urgent\"} 1",
+            "nzbvfs_priority_inflight{class=\"readahead\"} 2",
+            "nzbvfs_priority_inflight{class=\"intake\"} 3",
+            "nzbvfs_priority_inflight{class=\"background\"} 4",
+            "nzbvfs_priority_queued{class=\"urgent\"} 0",
+            "nzbvfs_priority_queued{class=\"readahead\"} 5",
+            "nzbvfs_priority_queued{class=\"intake\"} 6",
+            "nzbvfs_priority_queued{class=\"background\"} 7",
+            "nzbvfs_priority_limit{kind=\"slots\"} 40",
+            "nzbvfs_priority_limit{kind=\"reserve\"} 4",
+            "nzbvfs_priority_limit{kind=\"intake_min\"} 10",
+            "nzbvfs_priority_limit{kind=\"cap\"} 36",
+            "nzbvfs_nntp_lanes{provider=\"news.example:563\",kind=\"open\"} 30",
+            "nzbvfs_nntp_lanes{provider=\"news.example:563\",kind=\"stat\"} 8",
+            "nzbvfs_nntp_lanes{provider=\"news.example:563\",kind=\"article\"} 22",
+            "nzbvfs_nntp_lanes{provider=\"news.example:563\",kind=\"stat_max\"} 10",
+            "# TYPE nzbvfs_priority_inflight gauge",
+            "# TYPE nzbvfs_priority_queued gauge",
+            "# TYPE nzbvfs_priority_limit gauge",
+            "# TYPE nzbvfs_nntp_lanes gauge",
+        ] {
+            assert!(text.contains(line), "missing {line:?} in:\n{text}");
+        }
+    }
 }

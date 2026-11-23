@@ -755,12 +755,12 @@ impl<S: ByteSource + 'static> Inner<S> {
         }
         let timeouts = self.timeouts.clone();
         lock(&stream).read_begun(offset, u64::from(size), Instant::now());
-        self.reads.dispatch(
+        self.reads.dispatch_traced(
             member,
             offset,
             size,
             self.config.read_timeout,
-            move |outcome, elapsed| {
+            move |outcome, elapsed, timing| {
                 if elapsed >= SLOW_READ {
                     log::warn!(
                         "nzbvfs: slow read title_id={member_id} release={release_name} offset={offset} len={size} took {elapsed:?} ok={}",
@@ -783,7 +783,8 @@ impl<S: ByteSource + 'static> Inner<S> {
                     Err(error) => {
                         lock(&stream).read_failed();
                         log::warn!(
-                            "nzbvfs: read title_id={member_id} release={release_name} offset={offset} len={size} failed (EIO to the player): {error}"
+                            "nzbvfs: read title_id={member_id} release={release_name} offset={offset} len={size} failed (EIO to the player): {error} ({}, total={elapsed:?})",
+                            timing.describe()
                         );
                         if is_missing_article(&error) {
                             // A playback read found an article gone: the title

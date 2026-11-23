@@ -36,7 +36,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, watch};
 
@@ -69,6 +69,144 @@ pub async fn with_class<F: Future>(class: FetchClass, future: F) -> F::Output {
 /// The class of the calling task; untagged work is urgent.
 pub fn current_class() -> FetchClass {
     CLASS.try_with(|class| *class).unwrap_or(FetchClass::Urgent)
+}
+
+/// WI-4527: what one player read's own fetches did in the wrapper. The FUSE
+/// layer scopes a read with [`with_trace`] and logs the summary when the read
+/// fails, so an EIO names the class it ran in and how long it queued.
+///
+/// Only fetches made on the read's own task are seen; articles a read waits
+/// on that the prefetcher fetches on its own tasks are not.
+#[derive(Debug, Default)]
+pub struct ReadTrace {
+    inner: Mutex<TraceInner>,
+}
+
+#[derive(Debug, Default)]
+struct TraceInner {
+    fetches: u32,
+    /// Fetches still waiting for admission (so far, if the read gave up).
+    unadmitted: u32,
+    max_wait: Duration,
+    classes: [bool; 4],
+}
+
+/// A [`ReadTrace`] at one instant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TraceSummary {
+    pub fetches: u32,
+    pub unadmitted: u32,
+    pub max_wait: Duration,
+    /// Classes seen, in the order urgent, read-ahead, intake, background.
+    pub classes: [bool; 4],
+}
+
+impl TraceSummary {
+    /// The classes seen, such as `urgent` or `urgent+readahead`; `none` when
+    /// the read made no fetch of its own.
+    pub fn class_label(&self) -> String {
+        let names: Vec<&str> = crate::telemetry::PRIORITY_CLASSES
+            .iter()
+            .zip(self.classes)
+            .filter_map(|(name, seen)| seen.then_some(*name))
+            .collect();
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join("+")
+        }
+    }
+}
+
+impl ReadTrace {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn summary(&self) -> TraceSummary {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        TraceSummary {
+            fetches: inner.fetches,
+            unadmitted: inner.unadmitted,
+            max_wait: inner.max_wait,
+            classes: inner.classes,
+        }
+    }
+
+    fn begin(&self, class: FetchClass) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.fetches += 1;
+        inner.unadmitted += 1;
+        inner.classes[class_index(class)] = true;
+    }
+
+    fn admitted(&self, wait: Duration) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.unadmitted = inner.unadmitted.saturating_sub(1);
+        inner.max_wait = inner.max_wait.max(wait);
+    }
+
+    fn gave_up(&self, wait: Duration) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.max_wait = inner.max_wait.max(wait);
+    }
+}
+
+fn class_index(class: FetchClass) -> usize {
+    match class {
+        FetchClass::Urgent => 0,
+        FetchClass::Readahead => 1,
+        FetchClass::Intake => 2,
+        FetchClass::Background => 3,
+    }
+}
+
+tokio::task_local! {
+    static TRACE: Arc<ReadTrace>;
+}
+
+/// Run `future` with the fetches it makes recorded in `trace`.
+pub async fn with_trace<F: Future>(trace: Arc<ReadTrace>, future: F) -> F::Output {
+    TRACE.scope(trace, future).await
+}
+
+/// Records a request's wait in the calling task's trace; if dropped before
+/// admission (the read timed out while queued) it records the wait so far.
+struct TraceGuard {
+    trace: Option<Arc<ReadTrace>>,
+    queued_at: tokio::time::Instant,
+    admitted: bool,
+}
+
+impl TraceGuard {
+    fn start(class: FetchClass) -> Self {
+        let trace = TRACE.try_with(Arc::clone).ok();
+        if let Some(trace) = &trace {
+            trace.begin(class);
+        }
+        TraceGuard {
+            trace,
+            queued_at: tokio::time::Instant::now(),
+            admitted: false,
+        }
+    }
+
+    fn admit(&mut self) {
+        if let Some(trace) = &self.trace {
+            trace.admitted(self.queued_at.elapsed());
+        }
+        self.admitted = true;
+    }
+}
+
+impl Drop for TraceGuard {
+    fn drop(&mut self) {
+        if !self.admitted
+            && let Some(trace) = &self.trace
+        {
+            trace.gave_up(self.queued_at.elapsed());
+        }
+    }
 }
 
 /// A point-in-time copy of one wrapper's counters.
@@ -153,6 +291,29 @@ impl Shared {
             self.slots.saturating_sub(self.reserve).max(1)
         } else {
             self.slots
+        }
+    }
+
+    /// WI-4526: admitted and queued counts per class and the computed limits.
+    fn snapshot(&self) -> crate::telemetry::PrioritySnapshot {
+        let state = self.lock();
+        crate::telemetry::PrioritySnapshot {
+            inflight: [
+                state.urgent_inflight,
+                state.readahead_inflight,
+                state.intake_inflight,
+                state.background_inflight,
+            ],
+            queued: [
+                0,
+                state.queue.len(),
+                state.intake_queue.len(),
+                state.bg_queue.len(),
+            ],
+            slots: self.slots,
+            reserve: self.reserve,
+            intake_min: (self.slots / 4).max(1),
+            cap: self.cap(&state),
         }
     }
 
@@ -288,6 +449,13 @@ impl<S> PriorityArticleSource<S> {
     }
 
     pub fn with_reserve(inner: S, slots: usize, reserve: usize) -> Self {
+        let source = Self::build(inner, slots, reserve);
+        let shared = source.shared.clone();
+        crate::telemetry::global().register_priority(Arc::new(move || shared.snapshot()));
+        source
+    }
+
+    fn build(inner: S, slots: usize, reserve: usize) -> Self {
         PriorityArticleSource {
             inner,
             shared: Arc::new(Shared {
@@ -306,6 +474,20 @@ impl<S> PriorityArticleSource<S> {
 
     pub fn inner(&self) -> &S {
         &self.inner
+    }
+
+    /// The slots, urgent reserve and intake minimum this wrapper runs with.
+    pub fn limits(&self) -> (usize, usize, usize) {
+        (
+            self.shared.slots,
+            self.shared.reserve,
+            (self.shared.slots / 4).max(1),
+        )
+    }
+
+    /// WI-4526: admitted and queued counts per class and the limits now.
+    pub fn snapshot(&self) -> crate::telemetry::PrioritySnapshot {
+        self.shared.snapshot()
     }
 
     pub fn stats(&self) -> PriorityStats {
@@ -454,11 +636,13 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
     ) -> Result<Decoded, ArticleError> {
         let queued_at = Instant::now();
         let entry = leader.flight.entry.clone();
+        let mut trace = TraceGuard::start(current_class());
         // A queued read-ahead waits here until a slot frees or a reader
         // promotes it. Dropping the future in this loop is a cancellation.
         while queued(entry.phase.load(Ordering::SeqCst)) {
             entry.wake.notified().await;
         }
+        trace.admit();
         let phase = entry.phase.load(Ordering::SeqCst);
         let urgent = !admitted_non_urgent(phase);
         crate::telemetry::global().queue_wait(urgent, queued_at.elapsed());
@@ -498,9 +682,11 @@ impl<S: ArticleSource> ArticleSource for PriorityArticleSource<S> {
         // yield to urgent reads and respect the reserve.
         let leader = self.solo(id, current_class());
         let entry = leader.flight.entry.clone();
+        let mut trace = TraceGuard::start(current_class());
         while queued(entry.phase.load(Ordering::SeqCst)) {
             entry.wake.notified().await;
         }
+        trace.admit();
         let counter = self.counter_for(entry.phase.load(Ordering::SeqCst));
         counter.fetch_add(1, Ordering::Relaxed);
         let presence = self.inner.exists(id).await;
@@ -1065,5 +1251,88 @@ mod tests {
             task.await.unwrap();
         }
         assert_eq!(source.stats().urgent_dispatched, 1);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn snapshot_reports_inflight_queued_and_limits_per_class() {
+        let source = Arc::new(PriorityArticleSource::with_reserve(Fake::new(4), 4, 1));
+        assert_eq!(source.limits(), (4, 1, 1));
+        let idle = source.snapshot();
+        assert_eq!((idle.slots, idle.reserve, idle.intake_min), (4, 1, 1));
+        assert_eq!(idle.cap, 4);
+        assert_eq!(idle.inflight, [0; 4]);
+        // Six read-ahead fetches on four slots: four admitted, two queued.
+        let tasks: Vec<_> = (0..6)
+            .map(|n| readahead(&source, &format!("g{n}")))
+            .collect();
+        tokio::time::sleep(ARTICLE / 2).await;
+        let busy = source.snapshot();
+        assert_eq!(busy.inflight[1], 4);
+        assert_eq!(busy.queued[1], 2);
+        assert_eq!(busy.queued[0], 0);
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(source.snapshot().inflight, [0; 4]);
+        assert_eq!(source.snapshot().queued, [0; 4]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_trace_names_the_class_and_the_admission_wait() {
+        let source = Arc::new(PriorityArticleSource::with_reserve(Fake::new(1), 1, 0));
+        // One slot, held by read-ahead for ARTICLE, so the traced
+        // read-ahead request queues about that long.
+        let first = readahead(&source, "t0");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let trace = ReadTrace::new();
+        let traced = {
+            let source = source.clone();
+            let trace = trace.clone();
+            tokio::spawn(async move {
+                with_trace(
+                    trace,
+                    with_class(FetchClass::Readahead, async {
+                        source.fetch(&id("t1"), SizeHint::default()).await
+                    }),
+                )
+                .await
+            })
+        };
+        first.await.unwrap().unwrap();
+        traced.await.unwrap().unwrap();
+        let summary = trace.summary();
+        assert_eq!(summary.class_label(), "readahead");
+        assert_eq!((summary.fetches, summary.unadmitted), (1, 0));
+        assert!(summary.max_wait >= ARTICLE / 2, "{summary:?}");
+        // An untraced task, and an urgent one, are labelled apart.
+        let urgent = ReadTrace::new();
+        with_trace(urgent.clone(), source.fetch(&id("t2"), SizeHint::default()))
+            .await
+            .unwrap();
+        assert_eq!(urgent.summary().class_label(), "urgent");
+        assert_eq!(ReadTrace::new().summary().class_label(), "none");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_gives_up_while_queued_records_its_wait() {
+        let source = Arc::new(PriorityArticleSource::with_reserve(Fake::new(1), 1, 0));
+        let first = readahead(&source, "q0");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let trace = ReadTrace::new();
+        let queued = with_trace(
+            trace.clone(),
+            with_class(
+                FetchClass::Readahead,
+                tokio::time::timeout(ARTICLE / 4, source.fetch(&id("q1"), SizeHint::default())),
+            ),
+        )
+        .await;
+        assert!(queued.is_err());
+        first.await.unwrap().unwrap();
+        let summary = trace.summary();
+        assert_eq!((summary.fetches, summary.unadmitted), (1, 1));
+        assert!(
+            summary.max_wait >= ARTICLE / 4 - Duration::from_millis(1),
+            "{summary:?}"
+        );
     }
 }
