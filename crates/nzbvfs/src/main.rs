@@ -500,7 +500,12 @@ async fn run() -> io::Result<()> {
             "nzbvfs: fetch priority on (NZBVFS_FETCH_PRIORITY=1): urgent before read-ahead, \
              {slots} client slots"
         );
-        Source::Priority(PriorityArticleSource::new(backend, slots))
+        let priority = PriorityArticleSource::new(backend, slots);
+        let (slots, reserve, intake_min) = priority.limits();
+        log::info!(
+            "nzbvfs: fetch priority limits: slots={slots} reserve={reserve} intake_min={intake_min}"
+        );
+        Source::Priority(priority)
     } else {
         log::info!("nzbvfs: fetch priority off (NZBVFS_FETCH_PRIORITY=0): FIFO at the client");
         Source::Plain(backend)
