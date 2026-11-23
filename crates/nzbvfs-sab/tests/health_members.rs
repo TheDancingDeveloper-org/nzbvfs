@@ -334,6 +334,9 @@ async fn metrics_expose_the_audit_gauges() {
     assert!(text.contains("nzbvfs_audit_tripped 0"));
     assert!(text.contains("nzbvfs_audit_queue_length"));
     assert!(text.contains("nzbvfs_audit_coverage"));
+    assert!(text.contains("nzbvfs_audit_articles_checked_total "));
+    assert!(text.contains("nzbvfs_audit_backfill_releases{state=\"done\"} "));
+    assert!(text.contains("nzbvfs_audit_backfill_releases{state=\"total\"} "));
 }
 
 #[tokio::test]
