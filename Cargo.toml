@@ -42,6 +42,8 @@ a4f-nntp = { git = "https://github.com/Appz4Fun/a4f-nntp", rev = "69f818cbe4ae26
 # same Appz4Fun-style git credential rule as the other private crates.
 nzb-nntp = { git = "https://github.com/TheDancingDeveloper-org/rustnzb", rev = "77c75d43735fdd86ed1daa2450c4e7fcf849e11b" }
 # yEnc, at the revision Atlas pins it to.
+# zipfast, direct (WI-4516): 7z member maps. Same rev as the [patch] below.
+zipfast = { git = "https://github.com/Appz4Fun/zipfast", rev = "89b5e6483d88356c25322d464f3a0e864a32edc8" }
 nntmux-yenc = { git = "https://github.com/xbmc4lyfe/newznab-tmux", rev = "8dade08ca0372e046af2bd9d3040e23a47379bd4" }
 
 nzbvfs-nzb = { path = "crates/nzbvfs-nzb" }
@@ -72,5 +74,4 @@ par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "13fba5deb6ffba8bd0
 # Used under the licensor's personal non-commercial grant (see docs/licensing.md
 # and the Section 7 exception in LICENSE). zipfast source must never be public.
 [patch."https://github.com/xbmc4lyfe/zipfast"]
-zipfast = { git = "https://github.com/Appz4Fun/zipfast", rev = "c3cc683cdf7a93b9d22ce226c1fa75075dad2013" }
-zipview = { git = "https://github.com/Appz4Fun/zipfast", rev = "c3cc683cdf7a93b9d22ce226c1fa75075dad2013" }
+zipfast = { git = "https://github.com/Appz4Fun/zipfast", rev = "89b5e6483d88356c25322d464f3a0e864a32edc8" }

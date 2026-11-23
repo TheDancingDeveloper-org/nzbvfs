@@ -21,14 +21,21 @@ pub enum FixtureKind {
     Rar5,
     Rar4,
     Sevenz,
+    /// A stored 7z set cut into three `.7z.NNN` volumes.
+    SevenzMulti,
+    /// A 7z archive with a compressed (LZMA2) folder; intake refuses it.
+    SevenzCompressed,
 }
 
 impl FixtureKind {
-    pub const ALL: [FixtureKind; 4] = [
+    /// Every kind that opens; `SevenzCompressed` is refused at intake, so it is
+    /// not listed.
+    pub const ALL: [FixtureKind; 5] = [
         FixtureKind::Plain,
         FixtureKind::Rar5,
         FixtureKind::Rar4,
         FixtureKind::Sevenz,
+        FixtureKind::SevenzMulti,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -37,6 +44,8 @@ impl FixtureKind {
             FixtureKind::Rar5 => "rar5",
             FixtureKind::Rar4 => "rar4",
             FixtureKind::Sevenz => "7z",
+            FixtureKind::SevenzMulti => "7z-multi",
+            FixtureKind::SevenzCompressed => "7z-compressed",
         }
     }
 }
@@ -270,6 +279,15 @@ fn artifact_files(
             format!("{stem}.7z"),
             sevenz::sevenz_stored(media_name, data),
         )],
+        FixtureKind::SevenzMulti => sevenz::sevenz_volumes(media_name, data, 3)
+            .into_iter()
+            .enumerate()
+            .map(|(i, bytes)| (format!("{stem}.7z.{:03}", i + 1), bytes))
+            .collect(),
+        FixtureKind::SevenzCompressed => vec![(
+            format!("{stem}.7z"),
+            sevenz::sevenz_compressed(media_name, data),
+        )],
     }
 }
 
@@ -353,7 +371,7 @@ mod tests {
         let media = media(tmp.path(), 64 * 1024);
         let out = tmp.path().join("fixture");
         let fixture = generate(&media, &out, &FixtureOptions::default()).unwrap();
-        assert_eq!(fixture.releases.len(), 4);
+        assert_eq!(fixture.releases.len(), FixtureKind::ALL.len());
         for release in &fixture.releases {
             assert!(!release.files.is_empty());
             assert!(
