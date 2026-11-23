@@ -133,6 +133,9 @@ struct Mux {
     /// Requests submitted and not yet answered (queued or in flight). Shared
     /// with telemetry as `nzbvfs_provider_in_flight`.
     outstanding: Arc<AtomicUsize>,
+    /// The STATs among `outstanding` (WI-4524). A STAT needs a lane to itself,
+    /// so each one asks for a lane of its own, up to `max_lanes`.
+    stats_outstanding: AtomicUsize,
     /// Until when the server is penalised (auth failure, unreachable).
     penalty_until: Mutex<Option<Instant>>,
     clock: Arc<dyn Clock>,
@@ -145,6 +148,9 @@ struct Mux {
 
 impl Mux {
     fn submit(self: &Arc<Self>, job: Job) {
+        if job.kind == Kind::Stat {
+            self.stats_outstanding.fetch_add(1, Ordering::AcqRel);
+        }
         self.queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -160,7 +166,11 @@ impl Mux {
         loop {
             let lanes = self.lanes.load(Ordering::Acquire);
             let outstanding = self.outstanding.load(Ordering::Acquire);
-            if lanes >= self.max_lanes || (lanes > 0 && outstanding <= lanes * self.depth) {
+            let stats = self.stats_outstanding.load(Ordering::Acquire);
+            // Articles share a lane `depth` deep; every STAT wants its own
+            // lane, so intake can use its whole share of connections.
+            let wanted = (outstanding - stats.min(outstanding)).div_ceil(self.depth) + stats;
+            if lanes >= self.max_lanes || (lanes > 0 && wanted <= lanes) {
                 return;
             }
             if self
@@ -212,8 +222,9 @@ impl Mux {
         loop {
             let front = queue.front()?;
             if front.reply.is_closed() {
-                queue.pop_front();
-                self.outstanding.fetch_sub(1, Ordering::AcqRel);
+                if let Some(gone) = queue.pop_front() {
+                    self.forget(&gone);
+                }
                 continue;
             }
             let room = match front.kind {
@@ -234,8 +245,9 @@ impl Mux {
         while taken.len() < max {
             let Some(front) = queue.front() else { break };
             if front.reply.is_closed() {
-                queue.pop_front();
-                self.outstanding.fetch_sub(1, Ordering::AcqRel);
+                if let Some(gone) = queue.pop_front() {
+                    self.forget(&gone);
+                }
                 continue;
             }
             if front.kind != Kind::Stat {
@@ -263,8 +275,16 @@ impl Mux {
             .push_front(job);
     }
 
-    fn finish(&self, job: Job, reply: Reply) {
+    /// Takes a job that will not be answered out of the counts.
+    fn forget(&self, job: &Job) {
         self.outstanding.fetch_sub(1, Ordering::AcqRel);
+        if job.kind == Kind::Stat {
+            self.stats_outstanding.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn finish(&self, job: Job, reply: Reply) {
+        self.forget(&job);
         let _ = job.reply.send(reply);
     }
 }
@@ -819,6 +839,7 @@ impl NzbNntpArticleSource {
                     queue: Mutex::new(VecDeque::new()),
                     wake: Notify::new(),
                     outstanding: Arc::new(AtomicUsize::new(0)),
+                    stats_outstanding: AtomicUsize::new(0),
                     penalty_until: Mutex::new(None),
                     clock: config.clock.clone(),
                     lanes: AtomicUsize::new(0),
