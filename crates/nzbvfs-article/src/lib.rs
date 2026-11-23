@@ -13,6 +13,7 @@ mod error;
 mod metrics;
 mod miss;
 mod nzb_nntp;
+pub mod priority;
 mod repair;
 pub mod telemetry;
 mod yenc;
@@ -24,6 +25,7 @@ pub use metrics::{ArticleMetrics, Metrics};
 pub use miss::{Clock, MissCache, SystemClock};
 pub use nzb_nntp::{DEFAULT_PIPELINE_DEPTH, NzbNntpArticleSource};
 pub use nzbvfs_nzb::MessageId;
+pub use priority::{FetchClass, PriorityArticleSource, PriorityStats};
 pub use repair::{
     RepairBudget, RepairCounters, RepairError, RepairMetrics, RepairSink, repair_blocks,
 };

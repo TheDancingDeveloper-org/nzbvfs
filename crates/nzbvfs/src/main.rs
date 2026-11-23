@@ -37,7 +37,7 @@ use std::time::Duration;
 use atlas::config::UsenetServer;
 use nzbvfs_article::{
     A4fArticleSource, ArticleSource, AtlasArticleSource, DEFAULT_PIPELINE_DEPTH,
-    NzbNntpArticleSource, Presence, RepairSink, SourceConfig,
+    NzbNntpArticleSource, Presence, PriorityArticleSource, RepairSink, SourceConfig,
 };
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_catalog::Catalog;
@@ -163,7 +163,7 @@ impl NntpClient {
 
 /// The selected client's source, with or without the durable segment cache in
 /// front of it.
-enum Source {
+enum Backend {
     Direct(AtlasArticleSource),
     Cached(Fetcher<AtlasArticleSource>),
     A4fDirect(A4fArticleSource),
@@ -172,27 +172,50 @@ enum Source {
     NzbNntpCached(Fetcher<NzbNntpArticleSource>),
 }
 
-impl ArticleSource for Source {
+impl ArticleSource for Backend {
     async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
         match self {
-            Source::Direct(source) => ArticleSource::fetch(source, id, hint).await,
-            Source::Cached(fetcher) => fetcher.get(id, hint).await,
-            Source::A4fDirect(source) => ArticleSource::fetch(source, id, hint).await,
-            Source::A4fCached(fetcher) => fetcher.get(id, hint).await,
-            Source::NzbNntpDirect(source) => ArticleSource::fetch(source, id, hint).await,
-            Source::NzbNntpCached(fetcher) => fetcher.get(id, hint).await,
+            Backend::Direct(source) => ArticleSource::fetch(source, id, hint).await,
+            Backend::Cached(fetcher) => fetcher.get(id, hint).await,
+            Backend::A4fDirect(source) => ArticleSource::fetch(source, id, hint).await,
+            Backend::A4fCached(fetcher) => fetcher.get(id, hint).await,
+            Backend::NzbNntpDirect(source) => ArticleSource::fetch(source, id, hint).await,
+            Backend::NzbNntpCached(fetcher) => fetcher.get(id, hint).await,
         }
     }
 
     /// STAT only: the cache and its counters are not touched.
     async fn exists(&self, id: &MessageId) -> Presence {
         match self {
-            Source::Direct(source) => ArticleSource::exists(source, id).await,
-            Source::Cached(fetcher) => ArticleSource::exists(fetcher.source(), id).await,
-            Source::A4fDirect(source) => ArticleSource::exists(source, id).await,
-            Source::A4fCached(fetcher) => ArticleSource::exists(fetcher.source(), id).await,
-            Source::NzbNntpDirect(source) => ArticleSource::exists(source, id).await,
-            Source::NzbNntpCached(fetcher) => ArticleSource::exists(fetcher.source(), id).await,
+            Backend::Direct(source) => ArticleSource::exists(source, id).await,
+            Backend::Cached(fetcher) => ArticleSource::exists(fetcher.source(), id).await,
+            Backend::A4fDirect(source) => ArticleSource::exists(source, id).await,
+            Backend::A4fCached(fetcher) => ArticleSource::exists(fetcher.source(), id).await,
+            Backend::NzbNntpDirect(source) => ArticleSource::exists(source, id).await,
+            Backend::NzbNntpCached(fetcher) => ArticleSource::exists(fetcher.source(), id).await,
+        }
+    }
+}
+
+/// The backend, behind the fetch-priority wrapper when `NZBVFS_FETCH_PRIORITY`
+/// is on (WI-4501). Off, every call goes straight to the backend.
+enum Source {
+    Plain(Backend),
+    Priority(PriorityArticleSource<Backend>),
+}
+
+impl ArticleSource for Source {
+    async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+        match self {
+            Source::Plain(source) => ArticleSource::fetch(source, id, hint).await,
+            Source::Priority(source) => ArticleSource::fetch(source, id, hint).await,
+        }
+    }
+
+    async fn exists(&self, id: &MessageId) -> Presence {
+        match self {
+            Source::Plain(source) => ArticleSource::exists(source, id).await,
+            Source::Priority(source) => ArticleSource::exists(source, id).await,
         }
     }
 }
@@ -361,19 +384,37 @@ async fn run() -> io::Result<()> {
     }
     let nzb_nntp =
         || NzbNntpArticleSource::with_pipeline(&servers, SourceConfig::default(), pipeline);
-    let source = match (client, cache.clone()) {
+    let backend = match (client, cache.clone()) {
         (NntpClient::Atlas, Some(cache)) => {
-            Source::Cached(Fetcher::new(AtlasArticleSource::new(&servers), cache))
+            Backend::Cached(Fetcher::new(AtlasArticleSource::new(&servers), cache))
         }
-        (NntpClient::Atlas, None) => Source::Direct(AtlasArticleSource::new(&servers)),
+        (NntpClient::Atlas, None) => Backend::Direct(AtlasArticleSource::new(&servers)),
         (NntpClient::A4f, Some(cache)) => {
-            Source::A4fCached(Fetcher::new(A4fArticleSource::new(&servers), cache))
+            Backend::A4fCached(Fetcher::new(A4fArticleSource::new(&servers), cache))
         }
-        (NntpClient::A4f, None) => Source::A4fDirect(A4fArticleSource::new(&servers)),
+        (NntpClient::A4f, None) => Backend::A4fDirect(A4fArticleSource::new(&servers)),
         (NntpClient::NzbNntp, Some(cache)) => {
-            Source::NzbNntpCached(Fetcher::new(nzb_nntp(), cache))
+            Backend::NzbNntpCached(Fetcher::new(nzb_nntp(), cache))
         }
-        (NntpClient::NzbNntp, None) => Source::NzbNntpDirect(nzb_nntp()),
+        (NntpClient::NzbNntp, None) => Backend::NzbNntpDirect(nzb_nntp()),
+    };
+    // WI-4501: urgent reads before read-ahead at the client's door. Off until
+    // oversight's paced bench passes, and then the pre-WI-4501 path exactly.
+    let fetch_priority = env_flag("NZBVFS_FETCH_PRIORITY", false)?;
+    let source = if fetch_priority {
+        let connections: usize = servers.iter().map(|s| s.connections() as usize).sum();
+        let slots = match client {
+            NntpClient::NzbNntp => connections * pipeline,
+            _ => connections,
+        };
+        log::info!(
+            "nzbvfs: fetch priority on (NZBVFS_FETCH_PRIORITY=1): urgent before read-ahead, \
+             {slots} client slots"
+        );
+        Source::Priority(PriorityArticleSource::new(backend, slots))
+    } else {
+        log::info!("nzbvfs: fetch priority off (NZBVFS_FETCH_PRIORITY=0): FIFO at the client");
+        Source::Plain(backend)
     };
     let sink: Arc<dyn RepairSink> = match cache.clone() {
         Some(cache) => cache,
@@ -451,6 +492,7 @@ async fn run() -> io::Result<()> {
             .with_prefetch(prefetch)
             .with_prefetch_window(prefetch_window_mib * 1024 * 1024)
             .with_fair_share(fair_share)
+            .with_burst_at_read(fetch_priority)
             .with_streaming(
                 env_u32("NZBVFS_STREAM_INFLIGHT", 128)?.max(1) as usize,
                 u64::from(env_u32("NZBVFS_STREAM_WINDOW_FLOOR_MIB", 64)?) * 1024 * 1024,

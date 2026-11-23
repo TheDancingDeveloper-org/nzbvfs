@@ -367,11 +367,24 @@ impl<S: ByteSource> Volume<S> {
             (true, Some(pool)) => {
                 prefetch.burst_done = true;
                 let (head, tail) = pool.burst();
+                let at_read = pool.burst_at_read();
+                // WI-4503: follow the first read; the tail stays small.
+                let tail = if at_read {
+                    tail.min(crate::prefetch::FAIR_BURST_TAIL)
+                } else {
+                    tail
+                };
+                let head_from = if at_read { offset.min(length) } else { 0 };
                 let last_seg = self.segments.len().saturating_sub(1);
-                let head_range = (head > 0 && length > 0)
-                    .then(|| self.index_for(head.min(length) - 1).ok())
-                    .flatten()
-                    .map(|last| (0, (last + 1).min(last_seg)));
+                let head_range = (head > 0 && length > 0 && head_from < length)
+                    .then(|| {
+                        let first = self.index_for(head_from).ok()?;
+                        let last = self
+                            .index_for((head_from.saturating_add(head)).min(length) - 1)
+                            .ok()?;
+                        Some((first, (last + 1).min(last_seg)))
+                    })
+                    .flatten();
                 let tail_range = (tail > 0 && length > 0)
                     .then(|| self.index_for(length.saturating_sub(tail)).ok())
                     .flatten()
@@ -2055,6 +2068,40 @@ mod prefetch_tests {
                 ttfb < LATENCY * 2,
                 "capacity {capacity}: mid-offset TTFB {ttfb:?}"
             );
+        }
+    }
+
+    /// WI-4503: with burst-at-read on, the head burst starts at the first
+    /// read's offset; off, it is the file's head, as before.
+    #[tokio::test(start_paused = true)]
+    async fn the_head_burst_follows_the_first_read_when_asked() {
+        const SIZE: u64 = 750_000;
+        for at_read in [true, false] {
+            let source = Link::new(SIZE);
+            let volume = link_volume(source.clone(), 'a', 400, SIZE);
+            volume.attach_prefetch(&PrefetchPool::new(192).with_burst_at_read(at_read));
+            let mut buf = vec![0u8; 4096];
+            volume.read_at(200 * SIZE + 10, &mut buf).await.unwrap();
+            tokio::time::sleep(LATENCY * 60).await;
+            let fetched: Vec<u64> = source
+                .cells
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|key| {
+                    key.trim_matches(|c: char| !c.is_ascii_digit() && c != '@')
+                        .split('@')
+                        .next()
+                        .unwrap()
+                        .trim_start_matches(|c: char| !c.is_ascii_digit())
+                        .parse()
+                        .unwrap()
+                })
+                .collect();
+            let head_fetched = fetched.iter().any(|n| *n < 100);
+            let burst_at_read = fetched.iter().any(|n| (205..240).contains(n));
+            assert_eq!(head_fetched, !at_read, "at_read={at_read}: {fetched:?}");
+            assert!(burst_at_read, "at_read={at_read}: {fetched:?}");
         }
     }
 
