@@ -518,7 +518,12 @@ async fn run() -> io::Result<()> {
         env_u32("NZBVFS_REPAIR_MAX_BLOCKS_PER_HOUR", 64)?,
         Duration::from_millis(env_u64("NZBVFS_REPAIR_DEADLINE_MS", 2_000)?),
         sink,
-    );
+    )
+    .with_stream_settings(nzbvfs_engine::StreamSettings {
+        memory_bytes: env_u64("NZBVFS_REPAIR_MEMORY_MIB", 256)?.max(1) * 1024 * 1024,
+        fetch_window: env_u32("NZBVFS_REPAIR_FETCH_WINDOW", 16)?.max(1) as usize,
+        ..nzbvfs_engine::StreamSettings::default()
+    });
     // Readahead only pays when fetched articles are kept (#32).
     let prefetch = if cache.is_some() {
         env_u32("NZBVFS_PREFETCH_CONCURRENCY", 192)? as usize

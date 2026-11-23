@@ -11,17 +11,21 @@
 //! be read, opens exactly as it did before this module existed.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use atlas::parity::{self, Par2Inspection};
 use bytes::Bytes;
+use futures_util::StreamExt;
+use nzbvfs_article::priority::{FetchClass, with_class};
 use nzbvfs_article::{
     ArticleError, Decoded, MessageId, RepairBudget, RepairCounters, RepairSink, SizeHint, YencMeta,
     repair_blocks,
 };
 use nzbvfs_nzb::{Nzb, NzbFile};
+use par_rs::packet::SliceChecksum;
+use par_rs::stream::{FileLayout, StreamingSliceAssembler};
 use serde::{Deserialize, Serialize};
 
 use crate::classify;
@@ -45,7 +49,63 @@ pub const REPAIR_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// release, read by a member or not, so callers pass all of them. This is the
 /// one size rule: intake completeness and repair both use it.
 pub fn repair_set_exceeds_cap(lengths: impl IntoIterator<Item = u64>) -> bool {
-    lengths.into_iter().fold(0u64, u64::saturating_add) > REPAIR_MAX_BYTES
+    repair_set_exceeds(lengths, REPAIR_MAX_BYTES)
+}
+
+/// [`repair_set_exceeds_cap`] against an explicit cap.
+pub fn repair_set_exceeds(lengths: impl IntoIterator<Item = u64>, cap: u64) -> bool {
+    lengths.into_iter().fold(0u64, u64::saturating_add) > cap
+}
+
+/// Default memory a streamed repair may track (`NZBVFS_REPAIR_MEMORY_MIB`).
+pub const STREAM_DEFAULT_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+/// Default concurrent article fetches of a streamed repair
+/// (`NZBVFS_REPAIR_FETCH_WINDOW`).
+pub const STREAM_DEFAULT_FETCH_WINDOW: usize = 16;
+/// Slices solved per call, which bounds the solver's output buffers.
+pub const STREAM_SOLVE_GROUP: usize = 16;
+
+/// How a repair that would not fit in memory is streamed instead.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamSettings {
+    /// Sets bigger than this are repaired by streaming, not in memory.
+    pub in_memory_cap: u64,
+    /// Memory a streamed repair may track: the syndrome bank, the recovery
+    /// slices on their way into it, the staging slices and the solver output.
+    pub memory_bytes: u64,
+    /// Articles fetched concurrently.
+    pub fetch_window: usize,
+}
+
+impl Default for StreamSettings {
+    fn default() -> Self {
+        StreamSettings {
+            in_memory_cap: REPAIR_MAX_BYTES,
+            memory_bytes: STREAM_DEFAULT_MEMORY_BYTES,
+            fetch_window: STREAM_DEFAULT_FETCH_WINDOW,
+        }
+    }
+}
+
+/// What streamed repairs did, shared by every session of a policy.
+#[derive(Debug, Default)]
+pub struct StreamedStats {
+    runs: AtomicU64,
+    peak_tracked_bytes: AtomicU64,
+}
+
+impl StreamedStats {
+    /// Streamed repairs started.
+    pub fn runs(&self) -> u64 {
+        self.runs.load(Ordering::Relaxed)
+    }
+
+    /// The largest memory any streamed repair tracked: tracked exponents,
+    /// recovery slices in flight, staging, solver output and the repaired
+    /// articles, in bytes. It does not depend on the release size.
+    pub fn peak_tracked_bytes(&self) -> u64 {
+        self.peak_tracked_bytes.load(Ordering::Relaxed)
+    }
 }
 /// The most recovery data one repair may hold, counting the volumes it keeps
 /// and the slices it hands to the arithmetic. The session drops the cached
@@ -196,6 +256,8 @@ pub struct RepairSession<S: ByteSource> {
     status: Arc<RepairStatus>,
     sink: Arc<dyn RepairSink>,
     deadline: Duration,
+    stream: StreamSettings,
+    streamed: Arc<StreamedStats>,
     busy: AtomicBool,
     /// Woken whenever a repair finishes, so a read that found the session
     /// busy can wait instead of failing.
@@ -526,10 +588,10 @@ impl<S: ByteSource> RepairSession<S> {
             .flatten()
             .and_then(|file| self.layout.files.get(file))
             .ok_or(RepairFailure::NotCovered)?;
-        if repair_set_exceeds_cap(self.descriptors.iter().map(|d| d.length)) {
-            self.counters.too_large();
-            return Err(RepairFailure::TooLarge);
-        }
+        let streamed = repair_set_exceeds(
+            self.descriptors.iter().map(|d| d.length),
+            self.stream.in_memory_cap,
+        );
         // The missing article's window: the previous article's end and the
         // next article's start. A yEnc poster writes contiguous extents, so
         // the gap is exactly the article that could not be read.
@@ -547,6 +609,13 @@ impl<S: ByteSource> RepairSession<S> {
                 "segment {seg_index} of {volume:?} covers {begin}..{end} of {}",
                 target.length
             )));
+        }
+        if streamed {
+            // Too big to hold: fold every slice into the syndromes as it
+            // streams past, and never load the set.
+            return self
+                .repair_streamed(target_index, seg_index, begin, end, &resolved)
+                .await;
         }
         // Assemble every other article of the set. A slice is present when
         // every byte of it was read; one failed article leaves its slices
@@ -754,6 +823,463 @@ impl<S: ByteSource> RepairSession<S> {
             decoded,
             blocks: wanted.len(),
         })
+    }
+
+    /// Repair by streaming: every slice of the set is fetched once, folded
+    /// into the syndrome bank and dropped, so memory follows the damage and
+    /// the block size, never the release size. Every damaged slice is solved
+    /// in this one pass; the repaired articles are written to the sink only
+    /// after all of them verified, so an aborted repair leaves nothing behind.
+    ///
+    /// Fetches run at [`FetchClass::Background`], never `Urgent`, so a repair
+    /// of minutes cannot take a player's connection slots.
+    async fn repair_streamed(
+        &self,
+        target_index: usize,
+        seg_index: usize,
+        begin: u64,
+        end: u64,
+        resolved: &[Option<usize>],
+    ) -> Result<RepairOutcome, RepairFailure> {
+        with_class(
+            FetchClass::Background,
+            self.repair_streamed_inner(target_index, seg_index, begin, end, resolved),
+        )
+        .await
+    }
+
+    async fn repair_streamed_inner(
+        &self,
+        target_index: usize,
+        seg_index: usize,
+        begin: u64,
+        end: u64,
+        resolved: &[Option<usize>],
+    ) -> Result<RepairOutcome, RepairFailure> {
+        fn join<T>(
+            result: Result<Result<T, String>, tokio::task::JoinError>,
+        ) -> Result<T, RepairFailure> {
+            result
+                .map_err(|error| RepairFailure::Repair(error.to_string()))?
+                .map_err(RepairFailure::Repair)
+        }
+        let settings = self.stream;
+        let block_size =
+            usize::try_from(self.layout.block_size).map_err(|_| RepairFailure::TooLarge)?;
+        if block_size == 0 {
+            return Err(RepairFailure::Geometry(
+                "the PAR2 block size is zero".into(),
+            ));
+        }
+        let block = self.layout.block_size;
+        let window = settings.fetch_window.max(1);
+        let staging_slices = 2 * window + 2;
+        let overhead = staging_slices + STREAM_SOLVE_GROUP;
+        let budget_slices = usize::try_from(settings.memory_bytes / block).unwrap_or(usize::MAX);
+        // The bank and the recovery slices on their way into it each hold `t`
+        // blocks at once, so `t` is bounded by half of what is left.
+        let max_t = budget_slices.saturating_sub(overhead) / 2;
+        let target = &self.descriptors[target_index];
+        let gap_slices = usize::try_from((end - 1) / block - begin / block + 1)
+            .map_err(|_| RepairFailure::TooLarge)?;
+        if max_t < gap_slices {
+            self.counters.too_large();
+            return Err(RepairFailure::TooLarge);
+        }
+        let t = max_t.min(self.layout.usable_recovery).min(gap_slices + 32);
+        self.streamed.runs.fetch_add(1, Ordering::Relaxed);
+        let mut tracked = ((2 * t + overhead) as u64) * block;
+        self.streamed
+            .peak_tracked_bytes
+            .fetch_max(tracked, Ordering::Relaxed);
+
+        // Checksums for every file of the set: the assembler verifies each
+        // slice against them, and the solved slices are checked the same way.
+        let index = fetch_volume(self.source.as_ref(), &self.layout.index, INDEX_SCAN_CAP)
+            .await
+            .map_err(|error| {
+                RepairFailure::Unverified(format!("PAR2 index unreadable: {error}"))
+            })?;
+        let inspection = parity::inspect(&index);
+        let mut file_ids: Vec<[u8; 16]> = Vec::with_capacity(self.layout.files.len());
+        let mut file_layouts: Vec<FileLayout> = Vec::with_capacity(self.layout.files.len());
+        for file in &self.layout.files {
+            let desc = inspection
+                .files
+                .iter()
+                .find(|desc| {
+                    desc.set_id == self.layout.set_id
+                        && desc.name == file.name
+                        && desc.length == file.size
+                        && (file.md5_16k == [0u8; 16] || desc.md5_16k == file.md5_16k)
+                })
+                .ok_or_else(|| {
+                    RepairFailure::Unverified("the PAR2 index no longer describes this file".into())
+                })?;
+            let slices = usize::try_from(file.slices).unwrap_or(usize::MAX);
+            let ifsc = inspection
+                .ifsc
+                .iter()
+                .find(|ifsc| {
+                    ifsc.set_id == self.layout.set_id
+                        && ifsc.file_id == desc.file_id
+                        && ifsc.slices.len() == slices
+                })
+                .ok_or_else(|| {
+                    RepairFailure::Unverified(format!(
+                        "{:?} has no per-slice checksums to stream against",
+                        file.name
+                    ))
+                })?;
+            file_ids.push(desc.file_id);
+            file_layouts.push(FileLayout {
+                file_id: desc.file_id,
+                size: file.size,
+                slices: ifsc
+                    .slices
+                    .iter()
+                    .map(|(md5, crc32)| SliceChecksum {
+                        md5: *md5,
+                        crc32: *crc32,
+                    })
+                    .collect(),
+            });
+        }
+        drop(inspection);
+        drop(index);
+
+        // The recovery slices: the first `t` distinct exponents, one volume
+        // in memory at a time.
+        let mut chosen: Vec<(u32, Vec<u8>)> = Vec::with_capacity(t);
+        for volume in &self.layout.volumes {
+            if chosen.len() >= t {
+                break;
+            }
+            let stated = volume.segments.iter().fold(0u64, |total, segment| {
+                total.saturating_add(segment.encoded_bytes)
+            });
+            if stated > settings.memory_bytes {
+                self.counters.too_large();
+                return Err(RepairFailure::TooLarge);
+            }
+            let bytes = fetch_volume(self.source.as_ref(), volume, RECOVERY_SCAN_CAP)
+                .await
+                .map_err(RepairFailure::Repair)?;
+            let inspection = parity::inspect(&bytes);
+            for slice in &inspection.recovery {
+                if chosen.len() >= t {
+                    break;
+                }
+                if slice.set_id != self.layout.set_id
+                    || u64::try_from(slice.available).ok() != Some(slice.data_len)
+                    || slice.data_len != block
+                    || chosen
+                        .iter()
+                        .any(|(exponent, _)| *exponent == slice.exponent)
+                {
+                    continue;
+                }
+                let from = slice.data_offset;
+                let Some(data) = bytes.get(from..from.saturating_add(block_size)) else {
+                    continue;
+                };
+                chosen.push((slice.exponent, data.to_vec()));
+            }
+        }
+        if chosen.len() < gap_slices {
+            return Err(RepairFailure::Repair(format!(
+                "{} whole recovery slices where {gap_slices} are needed",
+                chosen.len()
+            )));
+        }
+        let exponents: Vec<u32> = chosen.iter().map(|(exponent, _)| *exponent).collect();
+        let mut assembler = StreamingSliceAssembler::new(
+            block_size,
+            file_layouts,
+            &exponents,
+            par_rs::gf16::simd::Kernel::detect(),
+            staging_slices * block_size,
+        )
+        .map_err(|error| RepairFailure::Repair(error.to_string()))?;
+        // The assembler numbers slices in file-id order. The layout's numbers
+        // are what the rest of the engine uses, so they must agree.
+        let mut assembled: Vec<usize> = Vec::with_capacity(file_ids.len());
+        for (position, file) in self.layout.files.iter().enumerate() {
+            let at = assembler
+                .files()
+                .iter()
+                .position(|candidate| candidate.file_id == file_ids[position])
+                .ok_or_else(|| RepairFailure::Geometry("file missing from the assembler".into()))?;
+            if file.slices > 0
+                && assembler.global_slice(at, 0) != usize::try_from(file.first_slice).ok()
+            {
+                return Err(RepairFailure::Geometry(format!(
+                    "slice numbering of {:?} differs from the PAR2 set's",
+                    file.name
+                )));
+            }
+            assembled.push(at);
+        }
+        for (exponent, data) in chosen {
+            assembler
+                .push_recovery(exponent, &data)
+                .map_err(|error| RepairFailure::Repair(error.to_string()))?;
+        }
+        let assembler = Arc::new(Mutex::new(assembler));
+
+        // Every article of the set but the target, which is known missing.
+        // `extents[descriptor][segment]` stays `None` for an article that
+        // could not be had.
+        let mut extents: HashMap<usize, Vec<Option<(u64, u64)>>> = HashMap::new();
+        let mut jobs: Vec<(usize, usize, usize, SegmentRef)> = Vec::new();
+        for (di, descriptor) in self.descriptors.iter().enumerate() {
+            let Some(li) = resolved.get(di).copied().flatten() else {
+                continue;
+            };
+            extents.insert(di, vec![None; descriptor.segments.len()]);
+            for (si, segment) in descriptor.segments.iter().enumerate() {
+                if di == target_index && si == seg_index {
+                    continue;
+                }
+                jobs.push((di, si, li, segment.clone()));
+            }
+        }
+        let mut fetched = futures_util::stream::iter(jobs)
+            .map(|(di, si, li, segment)| async move {
+                let outcome =
+                    with_class(FetchClass::Background, self.fetch_for_stream(&segment)).await;
+                (di, si, li, outcome)
+            })
+            .buffer_unordered(window);
+        while let Some((di, si, li, outcome)) = fetched.next().await {
+            let decoded = match outcome? {
+                Ok(decoded) => decoded,
+                // A gone or corrupt article is damage the parity covers.
+                Err(ArticleError::Missing { .. } | ArticleError::Corrupt { .. }) => continue,
+                // Anything else says nothing about the article: stop, and
+                // leave the cache as it was.
+                Err(error) => return Err(RepairFailure::Repair(error.to_string())),
+            };
+            if decoded.end <= decoded.begin || decoded.end > self.descriptors[di].length {
+                continue;
+            }
+            if let Some(slot) = extents.get_mut(&di).and_then(|list| list.get_mut(si)) {
+                *slot = Some((decoded.begin, decoded.end));
+            }
+            let assembler = assembler.clone();
+            let (file_id, offset, data) = (file_ids[li], decoded.begin, decoded.data);
+            join(
+                tokio::task::spawn_blocking(move || {
+                    assembler
+                        .lock()
+                        .map_err(|_| "the streaming assembler is poisoned".to_string())?
+                        .push_chunk(&file_id, offset, &data)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                })
+                .await,
+            )?;
+        }
+        drop(fetched);
+
+        // Name the damage: each run of missing articles is a hole between two
+        // articles that arrived. A single missing article has known extents,
+        // so it can be written back whole.
+        struct Gap {
+            file: usize,
+            descriptor: usize,
+            segment: usize,
+            begin: u64,
+            data: Vec<u8>,
+        }
+        let mut gaps: Vec<Gap> = Vec::new();
+        {
+            let mut guard = assembler
+                .lock()
+                .map_err(|_| RepairFailure::Repair("the streaming assembler is poisoned".into()))?;
+            let mut order: Vec<usize> = extents.keys().copied().collect();
+            order.sort_unstable();
+            for di in order {
+                let list = &extents[&di];
+                let li = resolved[di].ok_or(RepairFailure::NotCovered)?;
+                let length = self.descriptors[di].length;
+                let mut at = 0;
+                while at < list.len() {
+                    if list[at].is_some() {
+                        at += 1;
+                        continue;
+                    }
+                    let first = at;
+                    while at < list.len() && list[at].is_none() {
+                        at += 1;
+                    }
+                    let last = at - 1;
+                    let from = if first == 0 {
+                        0
+                    } else {
+                        list[first - 1].map_or(0, |e| e.1)
+                    };
+                    let to = if last + 1 == list.len() {
+                        length
+                    } else {
+                        list[last + 1].map_or(length, |e| e.0)
+                    };
+                    if to <= from {
+                        return Err(RepairFailure::Geometry(format!(
+                            "articles {first}..={last} of {:?} leave no gap",
+                            self.descriptors[di].name
+                        )));
+                    }
+                    guard.mark_range_damaged(&file_ids[li], from, to - from);
+                    let is_target = di == target_index && (first..=last).contains(&seg_index);
+                    if first == last {
+                        let size =
+                            usize::try_from(to - from).map_err(|_| RepairFailure::TooLarge)?;
+                        gaps.push(Gap {
+                            file: assembled[li],
+                            descriptor: di,
+                            segment: first,
+                            begin: from,
+                            data: vec![0u8; size],
+                        });
+                    } else if is_target {
+                        return Err(RepairFailure::Repair(
+                            "the articles around the target are missing too".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        let gap_bytes: u64 = gaps.iter().map(|gap| gap.data.len() as u64).sum();
+        tracked = tracked.saturating_add(gap_bytes);
+        self.streamed
+            .peak_tracked_bytes
+            .fetch_max(tracked, Ordering::Relaxed);
+        let target_gap = gaps
+            .iter()
+            .position(|gap| gap.descriptor == target_index && gap.segment == seg_index)
+            .ok_or_else(|| {
+                RepairFailure::Geometry("the target article was not found missing".into())
+            })?;
+
+        let (wanted, ready) = {
+            let guard = assembler
+                .lock()
+                .map_err(|_| RepairFailure::Repair("the streaming assembler is poisoned".into()))?;
+            let mut wanted = guard.damaged_slices();
+            wanted.extend(guard.pending_slices());
+            wanted.sort_unstable();
+            wanted.dedup();
+            (wanted, guard.can_solve_now())
+        };
+        if wanted.is_empty() {
+            return Err(RepairFailure::Geometry(
+                "no slice of the set is damaged".into(),
+            ));
+        }
+        if !self.budget.try_take(wanted.len()) {
+            self.counters.budget_denied();
+            return Err(RepairFailure::Budget);
+        }
+        if !ready {
+            return Err(RepairFailure::Repair(format!(
+                "{} slices are damaged and {} recovery slices are tracked",
+                wanted.len(),
+                exponents.len()
+            )));
+        }
+        for group in wanted.chunks(STREAM_SOLVE_GROUP) {
+            let (solver, group) = (assembler.clone(), group.to_vec());
+            let solved = join(
+                tokio::task::spawn_blocking(move || {
+                    solver
+                        .lock()
+                        .map_err(|_| "the streaming assembler is poisoned".to_string())?
+                        .solve_selected_slices(&group)
+                        .map_err(|error| error.to_string())
+                })
+                .await,
+            )?;
+            let guard = assembler
+                .lock()
+                .map_err(|_| RepairFailure::Repair("the streaming assembler is poisoned".into()))?;
+            for (global, data) in solved {
+                let (file, local) = guard.locate_global(global).ok_or_else(|| {
+                    RepairFailure::Unverified("recovered slice outside the set".into())
+                })?;
+                let expected = guard
+                    .files()
+                    .get(file)
+                    .and_then(|layout| layout.slices.get(local))
+                    .ok_or_else(|| {
+                        RepairFailure::Unverified("recovered slice outside the file".into())
+                    })?;
+                let (crc, md5) = par_rs::hasher::slice_checksums(&data);
+                if crc != expected.crc32 || md5 != expected.md5 {
+                    return Err(RepairFailure::Unverified(format!(
+                        "slice {local} of file {file} does not match its PAR2 checksum"
+                    )));
+                }
+                let slice_start = (local as u64) * block;
+                let slice_end = slice_start.saturating_add(block);
+                for gap in gaps.iter_mut().filter(|gap| gap.file == file) {
+                    let gap_end = gap.begin + gap.data.len() as u64;
+                    let (from, to) = (slice_start.max(gap.begin), slice_end.min(gap_end));
+                    if to <= from {
+                        continue;
+                    }
+                    let source = (from - slice_start) as usize..(to - slice_start) as usize;
+                    let sink = (from - gap.begin) as usize..(to - gap.begin) as usize;
+                    gap.data[sink].copy_from_slice(&data[source]);
+                }
+            }
+        }
+
+        // Every slice verified: now, and only now, write.
+        let mut outcome = None;
+        for (index, gap) in gaps.into_iter().enumerate() {
+            let id = MessageId::parse(
+                &self.descriptors[gap.descriptor].segments[gap.segment].message_id,
+            )
+            .map_err(|error| RepairFailure::Geometry(error.to_string()))?;
+            let decoded = Decoded {
+                begin: gap.begin,
+                end: gap.begin + gap.data.len() as u64,
+                data: Bytes::from(gap.data),
+                crc_ok: Some(true),
+                meta: YencMeta::default(),
+            };
+            self.sink.store(&id, &decoded);
+            if index == target_gap {
+                outcome = Some(decoded);
+            }
+        }
+        log::info!(
+            "nzbvfs: streamed repair release={} volume={} slices={} tracked_bytes={tracked}",
+            self.release,
+            target.name,
+            wanted.len()
+        );
+        let decoded =
+            outcome.ok_or_else(|| RepairFailure::Repair("the target was not repaired".into()))?;
+        Ok(RepairOutcome {
+            decoded,
+            blocks: wanted.len(),
+        })
+    }
+
+    /// One article for a streamed repair, keeping the fetch error's kind: a
+    /// missing article is damage, anything else aborts the repair.
+    async fn fetch_for_stream(
+        &self,
+        segment: &SegmentRef,
+    ) -> Result<Result<Decoded, ArticleError>, RepairFailure> {
+        let id = MessageId::parse(&segment.message_id)
+            .map_err(|error| RepairFailure::Geometry(error.to_string()))?;
+        Ok(self
+            .source
+            .fetch(&id, SizeHint::encoded(segment.encoded_bytes))
+            .await)
     }
 
     /// Check the reconstructed slices against what the PAR2 set recorded for
@@ -1039,6 +1565,8 @@ pub struct RepairPolicy {
     sink: Arc<dyn RepairSink>,
     counters: Arc<RepairCounters>,
     budget: Arc<RepairBudget>,
+    stream: StreamSettings,
+    streamed: Arc<StreamedStats>,
 }
 
 impl RepairPolicy {
@@ -1049,7 +1577,19 @@ impl RepairPolicy {
             sink,
             counters: Arc::new(RepairCounters::default()),
             budget: Arc::new(RepairBudget::new(max_blocks_per_hour)),
+            stream: StreamSettings::default(),
+            streamed: Arc::new(StreamedStats::default()),
         }
+    }
+
+    /// Set the streamed-repair limits (see [`StreamSettings`]).
+    pub fn with_stream_settings(mut self, stream: StreamSettings) -> Self {
+        self.stream = stream;
+        self
+    }
+
+    pub fn streamed_stats(&self) -> Arc<StreamedStats> {
+        self.streamed.clone()
     }
 
     pub fn deadline(&self) -> Duration {
@@ -1091,6 +1631,8 @@ impl RepairPolicy {
             status,
             sink: self.sink.clone(),
             deadline: self.deadline,
+            stream: self.stream,
+            streamed: self.streamed.clone(),
             busy: AtomicBool::new(false),
             idle: tokio::sync::Notify::new(),
             release: release.to_string(),
@@ -1214,6 +1756,8 @@ mod resolve_tests {
             status: Arc::new(RepairStatus::default()),
             sink: Arc::new(NullRepairSink),
             deadline: Duration::from_secs(5),
+            stream: StreamSettings::default(),
+            streamed: Arc::new(StreamedStats::default()),
             busy: AtomicBool::new(false),
             idle: tokio::sync::Notify::new(),
             release: "test".into(),
