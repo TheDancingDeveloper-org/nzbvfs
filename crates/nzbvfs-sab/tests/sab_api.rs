@@ -108,12 +108,25 @@ async fn fixture_release(missing: bool) -> FixtureRelease {
 struct GateSource {
     inner: Arc<AtlasArticleSource>,
     gate: Arc<tokio::sync::Semaphore>,
+    /// `Some`: STAT answers Missing for these message-ids and Present for the
+    /// rest. `None`: the source cannot STAT (Unknown), as before WI-4506.
+    missing: Option<std::collections::HashSet<String>>,
 }
 
 impl ByteSource for GateSource {
     async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
         let _permit = self.gate.clone().acquire_owned().await.expect("gate open");
         ArticleSource::fetch(self.inner.as_ref(), id, hint).await
+    }
+
+    async fn exists(&self, id: &MessageId) -> nzbvfs_engine::Presence {
+        match &self.missing {
+            Some(missing) if missing.contains(id.as_str()) => nzbvfs_engine::Presence::Missing {
+                tried: vec!["fake".into()],
+            },
+            Some(_) => nzbvfs_engine::Presence::Present,
+            None => nzbvfs_engine::Presence::Unknown(ArticleError::Timeout),
+        }
     }
 }
 
@@ -144,6 +157,18 @@ async fn start_service_with_complete_dir(
     complete_dir: &str,
     mount_probe: Option<MountProbeFn>,
 ) -> Harness {
+    start_service_stat(fixture, gate, cache, mount, complete_dir, mount_probe, None).await
+}
+
+async fn start_service_stat(
+    fixture: FixtureRelease,
+    gate: Arc<tokio::sync::Semaphore>,
+    cache: Option<CacheHealth>,
+    mount: PathBuf,
+    complete_dir: &str,
+    mount_probe: Option<MountProbeFn>,
+    missing: Option<std::collections::HashSet<String>>,
+) -> Harness {
     let tmp = tempfile::tempdir().unwrap();
     fs::create_dir_all(tmp.path().join("complete/tv")).unwrap();
     let catalog = Catalog::open(tmp.path().join("catalogue.sqlite")).unwrap();
@@ -155,6 +180,7 @@ async fn start_service_with_complete_dir(
     let engine = Arc::new(Engine::with_default_capacity(Arc::new(GateSource {
         inner: source,
         gate,
+        missing,
     })));
 
     let service = SabService::new(
@@ -603,6 +629,91 @@ async fn t12_failed_open_reports_failed_with_reason() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].state, State::Failed);
     assert!(rows[0].error.as_deref().is_some_and(|e| !e.is_empty()));
+}
+
+// ------------------------------------------------------------------ WI-4506
+
+fn nzb_message_ids(nzb: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(nzb);
+    let mut ids = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(start) = rest.find("<segment ") {
+        let after = &rest[start..];
+        let open = after.find('>').unwrap() + 1;
+        let close = after.find("</segment>").unwrap();
+        ids.push(
+            after[open..close]
+                .trim()
+                .replace("&lt;", "<")
+                .replace("&gt;", ">"),
+        );
+        rest = &after[close + 10..];
+    }
+    ids
+}
+
+#[tokio::test]
+async fn intake_check_fails_an_unrecoverable_job_and_publishes_nothing() {
+    let fixture = fixture_release(false).await;
+    let nzb = fixture.nzb.clone();
+    let ids = nzb_message_ids(&nzb);
+    assert!(!ids.is_empty());
+    // Every article: no data and no recovery blocks survive.
+    let missing: std::collections::HashSet<String> = ids.iter().cloned().collect();
+    let harness = start_service_stat(
+        fixture,
+        Arc::new(tokio::sync::Semaphore::new(1 << 20)),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+        COMPLETE_DIR,
+        None,
+        Some(missing),
+    )
+    .await;
+
+    let nzo_id = addfile(harness.addr, "Show.S01E03.1080p-GROUP.nzb", &nzb, "tv").await;
+    // What Sonarr polls: history filtered to this job.
+    let slot = wait_for_history(harness.addr, &nzo_id, "Failed").await;
+    assert_eq!(slot["status"], "Failed");
+    let message = slot["fail_message"].as_str().unwrap();
+    assert!(
+        message.contains("articles missing") && message.contains("recoverable"),
+        "{message}"
+    );
+    let rows = harness.catalog.members_for_nzo(&nzo_id).unwrap();
+    assert!(
+        rows.iter().all(|row| row.state == State::Failed),
+        "nothing is published"
+    );
+}
+
+#[tokio::test]
+async fn intake_check_completes_a_whole_release_and_records_it_healthy() {
+    let fixture = fixture_release(false).await;
+    let nzb = fixture.nzb.clone();
+    let harness = start_service_stat(
+        fixture,
+        Arc::new(tokio::sync::Semaphore::new(1 << 20)),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+        COMPLETE_DIR,
+        None,
+        Some(Default::default()),
+    )
+    .await;
+    let nzo_id = addfile(harness.addr, "Show.S01E04.1080p-GROUP.nzb", &nzb, "tv").await;
+    let slot = wait_for_history(harness.addr, &nzo_id, "Completed").await;
+    assert_eq!(slot["status"], "Completed");
+    let rows = harness.catalog.members_for_nzo(&nzo_id).unwrap();
+    assert!(rows.iter().all(|row| row.state == State::Ready));
+    for row in rows {
+        let health = harness
+            .catalog
+            .member_health(row.id)
+            .unwrap()
+            .expect("audited");
+        assert_eq!(health.state.as_str(), "healthy");
+    }
 }
 
 // --------------------------------------------------------------------- T13
@@ -1185,6 +1296,7 @@ async fn handler_is_callable_without_a_socket() {
     let engine = Arc::new(Engine::with_default_capacity(Arc::new(GateSource {
         inner: source,
         gate,
+        missing: None,
     })));
     let service = SabService::new(
         SabConfig {
