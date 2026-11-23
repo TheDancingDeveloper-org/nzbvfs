@@ -225,6 +225,8 @@ async fn start_service_stat(
         catalog.clone(),
         engine,
     );
+    // WI-4520: back-off in milliseconds, not seconds.
+    let service = service.with_open_retry_base(Duration::from_millis(10));
     let service = match cache {
         Some(cache) => service.with_cache_probe(Arc::new(move || cache)),
         None => service,
