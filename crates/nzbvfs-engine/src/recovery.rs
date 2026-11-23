@@ -39,6 +39,14 @@ pub const RECOVERY_SCAN_CAP: u64 = 256 * 1024 * 1024;
 /// The most source data one repair may hold in memory. Past it the read fails
 /// as it did before repair existed, and the title is counted `too_large`.
 pub const REPAIR_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Whether a release whose data volumes have these lengths needs more than
+/// `REPAIR_MAX_BYTES` to repair. `repair_locked` loads every volume of the
+/// release, read by a member or not, so callers pass all of them. This is the
+/// one size rule: intake completeness and repair both use it.
+pub fn repair_set_exceeds_cap(lengths: impl IntoIterator<Item = u64>) -> bool {
+    lengths.into_iter().fold(0u64, u64::saturating_add) > REPAIR_MAX_BYTES
+}
 /// The most recovery data one repair may hold, counting the volumes it keeps
 /// and the slices it hands to the arithmetic. The session drops the cached
 /// volumes when the repair finishes, so this bounds a repair, not a release's
@@ -518,8 +526,7 @@ impl<S: ByteSource> RepairSession<S> {
             .flatten()
             .and_then(|file| self.layout.files.get(file))
             .ok_or(RepairFailure::NotCovered)?;
-        let total_bytes: u64 = self.descriptors.iter().map(|d| d.length).sum();
-        if total_bytes > REPAIR_MAX_BYTES {
+        if repair_set_exceeds_cap(self.descriptors.iter().map(|d| d.length)) {
             self.counters.too_large();
             return Err(RepairFailure::TooLarge);
         }
