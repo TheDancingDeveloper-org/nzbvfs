@@ -193,6 +193,8 @@ pub struct Telemetry {
     priority_promotions: AtomicU64,
     priority_cancellations: AtomicU64,
     pipeline_depths: Mutex<BTreeMap<u64, (String, usize)>>,
+    /// WI-4524: size of the last STAT batch each lane sent.
+    stat_batches: Mutex<BTreeMap<u64, (String, usize)>>,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     cache_evictions: AtomicU64,
@@ -238,6 +240,7 @@ impl Telemetry {
             priority_promotions: AtomicU64::new(0),
             priority_cancellations: AtomicU64::new(0),
             pipeline_depths: Mutex::new(BTreeMap::new()),
+            stat_batches: Mutex::new(BTreeMap::new()),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             cache_evictions: AtomicU64::new(0),
@@ -266,8 +269,24 @@ impl Telemetry {
         map.insert(connection, (provider.to_string(), depth));
     }
 
+    /// Lane `connection` of `provider` sent a STAT batch of `size` (WI-4524).
+    pub fn stat_batch(&self, connection: u64, provider: &str, size: usize) {
+        let mut map = self.stat_batches.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(connection, (provider.to_string(), size));
+    }
+
+    /// The size of the last STAT batch lane `connection` sent, if it is open.
+    pub fn stat_batch_of(&self, connection: u64) -> Option<usize> {
+        let map = self.stat_batches.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&connection).map(|(_, size)| *size)
+    }
+
     /// The pipelined connection `connection` closed.
     pub fn pipeline_closed(&self, connection: u64) {
+        self.stat_batches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&connection);
         let mut map = self
             .pipeline_depths
             .lock()
@@ -631,6 +650,22 @@ impl Telemetry {
                 let _ = writeln!(
                     out,
                     "nzbvfs_nntp_pipeline_depth{{client=\"{}\",provider=\"{}\",connection=\"{connection}\"}} {depth}",
+                    Client::NzbNntp.label(),
+                    escape_label(provider),
+                );
+            }
+        }
+
+        out.push_str(
+            "# HELP nzbvfs_nntp_stat_batch STATs in the last batch each NNTP lane sent.\n\
+             # TYPE nzbvfs_nntp_stat_batch gauge\n",
+        );
+        {
+            let map = self.stat_batches.lock().unwrap_or_else(|e| e.into_inner());
+            for (connection, (provider, size)) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "nzbvfs_nntp_stat_batch{{client=\"{}\",provider=\"{}\",connection=\"{connection}\"}} {size}",
                     Client::NzbNntp.label(),
                     escape_label(provider),
                 );
