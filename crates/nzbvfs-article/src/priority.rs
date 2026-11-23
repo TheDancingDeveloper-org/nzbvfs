@@ -34,7 +34,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -77,18 +77,17 @@ pub fn current_class() -> FetchClass {
 ///
 /// Only fetches made on the read's own task are seen; articles a read waits
 /// on that the prefetcher fetches on its own tasks are not.
+///
+/// Plain atomics, no lock and no allocation: the trace is the task-local
+/// value itself (see [`with_trace`]).
 #[derive(Debug, Default)]
 pub struct ReadTrace {
-    inner: Mutex<TraceInner>,
-}
-
-#[derive(Debug, Default)]
-struct TraceInner {
-    fetches: u32,
+    fetches: AtomicU32,
     /// Fetches still waiting for admission (so far, if the read gave up).
-    unadmitted: u32,
-    max_wait: Duration,
-    classes: [bool; 4],
+    unadmitted: AtomicU32,
+    max_wait_ns: AtomicU64,
+    /// Bit per class, in [`class_index`] order.
+    classes: AtomicU8,
 }
 
 /// A [`ReadTrace`] at one instant.
@@ -119,36 +118,33 @@ impl TraceSummary {
 }
 
 impl ReadTrace {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    pub fn summary(&self) -> TraceSummary {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    fn summary(&self) -> TraceSummary {
+        let mask = self.classes.load(Ordering::Relaxed);
         TraceSummary {
-            fetches: inner.fetches,
-            unadmitted: inner.unadmitted,
-            max_wait: inner.max_wait,
-            classes: inner.classes,
+            fetches: self.fetches.load(Ordering::Relaxed),
+            unadmitted: self.unadmitted.load(Ordering::Relaxed),
+            max_wait: Duration::from_nanos(self.max_wait_ns.load(Ordering::Relaxed)),
+            classes: std::array::from_fn(|i| mask & (1 << i) != 0),
         }
     }
 
     fn begin(&self, class: FetchClass) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.fetches += 1;
-        inner.unadmitted += 1;
-        inner.classes[class_index(class)] = true;
+        self.fetches.fetch_add(1, Ordering::Relaxed);
+        self.unadmitted.fetch_add(1, Ordering::Relaxed);
+        self.classes
+            .fetch_or(1 << class_index(class), Ordering::Relaxed);
     }
 
     fn admitted(&self, wait: Duration) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.unadmitted = inner.unadmitted.saturating_sub(1);
-        inner.max_wait = inner.max_wait.max(wait);
+        let _ = self
+            .unadmitted
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        self.gave_up(wait);
     }
 
     fn gave_up(&self, wait: Duration) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.max_wait = inner.max_wait.max(wait);
+        let ns = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+        self.max_wait_ns.fetch_max(ns, Ordering::Relaxed);
     }
 }
 
@@ -162,38 +158,43 @@ fn class_index(class: FetchClass) -> usize {
 }
 
 tokio::task_local! {
-    static TRACE: Arc<ReadTrace>;
+    static TRACE: ReadTrace;
 }
 
-/// Run `future` with the fetches it makes recorded in `trace`.
-pub async fn with_trace<F: Future>(trace: Arc<ReadTrace>, future: F) -> F::Output {
-    TRACE.scope(trace, future).await
+/// Run `future` with the fetches it makes on this task recorded, and return
+/// its output with the trace's summary. The trace lives in the task-local
+/// slot, so a read costs no allocation.
+pub async fn with_trace<F: Future>(future: F) -> (F::Output, TraceSummary) {
+    TRACE
+        .scope(ReadTrace::default(), async {
+            let output = future.await;
+            (output, TRACE.with(ReadTrace::summary))
+        })
+        .await
 }
 
 /// Records a request's wait in the calling task's trace; if dropped before
 /// admission (the read timed out while queued) it records the wait so far.
 struct TraceGuard {
-    trace: Option<Arc<ReadTrace>>,
+    traced: bool,
     queued_at: tokio::time::Instant,
     admitted: bool,
 }
 
 impl TraceGuard {
     fn start(class: FetchClass) -> Self {
-        let trace = TRACE.try_with(Arc::clone).ok();
-        if let Some(trace) = &trace {
-            trace.begin(class);
-        }
+        let traced = TRACE.try_with(|trace| trace.begin(class)).is_ok();
         TraceGuard {
-            trace,
+            traced,
             queued_at: tokio::time::Instant::now(),
             admitted: false,
         }
     }
 
     fn admit(&mut self) {
-        if let Some(trace) = &self.trace {
-            trace.admitted(self.queued_at.elapsed());
+        if self.traced {
+            let wait = self.queued_at.elapsed();
+            let _ = TRACE.try_with(|trace| trace.admitted(wait));
         }
         self.admitted = true;
     }
@@ -201,10 +202,9 @@ impl TraceGuard {
 
 impl Drop for TraceGuard {
     fn drop(&mut self) {
-        if !self.admitted
-            && let Some(trace) = &self.trace
-        {
-            trace.gave_up(self.queued_at.elapsed());
+        if self.traced && !self.admitted {
+            let wait = self.queued_at.elapsed();
+            let _ = TRACE.try_with(|trace| trace.gave_up(wait));
         }
     }
 }
@@ -1283,33 +1283,27 @@ mod tests {
         // read-ahead request queues about that long.
         let first = readahead(&source, "t0");
         tokio::time::sleep(Duration::from_millis(1)).await;
-        let trace = ReadTrace::new();
         let traced = {
             let source = source.clone();
-            let trace = trace.clone();
             tokio::spawn(async move {
-                with_trace(
-                    trace,
-                    with_class(FetchClass::Readahead, async {
-                        source.fetch(&id("t1"), SizeHint::default()).await
-                    }),
-                )
+                with_trace(with_class(FetchClass::Readahead, async {
+                    source.fetch(&id("t1"), SizeHint::default()).await
+                }))
                 .await
             })
         };
         first.await.unwrap().unwrap();
-        traced.await.unwrap().unwrap();
-        let summary = trace.summary();
+        let (fetched, summary) = traced.await.unwrap();
+        fetched.unwrap();
         assert_eq!(summary.class_label(), "readahead");
         assert_eq!((summary.fetches, summary.unadmitted), (1, 0));
         assert!(summary.max_wait >= ARTICLE / 2, "{summary:?}");
         // An untraced task, and an urgent one, are labelled apart.
-        let urgent = ReadTrace::new();
-        with_trace(urgent.clone(), source.fetch(&id("t2"), SizeHint::default()))
-            .await
-            .unwrap();
-        assert_eq!(urgent.summary().class_label(), "urgent");
-        assert_eq!(ReadTrace::new().summary().class_label(), "none");
+        let (fetched, urgent) = with_trace(source.fetch(&id("t2"), SizeHint::default())).await;
+        fetched.unwrap();
+        assert_eq!(urgent.class_label(), "urgent");
+        let (_, none) = with_trace(async {}).await;
+        assert_eq!(none.class_label(), "none");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1317,18 +1311,13 @@ mod tests {
         let source = Arc::new(PriorityArticleSource::with_reserve(Fake::new(1), 1, 0));
         let first = readahead(&source, "q0");
         tokio::time::sleep(Duration::from_millis(1)).await;
-        let trace = ReadTrace::new();
-        let queued = with_trace(
-            trace.clone(),
-            with_class(
-                FetchClass::Readahead,
-                tokio::time::timeout(ARTICLE / 4, source.fetch(&id("q1"), SizeHint::default())),
-            ),
-        )
+        let (queued, summary) = with_trace(with_class(
+            FetchClass::Readahead,
+            tokio::time::timeout(ARTICLE / 4, source.fetch(&id("q1"), SizeHint::default())),
+        ))
         .await;
         assert!(queued.is_err());
         first.await.unwrap().unwrap();
-        let summary = trace.summary();
         assert_eq!((summary.fetches, summary.unadmitted), (1, 1));
         assert!(
             summary.max_wait >= ARTICLE / 4 - Duration::from_millis(1),

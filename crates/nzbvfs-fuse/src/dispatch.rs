@@ -113,28 +113,23 @@ impl ReadPool {
         in_flight.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
         self.runtime.spawn(async move {
-            let trace = nzbvfs_article::ReadTrace::new();
             let mut pool_wait = Duration::ZERO;
-            let outcome = match slots.acquire_owned().await {
+            let (outcome, fetches) = match slots.acquire_owned().await {
                 Ok(_slot) => {
                     pool_wait = started.elapsed();
-                    nzbvfs_article::priority::with_trace(
-                        trace.clone(),
-                        read(&member, offset, size, timeout),
-                    )
-                    .await
+                    nzbvfs_article::priority::with_trace(read(&member, offset, size, timeout)).await
                 }
                 // The semaphore is never closed; treat it like a stuck source.
-                Err(_) => Err(ReadError::Article(ArticleError::Timeout)),
+                Err(_) => (
+                    Err(ReadError::Article(ArticleError::Timeout)),
+                    nzbvfs_article::TraceSummary::default(),
+                ),
             };
             in_flight.fetch_sub(1, Ordering::Relaxed);
             done(
                 outcome,
                 started.elapsed(),
-                ReadTiming {
-                    pool_wait,
-                    fetches: trace.summary(),
-                },
+                ReadTiming { pool_wait, fetches },
             );
         });
     }
