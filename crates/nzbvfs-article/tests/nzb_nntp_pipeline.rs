@@ -312,3 +312,26 @@ async fn a_reply_for_another_article_is_an_error_even_unpipelined() {
         other => panic!("a reply for another article must be an error, got {other:?}"),
     }
 }
+
+/// A STAT queued behind an article in flight is taken by the lane once the
+/// article is answered. It must run alone as a STAT, never be pipelined as an
+/// ARTICLE (whose reply would come back as article bytes: "STAT answered with
+/// an unexpected body", WI-4505). The article's latency holds the STAT in the
+/// queue, so the order is deterministic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stat_queued_behind_an_article_runs_as_a_stat() {
+    let tmp = tempfile::tempdir().unwrap();
+    let posted = post(tmp.path(), 1);
+    let mock = start(posted.store.clone(), LATENCY, Mode::Normal).await;
+    let source = NzbNntpArticleSource::with_pipeline(&[server(mock.port, 1)], config(), 4);
+
+    let fetch = source.fetch(&posted.ids[0], Default::default());
+    let exists = async {
+        // Well inside the article's latency: the STAT queues behind it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        source.exists(&posted.ids[0]).await
+    };
+    let (fetched, presence) = tokio::join!(fetch, exists);
+    assert_eq!(fetched.unwrap().data.as_ref(), posted.data);
+    assert_eq!(presence, nzbvfs_article::Presence::Present, "STAT agrees");
+}

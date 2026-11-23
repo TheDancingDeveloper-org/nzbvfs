@@ -271,7 +271,7 @@ async fn serve(
     let mut next_tag = 0u64;
     let mut carry = Some(first);
 
-    loop {
+    'serve: loop {
         // A STAT has the connection to itself.
         if in_flight.is_empty()
             && carry.as_ref().is_some_and(|job| job.kind == Kind::Stat)
@@ -312,6 +312,17 @@ async fn serve(
                 None => mux.take(in_flight.len()),
             };
             let Some(job) = job else { break };
+            if job.kind == Kind::Stat {
+                // A STAT is never pipelined as an ARTICLE: its reply would come
+                // back as article bytes. With nothing in flight it takes the
+                // connection alone (the branch above); otherwise it waits.
+                if in_flight.is_empty() {
+                    carry = Some(job);
+                    continue 'serve;
+                }
+                mux.requeue_front(job);
+                break;
+            }
             if in_flight.len() >= mux.depth {
                 mux.requeue_front(job);
                 break;
