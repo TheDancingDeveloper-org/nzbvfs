@@ -583,3 +583,37 @@ async fn a_repair_works_when_the_nzb_understates_every_article_size() {
         "a lying size hint cannot change the bytes"
     );
 }
+
+/// The PAR2 FileDesc names the media as the poster's tool saw it; the NZB
+/// subject names the same bytes differently (WI-4502). Matching is by length
+/// and 16 KiB hash, so the repair still finds its recovery blocks.
+#[tokio::test]
+async fn a_volume_whose_nzb_name_differs_from_the_par2_name_is_repaired() {
+    let data = media_bytes(200 * 1024);
+    let mut harness = harness(data.clone(), true).await;
+    for file in &mut harness.nzb.files {
+        let name = subject_name(&file.subject);
+        if name == MEDIA {
+            file.subject = file
+                .subject
+                .replace(MEDIA, "Episode.S01E01.HEVC.SDR.DDP5.1.renamed.mkv");
+        }
+    }
+    assert!(
+        harness
+            .nzb
+            .files
+            .iter()
+            .all(|file| subject_name(&file.subject) != MEDIA),
+        "the NZB must no longer carry the name the PAR2 set uses"
+    );
+    let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let counters = policy.counters();
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("renamed", &harness.nzb).await.unwrap();
+
+    let member = release.member(0).unwrap();
+    let read = read_all(member.as_ref()).await;
+    assert_eq!(read, harness.data, "matched by hash, not name");
+    assert_eq!(counters.snapshot().succeeded, 1);
+}

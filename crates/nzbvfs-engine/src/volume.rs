@@ -804,11 +804,12 @@ impl<S: ByteSource> Volume<S> {
             .map(|segment| segment.message_id.clone())
             .unwrap_or_default();
         let name = self.name.clone();
+        let cause = error.to_string();
         let deadline = session.deadline();
         let counters = session.counters().clone();
         let repaired = self.repaired.clone();
         let mut task = tokio::spawn(async move {
-            let outcome = session.repair(name, index).await;
+            let outcome = session.repair(name, index, cause).await;
             if let (Ok(outcome), Ok(mut map)) = (&outcome, repaired.lock()) {
                 map.insert(index, outcome.decoded.clone());
             }
