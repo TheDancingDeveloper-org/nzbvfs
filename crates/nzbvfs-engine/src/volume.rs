@@ -752,9 +752,14 @@ impl<S: ByteSource> Volume<S> {
         // A repair already running for this title (started by another read)
         // is waited for, within the read deadline, then the read is retried
         // from the repaired map or cache instead of failing with EIO.
-        let start = std::time::Instant::now();
+        // One deadline bounds the whole call, repair waits included.
+        let start = tokio::time::Instant::now();
         loop {
-            match self.fetch_with_repair_once(index).await {
+            let budget = match self.repair.get() {
+                Some(session) => session.deadline().saturating_sub(start.elapsed()),
+                None => std::time::Duration::MAX,
+            };
+            match self.fetch_with_repair_once(index, budget).await {
                 Err(ReadError::RepairPending { id }) => {
                     let Some(session) = self.repair.get().cloned() else {
                         return Err(ReadError::RepairPending { id });
@@ -773,7 +778,11 @@ impl<S: ByteSource> Volume<S> {
         }
     }
 
-    async fn fetch_with_repair_once(&self, index: usize) -> Result<(Span, Decoded), ReadError> {
+    async fn fetch_with_repair_once(
+        &self,
+        index: usize,
+        budget: std::time::Duration,
+    ) -> Result<(Span, Decoded), ReadError> {
         if let Some(decoded) = self
             .repaired
             .lock()
@@ -809,7 +818,7 @@ impl<S: ByteSource> Volume<S> {
             .unwrap_or_default();
         let name = self.name.clone();
         let cause = error.to_string();
-        let deadline = session.deadline();
+        let deadline = budget;
         let counters = session.counters().clone();
         let repaired = self.repaired.clone();
         let mut task = tokio::spawn(async move {
