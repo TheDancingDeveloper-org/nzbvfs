@@ -264,6 +264,42 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
         })
     }
 
+    /// A slot-accounted place for a request that is not a shared fetch (a
+    /// STAT): it takes a queue position and slot like a body fetch but is
+    /// never coalesced with another request for the same id.
+    fn solo(&self, id: &MessageId, class: FetchClass) -> Leader {
+        let shared = &self.shared;
+        let mut state = shared.lock();
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        let phase = match class {
+            FetchClass::Urgent => DIRECT,
+            FetchClass::Readahead => QUEUED,
+        };
+        let entry = Arc::new(Entry {
+            seq,
+            phase: AtomicU8::new(phase),
+            wake: Notify::new(),
+        });
+        let (result, _) = watch::channel(None);
+        let flight = Arc::new(Flight {
+            entry: entry.clone(),
+            result,
+        });
+        match class {
+            FetchClass::Urgent => state.urgent_inflight += 1,
+            FetchClass::Readahead => {
+                state.queue.push_back(entry);
+                shared.pump(&mut state);
+            }
+        }
+        Leader {
+            shared: shared.clone(),
+            id: id.clone(),
+            flight,
+        }
+    }
+
     async fn lead(
         &self,
         leader: Leader,
@@ -315,7 +351,22 @@ impl<S: ArticleSource> ArticleSource for PriorityArticleSource<S> {
     }
 
     async fn exists(&self, id: &MessageId) -> Presence {
-        self.inner.exists(id).await
+        // A STAT takes a slot like a body fetch, so intake's Readahead STATs
+        // yield to urgent reads and respect the reserve.
+        let leader = self.solo(id, current_class());
+        let entry = leader.flight.entry.clone();
+        while entry.phase.load(Ordering::SeqCst) == QUEUED {
+            entry.wake.notified().await;
+        }
+        let counter = if entry.phase.load(Ordering::SeqCst) == ADMITTED {
+            &self.shared.readahead_dispatched
+        } else {
+            &self.shared.urgent_dispatched
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        let presence = self.inner.exists(id).await;
+        drop(leader);
+        presence
     }
 }
 
@@ -506,5 +557,82 @@ mod tests {
         tasks[5].abort();
         reader.await.unwrap().unwrap();
         assert_eq!(source.inner().count("r5"), 1);
+    }
+
+    /// A source whose STAT holds a connection like a fetch.
+    struct Stat {
+        connections: Semaphore,
+        order: Mutex<Vec<String>>,
+        active: AtomicUsize,
+    }
+
+    impl ArticleSource for Stat {
+        async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            let _permit = self.connections.acquire().await.unwrap();
+            self.order.lock().unwrap().push(id.as_str().to_string());
+            tokio::time::sleep(ARTICLE).await;
+            Ok(Decoded {
+                begin: 0,
+                end: 1,
+                data: bytes::Bytes::from_static(b"x"),
+                crc_ok: Some(true),
+                meta: Default::default(),
+            })
+        }
+
+        async fn exists(&self, id: &MessageId) -> Presence {
+            let _permit = self.connections.acquire().await.unwrap();
+            self.order.lock().unwrap().push(id.as_str().to_string());
+            self.active.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(ARTICLE).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Presence::Present
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn intake_stats_yield_to_an_urgent_fetch_and_keep_its_reserve() {
+        const SLOTS: usize = 4;
+        const RESERVE: usize = 2;
+        let source = Arc::new(PriorityArticleSource::with_reserve(
+            Stat {
+                connections: Semaphore::new(SLOTS),
+                order: Mutex::new(Vec::new()),
+                active: AtomicUsize::new(0),
+            },
+            SLOTS,
+            RESERVE,
+        ));
+        // Intake STATs far beyond the pool, at the read-ahead class.
+        let stats: Vec<_> = (0..40)
+            .map(|n| {
+                let source = source.clone();
+                tokio::spawn(async move {
+                    with_class(FetchClass::Readahead, async {
+                        source.exists(&id(&format!("stat{n}"))).await
+                    })
+                    .await
+                })
+            })
+            .collect();
+        tokio::time::sleep(ARTICLE / 2).await;
+        // All slots are busy with STATs; the STATs queued behind them wait.
+        assert_eq!(source.inner().active.load(Ordering::SeqCst), SLOTS);
+        let urgent = source.fetch(&id("urgent"), SizeHint::default()).await;
+        assert!(urgent.is_ok());
+        let order = source.inner().order.lock().unwrap().clone();
+        let position = order.iter().position(|n| n.contains("urgent")).unwrap();
+        // Only the STATs already with the client, plus those the cap admits
+        // while the urgent request is in flight (slots minus the reserve),
+        // can precede it; the other STATs queue behind it.
+        assert!(
+            position <= SLOTS + (SLOTS - RESERVE),
+            "urgent served at position {position}"
+        );
+        for task in stats {
+            assert!(matches!(task.await.unwrap(), Presence::Present));
+        }
+        assert_eq!(source.stats().readahead_dispatched, 40);
+        assert_eq!(source.stats().urgent_dispatched, 1);
     }
 }

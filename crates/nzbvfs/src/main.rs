@@ -597,12 +597,14 @@ async fn run() -> io::Result<()> {
                 catalogue.clone(),
                 Arc::clone(&engine),
             );
-            service = service.with_intake_concurrency(
-                servers
-                    .iter()
-                    .map(|s| s.connections() as usize)
-                    .sum::<usize>(),
-            );
+            let pool_slots = servers
+                .iter()
+                .map(|s| s.connections() as usize)
+                .sum::<usize>();
+            service = service.with_intake_concurrency(intake_concurrency(
+                pool_slots,
+                env::var("NZBVFS_INTAKE_CONCURRENCY").ok().as_deref(),
+            ));
             if let Some(cache) = cache {
                 service = service.with_cache_probe(Arc::new(move || {
                     let stats = cache.stats();
@@ -782,5 +784,34 @@ mod tests {
             assert_eq!(parse_flag(off), Some(false), "{off}");
         }
         assert_eq!(parse_flag("maybe"), None);
+    }
+}
+
+/// How many STATs intake keeps in flight: `NZBVFS_INTAKE_CONCURRENCY` when it
+/// parses to a positive number, else a small share of the pool,
+/// `min(16, slots / 4)`, at least 1.
+fn intake_concurrency(pool_slots: usize, configured: Option<&str>) -> usize {
+    configured
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| (pool_slots / 4).clamp(1, 16))
+}
+
+#[cfg(test)]
+mod intake_concurrency_tests {
+    use super::intake_concurrency;
+
+    #[test]
+    fn defaults_to_a_small_share_of_the_pool() {
+        assert_eq!(intake_concurrency(100, None), 16);
+        assert_eq!(intake_concurrency(20, None), 5);
+        assert_eq!(intake_concurrency(2, None), 1);
+    }
+
+    #[test]
+    fn the_variable_overrides_and_bad_values_fall_back() {
+        assert_eq!(intake_concurrency(100, Some("3")), 3);
+        assert_eq!(intake_concurrency(100, Some("0")), 16);
+        assert_eq!(intake_concurrency(100, Some("x")), 16);
     }
 }
