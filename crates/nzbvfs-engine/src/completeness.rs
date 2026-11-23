@@ -73,28 +73,18 @@ fn used_volumes(layout: &Layout) -> BTreeSet<usize> {
         .collect()
 }
 
-/// Whether the PAR2 set can place this volume: by name, or by a length no
-/// other volume shares. A length several files share is settled by the 16 KiB
-/// hash at repair time; that needs the volume's bytes, so it is allowed here
-/// rather than guessed against.
-fn covered(layout: &Layout, volume: usize, used: &BTreeSet<usize>) -> bool {
+/// Whether the PAR2 set can place this volume: by name, or by length. When
+/// several files share a length, the 16 KiB hash settles which is which at
+/// repair time; that needs the volume's bytes, so it is allowed here rather
+/// than guessed against.
+fn covered(layout: &Layout, volume: usize) -> bool {
     let Some(par) = &layout.parity else {
         return false;
     };
     let target = &layout.volumes[volume];
-    if par
-        .files
+    par.files
         .iter()
-        .any(|file| base_name(&file.name) == base_name(&target.name))
-    {
-        return true;
-    }
-    par.files.iter().any(|file| file.size == target.length)
-        && used
-            .iter()
-            .filter(|&&other| layout.volumes[other].length == target.length)
-            .count()
-            >= 1
+        .any(|file| base_name(&file.name) == base_name(&target.name) || file.size == target.length)
 }
 
 /// Decide the verdict. `missing_by_volume` maps a volume index to the number
@@ -135,7 +125,7 @@ pub fn assess(
     let block = par.block_size.max(1);
     let mut needed = 0u64;
     for (&volume, &(articles, encoded)) in missing_by_volume {
-        if !covered(layout, volume, &used) {
+        if !covered(layout, volume) {
             return fail("the PAR2 set does not cover the damaged volume", 0);
         }
         // Each missing article spans its bytes in blocks, plus one for a
