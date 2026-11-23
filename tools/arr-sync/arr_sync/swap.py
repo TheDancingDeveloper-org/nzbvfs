@@ -17,6 +17,14 @@ re-grab window has passed, the cycle logs the disk move it would make and
 leaves the nzb entry monitored: only sonarr-nzb acts, and sonarr-disk gets no
 request at all.
 
+Failing back (WI-4508): an episode sonarr-nzb cannot complete goes to the legacy
+sonarr-disk without the 48 hour wait. Three triggers: the episode's grabs failed
+completeness ``fallback_failures`` times, sonarr-nzb found no further release within
+``fallback_no_release_hours`` of the last failure, or the auditor marked the library
+member unrecoverable. The action is the disk move above (monitor and search on
+sonarr-disk, unmonitor on sonarr-nzb) and goes through the same disk-write gate:
+with ``ARR_SYNC_ALLOW_DISK_WRITES`` off the cycle only logs the plan.
+
 A Sonarr or health error stops the rest of the cycle. Dry-run reads everything
 and writes nothing, not to Sonarr and not to the state store.
 """
@@ -40,6 +48,10 @@ from .state import ACTIVE, CANCELLED, DONE, SwapRow, SwapStore, log_fields, rele
 LOGGER = logging.getLogger(__name__)
 
 DIRECTION = "to_disk"
+FALLBACK = "fallback"
+REASON_FAILED_GRABS = "failed_grabs"
+REASON_NO_RELEASE = "no_release"
+REASON_AUDITOR = "auditor_unrecoverable"
 REGRAB_WINDOW_SECONDS = 48 * 3600
 LOCK_SECONDS = 30 * 86400
 SEARCH_RETRY_SECONDS = 24 * 3600
@@ -81,6 +93,8 @@ class SwapCycle:
         disk_root_folder: str | None = None,
         disk_quality_profile_id: int | None = None,
         allow_disk_writes: bool = False,
+        fallback_failures: int = 2,
+        fallback_no_release_hours: int = 24,
         logger: logging.Logger | None = None,
         now: Callable[[], float] = time.time,
     ) -> None:
@@ -95,6 +109,8 @@ class SwapCycle:
         self.disk_quality_profile_id = disk_quality_profile_id
         # ARR_SYNC_ALLOW_DISK_WRITES. Off by default; the disk client is gated the same way.
         self.allow_disk_writes = allow_disk_writes
+        self.fallback_failures = fallback_failures
+        self.fallback_no_release_hours = fallback_no_release_hours
         self.log = logger or LOGGER
         self.now = now
         self._outcomes: dict[str, int] = {}
@@ -109,7 +125,7 @@ class SwapCycle:
         self._outcomes = {}
         started = 0
 
-        for row in self.store.active(DIRECTION):
+        for row in [*self.store.active(DIRECTION), *self.store.active(FALLBACK)]:
             if not self.apply:
                 self.log.info(
                     "dry-run would resume swap %s step=%s",
@@ -122,6 +138,8 @@ class SwapCycle:
         for member in snapshot.confirmed_unplayable():
             if self._consider(member, nzb_series, snapshot):
                 started += 1
+
+        self._fallback_cycle(snapshot, nzb_series)
 
         return SwapResult(
             started=started,
@@ -140,6 +158,119 @@ class SwapCycle:
             "unmonitor it on sonarr-nzb, search; nzb entry stays %s",
             log_fields(row.key, row.season, row.episode, row.release),
         )
+
+    # ---- fail back to the legacy sonarr-disk (WI-4508) --------------------
+
+    def _fallback_cycle(self, snapshot: HealthSnapshot, nzb_series: list[dict[str, Any]]) -> None:
+        seen: set[tuple[str, int, int]] = set()
+        for member in snapshot.unrecoverable_members():
+            located = self._locate(member.path, nzb_series)
+            if located is None:
+                self.log.info(
+                    "unrecoverable title has no nzb episode, skipped path=%s", member.path
+                )
+                continue
+            self._fail_back(
+                located.series,
+                located.episode,
+                REASON_AUDITOR,
+                int(located.file["id"]),
+                member.release or release_of(member.path),
+                seen,
+                snapshot,
+            )
+        if not (self.fallback_failures or self.fallback_no_release_hours):
+            return
+        for series in nzb_series:
+            if series.get("monitored") is False:
+                continue
+            for episode in self.nzb.list_episodes(int(series["id"])):
+                if not episode.get("monitored") or episode.get("hasFile"):
+                    continue
+                history = self.nzb.list_episode_history(int(episode["id"]))
+                reason = self._fallback_reason(history)
+                if reason is not None:
+                    self._fail_back(
+                        series, episode, reason, 0, _release_name(history), seen, snapshot
+                    )
+
+    def _fallback_reason(self, history: list[dict[str, Any]]) -> str | None:
+        failures = [item for item in history if _event(item) in _FAILED]
+        if not failures:
+            return None
+        if self.fallback_failures and len(failures) >= self.fallback_failures:
+            return REASON_FAILED_GRABS
+        if not self.fallback_no_release_hours:
+            return None
+        last = max((_date(item) for item in failures if _date(item)), default=None)
+        if last is None:
+            return None
+        grabbed_again = any(
+            (when := _date(item)) is not None and when > last for item in _grab_records(history)
+        )
+        waited = self.now() - last.timestamp()
+        if not grabbed_again and waited >= self.fallback_no_release_hours * 3600:
+            return REASON_NO_RELEASE
+        return None
+
+    def _fail_back(
+        self,
+        series: dict[str, Any],
+        episode: dict[str, Any],
+        reason: str,
+        file_id: int,
+        release: str | None,
+        seen: set[tuple[str, int, int]],
+        snapshot: HealthSnapshot,
+    ) -> None:
+        key = series_key(series)
+        season, number = _season_episode(episode)
+        if (key, season, number) in seen:
+            return
+        seen.add((key, season, number))
+        fields = log_fields(key, season, number, release)
+        existing = self.store.get(key, season, number)
+        if existing is not None and (
+            existing.state == ACTIVE or (existing.direction == FALLBACK and existing.state == DONE)
+        ):
+            return
+        if self.store.locked(key, season, number, self.now()):
+            return
+        if not self.apply or not self.allow_disk_writes:
+            self.log.info(
+                "would fail back to sonarr-disk reason=%s %s (%s)",
+                reason,
+                fields,
+                "dry-run" if not self.apply else "ARR_SYNC_ALLOW_DISK_WRITES=false",
+            )
+            return
+        now = self.now()
+        if self.store.starts_today(FALLBACK, now) >= self.max_swaps_per_day:
+            self.log.warning("daily cap reached; fail back deferred %s", fields)
+            return
+        self.store.count_start(FALLBACK, now)
+        self.store.start(
+            {
+                "key": key,
+                "season": season,
+                "episode": number,
+                "direction": FALLBACK,
+                "step": "disk_series",
+                "state": ACTIVE,
+                "outcome": None,
+                "nzb_series_id": int(series["id"]),
+                "nzb_episode_id": int(episode["id"]),
+                "original_file_id": file_id,
+                "started_at": now,
+                "updated_at": now,
+                "release": release,
+                "reason": reason,
+            }
+        )
+        self.log.info("fail back started reason=%s %s", reason, fields)
+        started = self.store.get(key, season, number)
+        if started is not None:
+            self._run_row(started, snapshot)
 
     # ---- start -----------------------------------------------------------
 
@@ -364,6 +495,14 @@ class SwapCycle:
         self.log.info(
             "disk search started %s", log_fields(row.key, row.season, row.episode, row.release)
         )
+        if row.direction == FALLBACK:
+            self.metrics.increment("episodes_failed_back_total", reason=row.reason or "unknown")
+            self.log.info(
+                "failed back to sonarr-disk reason=%s %s",
+                row.reason,
+                log_fields(row.key, row.season, row.episode, row.release),
+            )
+            return self._set(row, state=DONE, outcome="failed_back", step="done")
         return self._set(row, step="disk_wait", searched_at=self.now())
 
     def _disk_wait(self, row: SwapRow) -> SwapRow | None:
@@ -493,6 +632,12 @@ def _failed_since(history: list[dict[str, Any]], grab: dict[str, Any]) -> bool:
         if since is None or when is None or when >= since:
             return True
     return False
+
+
+def _release_name(history: list[dict[str, Any]]) -> str | None:
+    grab = _newest(_grab_records(history))
+    title = grab.get("sourceTitle") if grab is not None else None
+    return str(title) if title else None
 
 
 def _event(record: dict[str, Any]) -> str:

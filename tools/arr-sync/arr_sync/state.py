@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS swaps (
     started_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     release TEXT,
+    reason TEXT,
     PRIMARY KEY (key, season, episode)
 );
 CREATE TABLE IF NOT EXISTS locks (
@@ -61,7 +62,7 @@ DONE = "done"
 CANCELLED = "cancelled"
 
 # Columns added after the first release. An existing database gets them with ALTER TABLE.
-_ADDED_COLUMNS = {"gates_at": "REAL", "swap_at": "REAL", "release": "TEXT"}
+_ADDED_COLUMNS = {"gates_at": "REAL", "swap_at": "REAL", "release": "TEXT", "reason": "TEXT"}
 
 _SWAP_COLUMNS = (
     "key",
@@ -86,6 +87,7 @@ _SWAP_COLUMNS = (
     "gates_at",
     "swap_at",
     "release",
+    "reason",
 )
 
 
@@ -117,6 +119,8 @@ class SwapRow:
     swap_at: float | None = None
     # The release the title belongs to: the directory nzbvfs reports. None until known.
     release: str | None = None
+    # Fallback only (WI-4508): why the episode was failed back to the legacy Sonarr.
+    reason: str | None = None
 
 
 def day_of(now: float) -> str:

@@ -19,6 +19,8 @@ DEFAULT_TAG_NZB = "owner:nzb"
 DEFAULT_STATE_PATH = "arr-sync-state.sqlite"
 DEFAULT_MAX_SWAPS_PER_DAY = 20
 DEFAULT_PROBES_PER_DAY = 3
+DEFAULT_FALLBACK_FAILURES = 2
+DEFAULT_FALLBACK_NO_RELEASE_HOURS = 24
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
@@ -72,6 +74,10 @@ class Config:
     disk_quality_profile_id: int | None = None
     # With apply on, sonarr-disk is written only when this is true (ARR_SYNC_ALLOW_DISK_WRITES).
     allow_disk_writes: bool = False
+    # WI-4508: fail an episode back to sonarr-disk after this many failed grabs (0 = off) ...
+    fallback_failures: int = DEFAULT_FALLBACK_FAILURES
+    # ... or when no new release has been grabbed this many hours after a failure (0 = off).
+    fallback_no_release_hours: int = DEFAULT_FALLBACK_NO_RELEASE_HOURS
 
     @classmethod
     def from_env(
@@ -129,6 +135,12 @@ class Config:
             disk_root_folder=_text(source, "ARR_SYNC_DISK_ROOT_FOLDER", "") or None,
             disk_quality_profile_id=_optional_int(source, "ARR_SYNC_DISK_QUALITY_PROFILE_ID"),
             allow_disk_writes=_bool(source, "ARR_SYNC_ALLOW_DISK_WRITES", False),
+            fallback_failures=_non_negative_int(
+                source, "ARR_SYNC_FALLBACK_FAILURES", DEFAULT_FALLBACK_FAILURES
+            ),
+            fallback_no_release_hours=_non_negative_int(
+                source, "ARR_SYNC_FALLBACK_NO_RELEASE_HOURS", DEFAULT_FALLBACK_NO_RELEASE_HOURS
+            ),
             interval_seconds=_positive_float(source, "ARR_SYNC_INTERVAL_SECONDS", 60.0),
             tag_disk=tag_disk,
             tag_nzb=tag_nzb,
