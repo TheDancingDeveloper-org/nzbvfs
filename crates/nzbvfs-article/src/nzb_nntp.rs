@@ -65,6 +65,10 @@ pub const DEFAULT_STAT_DEPTH: usize = 64;
 /// The deepest STAT batch accepted: nzb-nntp's own batch limit.
 const MAX_STAT_DEPTH: usize = 100;
 
+/// After this many ranked STAT batches a waiting Background STAT goes next,
+/// even while intake is queued (WI-4529 review: no starvation).
+const BG_AFTER_RANKED: usize = 4;
+
 /// A lane with nothing to do for this long gives its connection back.
 const LANE_IDLE: Duration = Duration::from_secs(30);
 
@@ -150,6 +154,10 @@ struct Mux {
     /// (WI-4529: half of `max_stat_lanes`), so Intake STATs always have lanes.
     bg_stat_lanes: AtomicUsize,
     max_bg_stat_lanes: usize,
+    /// Ranked STAT batches started since a Background one last was. At
+    /// `BG_AFTER_RANKED` a waiting Background STAT is due whatever intake
+    /// does, so constant intake cannot starve it.
+    ranked_since_bg: AtomicUsize,
     /// The most STATs one lane sends in a batch.
     stat_depth: usize,
     /// Until when the server is penalised (auth failure, unreachable).
@@ -240,10 +248,23 @@ impl Mux {
     /// caller has gone are dropped here.
     fn take(&self, in_flight: usize) -> Option<Job> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        // WI-4529: Background STATs wait while a non-Background STAT is queued.
-        let ranked_waiting = queue.iter().any(|job| {
-            job.kind == Kind::Stat && job.class != FetchClass::Background && !job.reply.is_closed()
-        });
+        // WI-4529: Background STATs yield to queued non-Background STATs,
+        // but only as far as those need the lanes: a free STAT lane beyond
+        // the ranked batches' need, or a Background STAT that is due after
+        // `BG_AFTER_RANKED` ranked batches, is not held back.
+        let ranked = queue
+            .iter()
+            .filter(|job| {
+                job.kind == Kind::Stat
+                    && job.class != FetchClass::Background
+                    && !job.reply.is_closed()
+            })
+            .count();
+        let ranked_needs = ranked.div_ceil(self.stat_depth);
+        let spare_lane =
+            self.stat_lanes.load(Ordering::Acquire) + ranked_needs < self.max_stat_lanes;
+        let bg_due = self.ranked_since_bg.load(Ordering::Acquire) >= BG_AFTER_RANKED;
+        let ranked_waiting = ranked > 0 && !spare_lane && !bg_due;
         let mut i = 0;
         while i < queue.len() {
             if queue[i].reply.is_closed() {
@@ -262,6 +283,13 @@ impl Mux {
                 }
             };
             if ok {
+                if queue[i].kind == Kind::Stat {
+                    if queue[i].class == FetchClass::Background {
+                        self.ranked_since_bg.store(0, Ordering::Release);
+                    } else {
+                        self.ranked_since_bg.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
                 return queue.remove(i);
             }
             i += 1;
@@ -970,7 +998,11 @@ impl NzbNntpArticleSource {
                     stat_lanes: AtomicUsize::new(0),
                     max_stat_lanes: (max_lanes / 4).max(1),
                     bg_stat_lanes: AtomicUsize::new(0),
+                    // With max_lanes < 8 there is one shared STAT lane
+                    // (max_stat_lanes = 1) and Background shares it with
+                    // intake; BG_AFTER_RANKED is what keeps it moving.
                     max_bg_stat_lanes: ((max_lanes / 4).max(1) / 2).max(1),
+                    ranked_since_bg: AtomicUsize::new(0),
                     stat_depth,
                     penalty_until: Mutex::new(None),
                     clock: config.clock.clone(),
