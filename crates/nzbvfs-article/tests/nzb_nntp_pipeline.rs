@@ -8,6 +8,7 @@
 //! is what makes a pipelined client faster than a serial one. (The fixture's
 //! mock sleeps per command in turn, so it cannot show that.)
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -20,7 +21,7 @@ use nzbvfs_fixture::yenc::PostOptions;
 use nzbvfs_fixture::{Article, ArticleStore};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -29,9 +30,21 @@ enum Mode {
     Swap,
     /// Every ARTICLE is answered with a different article's reply.
     WrongId,
+    /// An ARTICLE reply is held back until the test opens the gate, so the
+    /// test decides what is queued behind it (no timing).
+    Gated,
+}
+
+/// The two halves of a gated mock: it says when an ARTICLE reached it, and
+/// holds that article's reply until released.
+#[derive(Default)]
+struct Gate {
+    arrived: Notify,
+    release: Notify,
 }
 
 struct Mock {
+    gate: Arc<Gate>,
     port: u16,
     /// Most requests that were on the wire (received, not yet answered) at once.
     max_in_flight: Arc<AtomicUsize>,
@@ -68,6 +81,8 @@ async fn start(store: ArticleStore, latency: Duration, mode: Mode) -> Mock {
     let port = listener.local_addr().unwrap().port();
     let max_in_flight = Arc::new(AtomicUsize::new(0));
     let peak = max_in_flight.clone();
+    let gate = Arc::new(Gate::default());
+    let shared_gate = gate.clone();
     tokio::spawn(async move {
         loop {
             let Ok((socket, _)) = listener.accept().await else {
@@ -75,6 +90,7 @@ async fn start(store: ArticleStore, latency: Duration, mode: Mode) -> Mock {
             };
             let store = store.clone();
             let peak = peak.clone();
+            let gate = shared_gate.clone();
             tokio::spawn(async move {
                 let (read, mut write) = socket.into_split();
                 let mut lines = BufReader::new(read).lines();
@@ -82,12 +98,19 @@ async fn start(store: ArticleStore, latency: Duration, mode: Mode) -> Mock {
                 let in_flight = Arc::new(AtomicUsize::new(0));
                 let (due_tx, mut due_rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
                 let answered = in_flight.clone();
+                let writer_gate = gate.clone();
                 // Writer: replies leave in request order, each no earlier than
                 // its due time. Swap mode holds the first of a pair back.
                 tokio::spawn(async move {
                     let mut held: Option<Vec<u8>> = None;
+                    let mut gated = mode == Mode::Gated;
                     while let Some((due, reply)) = due_rx.recv().await {
                         tokio::time::sleep_until(due.into()).await;
+                        // Only the first article is held; later replies flow.
+                        if gated && reply.starts_with(b"220") {
+                            gated = false;
+                            writer_gate.release.notified().await;
+                        }
                         if mode == Mode::Swap && reply.starts_with(b"220") {
                             match held.take() {
                                 None => {
@@ -131,6 +154,7 @@ async fn start(store: ArticleStore, latency: Duration, mode: Mode) -> Mock {
                                 None => b"430 no such article\r\n".to_vec(),
                             };
                             let _ = due_tx.send((Instant::now() + latency, reply));
+                            gate.arrived.notify_one();
                             continue;
                         }
                         "STAT" => b"223 0 <x> exists\r\n".to_vec(),
@@ -143,6 +167,7 @@ async fn start(store: ArticleStore, latency: Duration, mode: Mode) -> Mock {
         }
     });
     Mock {
+        gate,
         port,
         max_in_flight,
     }
@@ -316,20 +341,34 @@ async fn a_reply_for_another_article_is_an_error_even_unpipelined() {
 /// A STAT queued behind an article in flight is taken by the lane once the
 /// article is answered. It must run alone as a STAT, never be pipelined as an
 /// ARTICLE (whose reply would come back as article bytes: "STAT answered with
-/// an unexpected body", WI-4505). The article's latency holds the STAT in the
-/// queue, so the order is deterministic.
+/// an unexpected body", WI-4505).
+///
+/// Gated, not timed: the mock holds the article's reply until the STAT is
+/// provably queued. `exists` submits its job synchronously on first poll, so
+/// polling it once after the article reached the mock puts the STAT in the
+/// lane's queue behind the article in flight. Only then is the reply released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stat_queued_behind_an_article_runs_as_a_stat() {
     let tmp = tempfile::tempdir().unwrap();
     let posted = post(tmp.path(), 1);
-    let mock = start(posted.store.clone(), LATENCY, Mode::Normal).await;
+    let mock = start(posted.store.clone(), Duration::ZERO, Mode::Gated).await;
     let source = NzbNntpArticleSource::with_pipeline(&[server(mock.port, 1)], config(), 4);
 
     let fetch = source.fetch(&posted.ids[0], Default::default());
     let exists = async {
-        // Well inside the article's latency: the STAT queues behind it.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        source.exists(&posted.ids[0]).await
+        // The article is on the wire and its reply is held.
+        tokio::time::timeout(Duration::from_secs(10), mock.gate.arrived.notified())
+            .await
+            .expect("the article never reached the mock");
+        let mut stat = Box::pin(source.exists(&posted.ids[0]));
+        // One poll submits the STAT; it cannot finish while the reply is held.
+        std::future::poll_fn(|cx| {
+            assert!(stat.as_mut().poll(cx).is_pending(), "STAT answered early");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        mock.gate.release.notify_one();
+        stat.await
     };
     let (fetched, presence) = tokio::join!(fetch, exists);
     assert_eq!(fetched.unwrap().data.as_ref(), posted.data);
