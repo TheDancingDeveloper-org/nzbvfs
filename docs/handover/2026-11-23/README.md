@@ -1,5 +1,7 @@
 # nzbvfs maintainer handover, 2026-11-23
 
+> **Superseded where it overlaps by [`docs/current/`](../../current/).** Written 2026-11-23 as a maintainer handover; kept as history. Where this page and `docs/current/` disagree, `docs/current/` wins (production has moved on from the `63287433` pin described here).
+
 This is for the maintainer's review. It covers what nzbvfs is for, how it is built, what we tried in the
 week to 2026-11-23, what worked and what didn't, and the open questions we'd value your view on. Earlier
 snapshots, `docs/handover-2026-11-19.md` and `-19b.md`, cover the MVP1 build-up. This set supersedes them for

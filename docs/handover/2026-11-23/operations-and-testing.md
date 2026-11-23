@@ -1,5 +1,7 @@
 # Operations and testing
 
+> **Superseded where it overlaps by [`docs/current/`](../../current/).** Written 2026-11-23 as a maintainer handover; kept as history. Where this page and `docs/current/` disagree, `docs/current/` wins (production has moved on from the `63287433` pin described here).
+
 ## How changes land
 
 1. Workers (Vogt sessions, one work item each) land on the graft line `backlog-1` with `g land`. They don't push git branches.

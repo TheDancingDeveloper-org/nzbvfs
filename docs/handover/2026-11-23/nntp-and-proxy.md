@@ -1,5 +1,7 @@
 # NNTP clients, nntp-proxy and providers
 
+> **Superseded where it overlaps by [`docs/current/`](../../current/).** Written 2026-11-23 as a maintainer handover; kept as history. Where this page and `docs/current/` disagree, `docs/current/` wins (production has moved on from the `63287433` pin described here).
+
 ## Clients under test (all behind the same article-source trait)
 
 | Client | Source @ rev | How nzbvfs uses it | Code |
