@@ -93,6 +93,17 @@ fn covered(layout: &Layout, volume: usize) -> bool {
         .any(|file| base_name(&file.name) == base_name(&target.name) || file.size == target.length)
 }
 
+/// Whether repairing any volume of this release would exceed
+/// `REPAIR_MAX_BYTES`: the size rule `repair_locked` applies (the whole set's
+/// source bytes are loaded for a repair of any one volume).
+pub fn repair_exceeds_cap(layout: &Layout) -> bool {
+    let total_bytes: u64 = used_volumes(layout)
+        .iter()
+        .map(|&v| layout.volumes[v].length)
+        .sum();
+    total_bytes > REPAIR_MAX_BYTES
+}
+
 /// Decide the verdict. `missing_by_volume` maps a volume index to the number
 /// of its articles every server lacks; `missing_encoded_bytes` is the same
 /// articles' encoded sizes, summed per volume.
@@ -116,7 +127,6 @@ pub fn assess(
     let Some(par) = &layout.parity else {
         return fail("no PAR2 set", 0);
     };
-    let used = used_volumes(layout);
 
     // Recovery blocks still on the server: the set's usable blocks, scaled by
     // the share of its articles that answered Present.
@@ -141,8 +151,7 @@ pub fn assess(
     if needed > capacity {
         return fail("more damage than recovery blocks", capacity);
     }
-    let total_bytes: u64 = used.iter().map(|&v| layout.volumes[v].length).sum();
-    if total_bytes > REPAIR_MAX_BYTES {
+    if repair_exceeds_cap(layout) {
         return fail("repair would exceed the repair size limit", 0);
     }
     Verdict::Degraded {
@@ -410,7 +419,11 @@ async fn run_check<S: ByteSource>(
         let ids: Vec<&MessageId> = picked.iter().map(|w| &w.0).collect();
         let answers = stat_all(source, &ids, concurrency, budget, class, progress).await;
         let mut report = tally(&picked, &answers, layout);
-        if report.counts.data_missing == 0 {
+        // A clean sample passes only when a repair, should one be needed
+        // later, would fit the cap; otherwise a damaged release could pass
+        // sampling and then fail repair at play time (WI-4531), so check it
+        // in full and let `assess` rule on any damage.
+        if report.counts.data_missing == 0 && !repair_exceeds_cap(layout) {
             report.sampled = true;
             return report;
         }

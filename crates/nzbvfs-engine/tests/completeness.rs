@@ -323,3 +323,44 @@ async fn intake_checks_a_release_without_par2_in_full() {
     assert_eq!(source.calls.load(SeqCst), 100);
     assert!(matches!(report.verdict, Verdict::Unrecoverable { .. }));
 }
+
+const MIB: u64 = 1024 * 1024;
+
+/// WI-4531: a sampled-clean release whose repair would exceed the cap is
+/// checked in full, so damage the sample skipped is found at intake.
+#[tokio::test]
+async fn a_sampled_clean_over_cap_release_escalates_to_a_full_check() {
+    // 600 MiB: over REPAIR_MAX_BYTES. d2 is outside the sample.
+    let l = layout(600, MIB, Some(100));
+    let report =
+        check_release_mode(&missing(&["<d2@t>"]), &l, 8, Mode::Sampled { stride: 20 }).await;
+    assert!(!report.sampled);
+    assert_eq!(report.counts.data_total, 600);
+    assert_eq!(report.counts.data_missing, 1);
+    // Clean and over cap: still checked in full, and Complete.
+    let report = check_release_mode(&missing(&[]), &l, 8, Mode::Sampled { stride: 20 }).await;
+    assert!(!report.sampled);
+    assert_eq!(report.counts.data_total, 600);
+    assert_eq!(report.verdict, Verdict::Complete);
+}
+
+/// WI-4531: a full check finding a missing article whose repair is over the
+/// cap fails the job (Unrecoverable) rather than passing it.
+#[tokio::test]
+async fn an_intake_check_of_a_damaged_over_cap_release_is_unrecoverable() {
+    let l = layout(600, MIB, Some(100));
+    let report = check_intake(&missing(&["<d2@t>"]), &l, 8, None).await;
+    match report.verdict {
+        Verdict::Unrecoverable { message } => assert!(message.contains("size limit"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// WI-4531: an under-cap release keeps the fast sampled path.
+#[tokio::test]
+async fn an_under_cap_release_stays_sampled() {
+    let l = layout(100, MIB, Some(10));
+    let report = check_intake(&missing(&[]), &l, 8, None).await;
+    assert!(report.sampled);
+    assert_eq!(report.counts.data_total, 6);
+}
