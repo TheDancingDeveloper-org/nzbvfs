@@ -152,6 +152,9 @@ pub(crate) struct PrefetchPool {
     /// Open-time burst sizes in bytes: head and tail of a volume.
     burst_head: u64,
     burst_tail: u64,
+    /// WI-4503: the head burst starts at the first read's offset, not at 0,
+    /// and the tail burst is capped at [`FAIR_BURST_TAIL`].
+    burst_at_read: bool,
     lanes: Arc<Mutex<Vec<LaneMeta>>>,
     scaling: Arc<Mutex<ScalingTable>>,
     /// `false` reproduces the scheduling before WI-4497 (no per-stream cap,
@@ -249,6 +252,7 @@ impl PrefetchPool {
             freed: Arc::new(Notify::new()),
             burst_head: DEFAULT_BURST_HEAD,
             burst_tail: FAIR_BURST_TAIL,
+            burst_at_read: false,
             lanes: Arc::new(Mutex::new(Vec::new())),
             scaling: Arc::new(Mutex::new(ScalingTable::default())),
             fair_share: true,
@@ -312,6 +316,17 @@ impl PrefetchPool {
         self.burst_head = head;
         self.burst_tail = tail;
         self
+    }
+
+    /// Place the head burst at the first read's offset and keep the tail
+    /// burst small (WI-4503). Off is the head-of-file burst.
+    pub fn with_burst_at_read(mut self, on: bool) -> Self {
+        self.burst_at_read = on;
+        self
+    }
+
+    pub fn burst_at_read(&self) -> bool {
+        self.burst_at_read
     }
 
     pub fn burst(&self) -> (u64, u64) {
@@ -955,7 +970,17 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
             // retried, with repair, by the read that needs the article.
             let _flight = flight;
             let started = tokio::time::Instant::now();
-            if let Ok(decoded) = source.fetch(&id, hint).await {
+            // Nobody waits on this article yet: tell the fetch-priority
+            // wrapper (NZBVFS_FETCH_PRIORITY) it is read-ahead. The open-time
+            // burst and head are wanted by the reader's next probe: urgent.
+            let class = if class <= CLASS_HEAD {
+                nzbvfs_article::FetchClass::Urgent
+            } else {
+                nzbvfs_article::FetchClass::Readahead
+            };
+            let fetched =
+                nzbvfs_article::priority::with_class(class, source.fetch(&id, hint)).await;
+            if let Ok(decoded) = fetched {
                 timing.record_latency(started.elapsed());
                 let ready = lane_ready.fetch_add(decoded.data.len() as u64, Ordering::Relaxed)
                     + decoded.data.len() as u64;

@@ -152,8 +152,44 @@ pub struct TelemetrySnapshot {
     pub read_wait_count: u64,
 }
 
+/// A latency histogram over [`LATENCY_BUCKETS`].
+struct WaitHist {
+    buckets: [AtomicU64; LATENCY_BUCKETS.len()],
+    count: AtomicU64,
+    sum_micros: AtomicU64,
+}
+
+impl WaitHist {
+    fn new() -> Self {
+        WaitHist {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            count: AtomicU64::new(0),
+            sum_micros: AtomicU64::new(0),
+        }
+    }
+
+    fn observe(&self, elapsed: Duration) {
+        let seconds = elapsed.as_secs_f64();
+        for (bound, bucket) in LATENCY_BUCKETS.iter().zip(&self.buckets) {
+            if seconds <= *bound {
+                bucket.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_micros.fetch_add(
+            u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
+
 pub struct Telemetry {
     clients: [ClientStats; 3],
+    /// Queue wait of the fetch-priority wrapper: urgent, then read-ahead.
+    queue_wait: [WaitHist; 2],
+    priority_promotions: AtomicU64,
+    priority_cancellations: AtomicU64,
     pipeline_depths: Mutex<BTreeMap<u64, (String, usize)>>,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
@@ -190,6 +226,9 @@ impl Telemetry {
     fn new() -> Self {
         Telemetry {
             clients: [ClientStats::new(), ClientStats::new(), ClientStats::new()],
+            queue_wait: [WaitHist::new(), WaitHist::new()],
+            priority_promotions: AtomicU64::new(0),
+            priority_cancellations: AtomicU64::new(0),
             pipeline_depths: Mutex::new(BTreeMap::new()),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
@@ -298,6 +337,39 @@ impl Telemetry {
     pub fn provider_attempt(&self, provider: &str, outcome: ProviderOutcome) {
         let mut map = self.providers.lock().unwrap_or_else(|e| e.into_inner());
         *map.entry((provider.to_string(), outcome)).or_insert(0) += 1;
+    }
+
+    /// How long one request waited in the fetch-priority wrapper before it
+    /// was handed to the client, by class.
+    pub fn queue_wait(&self, urgent: bool, elapsed: Duration) {
+        self.queue_wait[usize::from(!urgent)].observe(elapsed);
+    }
+
+    /// A queued read-ahead became urgent because a reader started waiting.
+    pub fn priority_promotion(&self) {
+        self.priority_promotions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A read-ahead request left the queue without being fetched.
+    pub fn priority_cancellation(&self) {
+        self.priority_cancellations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `(promotions, cancellations)` since start.
+    pub fn priority_counts(&self) -> (u64, u64) {
+        (
+            self.priority_promotions.load(Ordering::Relaxed),
+            self.priority_cancellations.load(Ordering::Relaxed),
+        )
+    }
+
+    /// `(count, sum)` of the queue wait of one class.
+    pub fn queue_wait_totals(&self, urgent: bool) -> (u64, Duration) {
+        let hist = &self.queue_wait[usize::from(!urgent)];
+        (
+            hist.count.load(Ordering::Relaxed),
+            Duration::from_micros(hist.sum_micros.load(Ordering::Relaxed)),
+        )
     }
 
     pub fn cache_hit(&self) {
@@ -531,6 +603,41 @@ impl Telemetry {
                 sum = stats.latency_sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0,
             );
         }
+
+        out.push_str(
+            "# HELP nzbvfs_fetch_queue_wait_seconds Time a request waited in the fetch-priority queue, by class.\n\
+             # TYPE nzbvfs_fetch_queue_wait_seconds histogram\n",
+        );
+        for (label, hist) in [
+            ("urgent", &self.queue_wait[0]),
+            ("readahead", &self.queue_wait[1]),
+        ] {
+            let mut cumulative = 0u64;
+            for (bound, bucket) in LATENCY_BUCKETS.iter().zip(&hist.buckets) {
+                cumulative += bucket.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    out,
+                    "nzbvfs_fetch_queue_wait_seconds_bucket{{class=\"{label}\",le=\"{bound}\"}} {cumulative}"
+                );
+            }
+            let count = hist.count.load(Ordering::Relaxed);
+            let _ = write!(
+                out,
+                "nzbvfs_fetch_queue_wait_seconds_bucket{{class=\"{label}\",le=\"+Inf\"}} {count}\n\
+                 nzbvfs_fetch_queue_wait_seconds_sum{{class=\"{label}\"}} {sum}\n\
+                 nzbvfs_fetch_queue_wait_seconds_count{{class=\"{label}\"}} {count}\n",
+                sum = hist.sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            );
+        }
+        let _ = write!(
+            out,
+            "# TYPE nzbvfs_fetch_priority_promotions_total counter\n\
+             nzbvfs_fetch_priority_promotions_total {}\n\
+             # TYPE nzbvfs_fetch_priority_cancellations_total counter\n\
+             nzbvfs_fetch_priority_cancellations_total {}\n",
+            self.priority_promotions.load(Ordering::Relaxed),
+            self.priority_cancellations.load(Ordering::Relaxed),
+        );
 
         out.push_str(
             "# HELP nzbvfs_provider_fetches_total Fetch attempts per provider and outcome.\n\
