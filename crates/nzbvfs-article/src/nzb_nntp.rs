@@ -46,6 +46,7 @@ use crate::atlas::{SizeHint, SourceConfig, article_body};
 use crate::error::ArticleError;
 use crate::metrics::{ArticleMetrics, Metrics};
 use crate::miss::{Clock, MissCache};
+use crate::priority::{FetchClass, current_class};
 use crate::telemetry::{self, Client, Phase, ProviderOutcome};
 use crate::yenc::{Decoded, decode_article};
 
@@ -123,6 +124,8 @@ struct Job {
     kind: Kind,
     /// The id as asked, without angle brackets.
     id: String,
+    /// The class of the caller (WI-4529): STATs are ranked and capped by it.
+    class: FetchClass,
     reply: oneshot::Sender<Reply>,
     replays: u8,
 }
@@ -143,6 +146,10 @@ struct Mux {
     /// a quarter of `max_lanes`, at least 1), so ARTICLE work always has lanes.
     stat_lanes: AtomicUsize,
     max_stat_lanes: usize,
+    /// Of `stat_lanes`, those holding Background STATs, and the most that may
+    /// (WI-4529: half of `max_stat_lanes`), so Intake STATs always have lanes.
+    bg_stat_lanes: AtomicUsize,
+    max_bg_stat_lanes: usize,
     /// The most STATs one lane sends in a batch.
     stat_depth: usize,
     /// Until when the server is penalised (auth failure, unreachable).
@@ -233,6 +240,10 @@ impl Mux {
     /// caller has gone are dropped here.
     fn take(&self, in_flight: usize) -> Option<Job> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        // WI-4529: Background STATs wait while a non-Background STAT is queued.
+        let ranked_waiting = queue.iter().any(|job| {
+            job.kind == Kind::Stat && job.class != FetchClass::Background && !job.reply.is_closed()
+        });
         let mut i = 0;
         while i < queue.len() {
             if queue[i].reply.is_closed() {
@@ -243,7 +254,12 @@ impl Mux {
             }
             let ok = match queue[i].kind {
                 Kind::Article => in_flight < self.depth,
-                Kind::Stat => in_flight == 0 && self.claim_stat(),
+                Kind::Stat => {
+                    let class = queue[i].class;
+                    in_flight == 0
+                        && !(class == FetchClass::Background && ranked_waiting)
+                        && self.claim_stat(class)
+                }
             };
             if ok {
                 return queue.remove(i);
@@ -253,7 +269,36 @@ impl Mux {
         None
     }
 
-    fn claim_stat(&self) -> bool {
+    fn claim_stat(&self, class: FetchClass) -> bool {
+        if class == FetchClass::Background && !self.claim_bg_stat() {
+            return false;
+        }
+        if self.claim_any_stat() {
+            return true;
+        }
+        if class == FetchClass::Background {
+            self.bg_stat_lanes.fetch_sub(1, Ordering::AcqRel);
+        }
+        false
+    }
+
+    fn claim_bg_stat(&self) -> bool {
+        let mut held = self.bg_stat_lanes.load(Ordering::Acquire);
+        while held < self.max_bg_stat_lanes {
+            match self.bg_stat_lanes.compare_exchange(
+                held,
+                held + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(now) => held = now,
+            }
+        }
+        false
+    }
+
+    fn claim_any_stat(&self) -> bool {
         let mut held = self.stat_lanes.load(Ordering::Acquire);
         while held < self.max_stat_lanes {
             match self.stat_lanes.compare_exchange(
@@ -269,33 +314,45 @@ impl Mux {
         false
     }
 
-    fn release_stat(&self) {
+    fn release_stat(&self, class: FetchClass) {
+        if class == FetchClass::Background {
+            self.bg_stat_lanes.fetch_sub(1, Ordering::AcqRel);
+        }
         self.stat_lanes.fetch_sub(1, Ordering::AcqRel);
         // A STAT the cap held back may be takeable now.
         self.wake.notify_one();
     }
 
     /// Up to `max` further STATs from the queue, for a lane that is about to
-    /// pipeline them with the one it already holds. Articles are left in
+    /// pipeline them with the one it already holds. Ranked (non-Background)
+    /// STATs go first; Background ones only when `fill_background`. Articles are left in
     /// place; jobs whose caller has gone are dropped.
-    fn take_stats(&self, max: usize) -> Vec<Job> {
+    fn take_stats(&self, max: usize, fill_background: bool) -> Vec<Job> {
         let mut taken = Vec::new();
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let mut i = 0;
-        while taken.len() < max && i < queue.len() {
-            if queue[i].reply.is_closed() {
-                if let Some(gone) = queue.remove(i) {
-                    self.forget(&gone);
+        // WI-4529: non-Background STATs first, then Background ones.
+        for background in [false, true]
+            .into_iter()
+            .take(1 + usize::from(fill_background))
+        {
+            let mut i = 0;
+            while taken.len() < max && i < queue.len() {
+                if queue[i].reply.is_closed() {
+                    if let Some(gone) = queue.remove(i) {
+                        self.forget(&gone);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if queue[i].kind == Kind::Stat {
-                if let Some(job) = queue.remove(i) {
-                    taken.push(job);
+                if queue[i].kind == Kind::Stat
+                    && (queue[i].class == FetchClass::Background) == background
+                {
+                    if let Some(job) = queue.remove(i) {
+                        taken.push(job);
+                    }
+                    continue;
                 }
-                continue;
+                i += 1;
             }
-            i += 1;
         }
         taken
     }
@@ -396,7 +453,7 @@ async fn lane(mux: Arc<Mux>) {
 /// Gives back the STAT-lane claim a job carries when its lane never used it.
 fn release_if_stat(mux: &Mux, job: &Job) {
     if job.kind == Kind::Stat {
-        mux.release_stat();
+        mux.release_stat(job.class);
     }
 }
 
@@ -446,8 +503,12 @@ async fn serve(
             && carry.as_ref().is_some_and(|job| job.kind == Kind::Stat)
             && let Some(job) = carry.take()
         {
+            let claim_class = job.class;
             let mut batch = vec![job];
-            batch.extend(mux.take_stats(mux.stat_batch() - 1));
+            // A lane that holds a ranked STAT is not padded with Background
+            // ones: they would only delay the next ranked STAT for a lane.
+            let fill = claim_class == FetchClass::Background;
+            batch.extend(mux.take_stats(mux.stat_batch() - 1, fill));
             telemetry.stat_batch(lane_id, &mux.label, batch.len());
             let broken = if batch.len() == 1 {
                 let job = batch.remove(0);
@@ -458,7 +519,7 @@ async fn serve(
             } else {
                 stat_batch(mux, conn, batch).await
             };
-            mux.release_stat();
+            mux.release_stat(claim_class);
             if broken {
                 return Stop::Broken;
             }
@@ -475,7 +536,7 @@ async fn serve(
                 Some(job) if job.kind == Kind::Article => Some(job),
                 Some(job) => {
                     // A STAT behind in-flight articles waits its turn.
-                    mux.release_stat();
+                    mux.release_stat(job.class);
                     mux.requeue_front(job);
                     None
                 }
@@ -490,7 +551,7 @@ async fn serve(
                     carry = Some(job);
                     continue 'serve;
                 }
-                mux.release_stat();
+                mux.release_stat(job.class);
                 mux.requeue_front(job);
                 break;
             }
@@ -908,6 +969,8 @@ impl NzbNntpArticleSource {
                     stats_outstanding: AtomicUsize::new(0),
                     stat_lanes: AtomicUsize::new(0),
                     max_stat_lanes: (max_lanes / 4).max(1),
+                    bg_stat_lanes: AtomicUsize::new(0),
+                    max_bg_stat_lanes: ((max_lanes / 4).max(1) / 2).max(1),
                     stat_depth,
                     penalty_until: Mutex::new(None),
                     clock: config.clock.clone(),
@@ -1017,6 +1080,7 @@ impl NzbNntpArticleSource {
         server.mux.submit(Job {
             kind,
             id: strip(id.as_str()).to_string(),
+            class: current_class(),
             reply,
             replays: 0,
         });
