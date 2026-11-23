@@ -14,6 +14,7 @@
 
 pub mod audit;
 mod classify;
+pub mod completeness;
 mod engine;
 mod error;
 mod layout;
@@ -44,4 +45,4 @@ pub use recovery::{
     NullRepairSink, ParityFileLayout, ParityLayout, RepairFailure, RepairPolicy, RepairSession,
     RepairState, RepairStatus,
 };
-pub use source::{ArticleError, ArticleSource, ByteSource, Decoded, MessageId, SizeHint};
+pub use source::{ArticleError, ArticleSource, ByteSource, Decoded, MessageId, Presence, SizeHint};

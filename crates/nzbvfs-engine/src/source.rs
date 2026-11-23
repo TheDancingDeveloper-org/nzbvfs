@@ -5,7 +5,7 @@
 //! where its bytes belong. N3's `Fetcher` can implement [`ByteSource`] (or
 //! implement [`ArticleSource`], which gets it for free) and slot in unchanged.
 
-pub use nzbvfs_article::{ArticleError, ArticleSource, Decoded, SizeHint};
+pub use nzbvfs_article::{ArticleError, ArticleSource, Decoded, Presence, SizeHint};
 pub use nzbvfs_nzb::MessageId;
 
 /// A source of decoded yEnc articles.
@@ -19,6 +19,16 @@ pub trait ByteSource: Send + Sync + 'static {
         id: &MessageId,
         hint: SizeHint,
     ) -> impl std::future::Future<Output = Result<Decoded, ArticleError>> + Send;
+
+    /// Whether the article is present, without its body. A source that
+    /// cannot ask answers `Unknown`, which no caller treats as a miss.
+    fn exists(&self, _id: &MessageId) -> impl std::future::Future<Output = Presence> + Send {
+        async {
+            Presence::Unknown(ArticleError::Protocol {
+                detail: "this source cannot STAT".into(),
+            })
+        }
+    }
 }
 
 impl<T> ByteSource for T
@@ -31,5 +41,9 @@ where
         hint: SizeHint,
     ) -> impl std::future::Future<Output = Result<Decoded, ArticleError>> + Send {
         ArticleSource::fetch(self, id, hint)
+    }
+
+    fn exists(&self, id: &MessageId) -> impl std::future::Future<Output = Presence> + Send {
+        ArticleSource::exists(self, id)
     }
 }
