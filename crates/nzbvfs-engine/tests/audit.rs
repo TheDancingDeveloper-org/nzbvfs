@@ -337,7 +337,7 @@ impl ArticleSource for ClassSpy {
 }
 
 #[tokio::test]
-async fn audit_checks_run_in_the_readahead_class() {
+async fn audit_checks_run_in_the_background_class() {
     use nzbvfs_article::priority::FetchClass;
     let store = Store::default();
     let spy = ClassSpy::default();
@@ -346,7 +346,7 @@ async fn audit_checks_run_in_the_readahead_class() {
     run_once(&store, &spy, &gate, &config(), T0).await.unwrap();
     let classes = spy.classes.lock().unwrap();
     assert!(!classes.is_empty());
-    assert!(classes.iter().all(|class| *class == FetchClass::Readahead));
+    assert!(classes.iter().all(|class| *class == FetchClass::Background));
 }
 
 mod backfill {
@@ -489,5 +489,75 @@ mod backfill {
         let saved = store.saved.lock().unwrap();
         assert_eq!(saved[0].1.state, HealthState::Unchecked);
         assert_eq!(saved[0].1.checked_at, None);
+    }
+
+    #[tokio::test]
+    async fn the_backfill_reports_progress() {
+        use nzbvfs_engine::audit::backfill_progress;
+        let store = BackfillStore::default();
+        let source = Source::default();
+        store
+            .pending
+            .lock()
+            .unwrap()
+            .extend([due(11, 11, layout("p1", 10)), due(12, 12, layout("p2", 10))]);
+        let before = backfill_progress();
+        backfill_once(&store, &source, 2, 8, T0, &mut HashMap::new())
+            .await
+            .unwrap();
+        let after = backfill_progress();
+        assert_eq!(after.done - before.done, 2);
+        assert!(after.total >= after.done);
+    }
+
+    /// A source whose STATs wait until articles of both releases are in
+    /// flight at once. A serial backfill never gets there and the test times
+    /// out; a concurrent one proceeds.
+    #[derive(Default)]
+    struct Rendezvous {
+        seen: Mutex<HashSet<char>>,
+    }
+
+    impl ArticleSource for Rendezvous {
+        async fn fetch(&self, _id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            Err(ArticleError::Timeout)
+        }
+
+        async fn exists(&self, id: &MessageId) -> Presence {
+            let release = id.as_str().chars().nth(1).unwrap();
+            self.seen.lock().unwrap().insert(release);
+            while self.seen.lock().unwrap().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            Presence::Present
+        }
+    }
+
+    #[tokio::test]
+    async fn two_releases_make_progress_concurrently() {
+        let store = BackfillStore::default();
+        store
+            .pending
+            .lock()
+            .unwrap()
+            .extend([due(21, 21, layout("a", 4)), due(22, 22, layout("b", 4))]);
+        let visited = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            backfill_once(
+                &store,
+                &Rendezvous::default(),
+                8,
+                8,
+                T0,
+                &mut HashMap::new(),
+            ),
+        )
+        .await
+        .expect("both releases were in flight together")
+        .unwrap();
+        assert_eq!(visited, 2);
+        let saved = store.saved.lock().unwrap();
+        assert!(saved.iter().all(|(_, h)| h.state == HealthState::Healthy));
+        assert_eq!(saved.len(), 2);
     }
 }

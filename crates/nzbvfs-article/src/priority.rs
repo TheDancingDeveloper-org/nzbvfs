@@ -6,6 +6,10 @@
 //! speculative read-ahead. [`PriorityArticleSource`] wraps any
 //! [`ArticleSource`] and decides what reaches the client:
 //!
+//! * **Background.** Below read-ahead sits [`FetchClass::Background`] (the
+//!   auditor, backfill and intake STATs). Background work is admitted only
+//!   while no read-ahead is queued, and only into slots outside the urgent
+//!   reserve, so it can never delay playback or read-ahead.
 //! * **Two classes.** A request is [`FetchClass::Urgent`] unless the calling
 //!   task was tagged [`FetchClass::Readahead`] with [`with_class`]. Urgent
 //!   requests go straight to the client. Read-ahead waits in the wrapper's
@@ -39,6 +43,9 @@ pub enum FetchClass {
     Urgent,
     /// Speculative: nobody is waiting yet.
     Readahead,
+    /// Housekeeping that nobody waits on: runs only in slots that urgent and
+    /// read-ahead work leave idle, and never in the urgent reserve.
+    Background,
 }
 
 tokio::task_local! {
@@ -66,6 +73,8 @@ pub struct PriorityStats {
     pub readahead_dispatched: u64,
     /// Urgent requests handed to the client.
     pub urgent_dispatched: u64,
+    /// Background requests handed to the client.
+    pub background_dispatched: u64,
 }
 
 // An entry's place in the wrapper.
@@ -73,6 +82,16 @@ const QUEUED: u8 = 0; // read-ahead, waiting for a slot
 const ADMITTED: u8 = 1; // read-ahead, handed to the client
 const PROMOTED: u8 = 2; // was queued, a reader now waits on it
 const DIRECT: u8 = 3; // urgent from the start
+const BG_QUEUED: u8 = 4; // background, waiting for an idle slot
+const BG_ADMITTED: u8 = 5; // background, handed to the client
+
+fn queued(phase: u8) -> bool {
+    phase == QUEUED || phase == BG_QUEUED
+}
+
+fn admitted_non_urgent(phase: u8) -> bool {
+    phase == ADMITTED || phase == BG_ADMITTED
+}
 
 struct Entry {
     seq: u64,
@@ -90,7 +109,9 @@ struct State {
     next_seq: u64,
     readahead_inflight: usize,
     urgent_inflight: usize,
+    background_inflight: usize,
     queue: VecDeque<Arc<Entry>>,
+    bg_queue: VecDeque<Arc<Entry>>,
     flights: HashMap<MessageId, Arc<Flight>>,
 }
 
@@ -102,6 +123,7 @@ struct Shared {
     cancellations: AtomicU64,
     readahead_dispatched: AtomicU64,
     urgent_dispatched: AtomicU64,
+    background_dispatched: AtomicU64,
 }
 
 impl Shared {
@@ -118,15 +140,29 @@ impl Shared {
         }
     }
 
-    /// Admit queued read-ahead, oldest first, while there is room.
+    /// Admit queued work while there is room: read-ahead first, oldest
+    /// first, then background into slots that remain.
     fn pump(&self, state: &mut State) {
         let cap = self.cap(state);
-        while state.readahead_inflight < cap {
+        while state.readahead_inflight + state.background_inflight < cap {
             let Some(entry) = state.queue.pop_front() else {
                 break;
             };
             entry.phase.store(ADMITTED, Ordering::SeqCst);
             state.readahead_inflight += 1;
+            entry.wake.notify_one();
+        }
+        // Background never runs while read-ahead waits, and never takes the
+        // urgent reserve, whether or not an urgent request is in flight.
+        let bg_cap = self.slots.saturating_sub(self.reserve).max(1);
+        while state.queue.is_empty()
+            && state.urgent_inflight + state.readahead_inflight + state.background_inflight < bg_cap
+        {
+            let Some(entry) = state.bg_queue.pop_front() else {
+                break;
+            };
+            entry.phase.store(BG_ADMITTED, Ordering::SeqCst);
+            state.background_inflight += 1;
             entry.wake.notify_one();
         }
     }
@@ -149,7 +185,14 @@ impl Drop for Leader {
                 self.shared.cancellations.fetch_add(1, Ordering::Relaxed);
                 crate::telemetry::global().priority_cancellation();
             }
+            BG_QUEUED => {
+                let seq = self.flight.entry.seq;
+                state.bg_queue.retain(|entry| entry.seq != seq);
+                self.shared.cancellations.fetch_add(1, Ordering::Relaxed);
+                crate::telemetry::global().priority_cancellation();
+            }
             ADMITTED => state.readahead_inflight -= 1,
+            BG_ADMITTED => state.background_inflight -= 1,
             _ => state.urgent_inflight -= 1,
         }
         if state
@@ -189,6 +232,7 @@ impl<S> PriorityArticleSource<S> {
                 cancellations: AtomicU64::new(0),
                 readahead_dispatched: AtomicU64::new(0),
                 urgent_dispatched: AtomicU64::new(0),
+                background_dispatched: AtomicU64::new(0),
             }),
         }
     }
@@ -203,6 +247,7 @@ impl<S> PriorityArticleSource<S> {
             cancellations: self.shared.cancellations.load(Ordering::Relaxed),
             readahead_dispatched: self.shared.readahead_dispatched.load(Ordering::Relaxed),
             urgent_dispatched: self.shared.urgent_dispatched.load(Ordering::Relaxed),
+            background_dispatched: self.shared.background_dispatched.load(Ordering::Relaxed),
         }
     }
 }
@@ -218,14 +263,17 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
         let mut state = shared.lock();
         if let Some(flight) = state.flights.get(id).cloned() {
             if class == FetchClass::Urgent
-                && flight
-                    .entry
-                    .phase
-                    .compare_exchange(QUEUED, PROMOTED, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
+                && [QUEUED, BG_QUEUED].into_iter().any(|from| {
+                    flight
+                        .entry
+                        .phase
+                        .compare_exchange(from, PROMOTED, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                })
             {
                 let seq = flight.entry.seq;
                 state.queue.retain(|entry| entry.seq != seq);
+                state.bg_queue.retain(|entry| entry.seq != seq);
                 state.urgent_inflight += 1;
                 shared.promotions.fetch_add(1, Ordering::Relaxed);
                 crate::telemetry::global().priority_promotion();
@@ -238,6 +286,7 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
         let phase = match class {
             FetchClass::Urgent => DIRECT,
             FetchClass::Readahead => QUEUED,
+            FetchClass::Background => BG_QUEUED,
         };
         let entry = Arc::new(Entry {
             seq,
@@ -254,6 +303,10 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
             FetchClass::Urgent => state.urgent_inflight += 1,
             FetchClass::Readahead => {
                 state.queue.push_back(entry);
+                shared.pump(&mut state);
+            }
+            FetchClass::Background => {
+                state.bg_queue.push_back(entry);
                 shared.pump(&mut state);
             }
         }
@@ -275,6 +328,7 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
         let phase = match class {
             FetchClass::Urgent => DIRECT,
             FetchClass::Readahead => QUEUED,
+            FetchClass::Background => BG_QUEUED,
         };
         let entry = Arc::new(Entry {
             seq,
@@ -292,11 +346,23 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
                 state.queue.push_back(entry);
                 shared.pump(&mut state);
             }
+            FetchClass::Background => {
+                state.bg_queue.push_back(entry);
+                shared.pump(&mut state);
+            }
         }
         Leader {
             shared: shared.clone(),
             id: id.clone(),
             flight,
+        }
+    }
+
+    fn counter_for(&self, phase: u8) -> &AtomicU64 {
+        match phase {
+            ADMITTED => &self.shared.readahead_dispatched,
+            BG_ADMITTED => &self.shared.background_dispatched,
+            _ => &self.shared.urgent_dispatched,
         }
     }
 
@@ -310,16 +376,13 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
         let entry = leader.flight.entry.clone();
         // A queued read-ahead waits here until a slot frees or a reader
         // promotes it. Dropping the future in this loop is a cancellation.
-        while entry.phase.load(Ordering::SeqCst) == QUEUED {
+        while queued(entry.phase.load(Ordering::SeqCst)) {
             entry.wake.notified().await;
         }
-        let urgent = entry.phase.load(Ordering::SeqCst) != ADMITTED;
+        let phase = entry.phase.load(Ordering::SeqCst);
+        let urgent = !admitted_non_urgent(phase);
         crate::telemetry::global().queue_wait(urgent, queued_at.elapsed());
-        let counter = if urgent {
-            &self.shared.urgent_dispatched
-        } else {
-            &self.shared.readahead_dispatched
-        };
+        let counter = self.counter_for(phase);
         counter.fetch_add(1, Ordering::Relaxed);
         let result = self.inner.fetch(id, hint).await;
         leader.flight.result.send_replace(Some(result.clone()));
@@ -355,14 +418,10 @@ impl<S: ArticleSource> ArticleSource for PriorityArticleSource<S> {
         // yield to urgent reads and respect the reserve.
         let leader = self.solo(id, current_class());
         let entry = leader.flight.entry.clone();
-        while entry.phase.load(Ordering::SeqCst) == QUEUED {
+        while queued(entry.phase.load(Ordering::SeqCst)) {
             entry.wake.notified().await;
         }
-        let counter = if entry.phase.load(Ordering::SeqCst) == ADMITTED {
-            &self.shared.readahead_dispatched
-        } else {
-            &self.shared.urgent_dispatched
-        };
+        let counter = self.counter_for(entry.phase.load(Ordering::SeqCst));
         counter.fetch_add(1, Ordering::Relaxed);
         let presence = self.inner.exists(id).await;
         drop(leader);
@@ -633,6 +692,119 @@ mod tests {
             assert!(matches!(task.await.unwrap(), Presence::Present));
         }
         assert_eq!(source.stats().readahead_dispatched, 40);
+        assert_eq!(source.stats().urgent_dispatched, 1);
+    }
+
+    fn background(
+        source: &Arc<PriorityArticleSource<Stat>>,
+        name: &str,
+    ) -> tokio::task::JoinHandle<Presence> {
+        let source = source.clone();
+        let id = id(name);
+        tokio::spawn(async move {
+            with_class(FetchClass::Background, async { source.exists(&id).await }).await
+        })
+    }
+
+    fn stat_source(slots: usize, reserve: usize) -> Arc<PriorityArticleSource<Stat>> {
+        Arc::new(PriorityArticleSource::with_reserve(
+            Stat {
+                connections: Semaphore::new(slots),
+                order: Mutex::new(Vec::new()),
+                active: AtomicUsize::new(0),
+            },
+            slots,
+            reserve,
+        ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_fills_idle_slots_outside_the_reserve_when_nothing_else_waits() {
+        let source = stat_source(10, 2);
+        let tasks: Vec<_> = (0..30)
+            .map(|n| background(&source, &format!("b{n}")))
+            .collect();
+        tokio::time::sleep(ARTICLE / 2).await;
+        // Slots minus the urgent reserve, and the rest queue.
+        assert_eq!(source.inner().active.load(Ordering::SeqCst), 8);
+        for task in tasks {
+            assert!(matches!(task.await.unwrap(), Presence::Present));
+        }
+        assert_eq!(source.stats().background_dispatched, 30);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_never_runs_while_readahead_is_queued() {
+        let source = stat_source(4, 1);
+        let bg: Vec<_> = (0..6)
+            .map(|n| background(&source, &format!("b{n}")))
+            .collect();
+        tokio::task::yield_now().await;
+        // Read-ahead arrives after background and queues behind a full pool.
+        let ra: Vec<_> = (0..9)
+            .map(|n| {
+                let source = source.clone();
+                tokio::spawn(async move {
+                    with_class(FetchClass::Readahead, async {
+                        source.exists(&id(&format!("r{n}"))).await
+                    })
+                    .await
+                })
+            })
+            .collect();
+        for task in ra.into_iter().chain(bg) {
+            task.await.unwrap();
+        }
+        let order = source.inner().order.lock().unwrap().clone();
+        let last_readahead = order
+            .iter()
+            .rposition(|n| n.trim_start_matches('<').starts_with('r'))
+            .unwrap();
+        // Background STATs that started after read-ahead first queued may
+        // only start once the read-ahead queue has drained.
+        let first_queued_readahead = order
+            .iter()
+            .position(|n| n.trim_start_matches('<').starts_with('r'))
+            .unwrap();
+        for (position, name) in order.iter().enumerate() {
+            if name.trim_start_matches('<').starts_with('b') && position > first_queued_readahead {
+                assert!(
+                    position > last_readahead,
+                    "{name} ran at {position} before the last read-ahead at {last_readahead}: {order:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn urgent_beats_background_and_readahead() {
+        const SLOTS: usize = 4;
+        let source = stat_source(SLOTS, 2);
+        let mut tasks: Vec<_> = (0..20)
+            .map(|n| background(&source, &format!("b{n}")))
+            .collect();
+        for n in 0..20 {
+            let source = source.clone();
+            tasks.push(tokio::spawn(async move {
+                with_class(FetchClass::Readahead, async {
+                    source.exists(&id(&format!("r{n}"))).await
+                })
+                .await
+            }));
+        }
+        tokio::time::sleep(ARTICLE / 2).await;
+        source
+            .fetch(&id("urgent"), SizeHint::default())
+            .await
+            .unwrap();
+        let order = source.inner().order.lock().unwrap().clone();
+        let position = order.iter().position(|n| n.contains("urgent")).unwrap();
+        // Only what was already with the client, plus what the cap admitted
+        // beside the urgent request, can precede it.
+        assert!(position <= SLOTS + 2, "urgent at {position}: {order:?}");
+        for task in tasks {
+            task.await.unwrap();
+        }
         assert_eq!(source.stats().urgent_dispatched, 1);
     }
 }
