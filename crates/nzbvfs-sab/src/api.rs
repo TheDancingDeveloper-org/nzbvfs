@@ -205,7 +205,8 @@ const INTAKE_PROGRESS_EVERY: Duration = Duration::from_secs(30);
 pub const RESUME_CONCURRENCY: usize = 4;
 
 /// How long `/health` waits for the mount stat before it calls the mount
-/// unhealthy. A live mount answers in microseconds.
+/// unhealthy. A live mount answers in microseconds. Tests shorten it with
+/// `SabService::with_mount_probe_timeout`.
 const MOUNT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The first wait of an intake open retry; tests shorten it with
@@ -253,6 +254,7 @@ struct Inner<S: ByteSource> {
     counters: Counters,
     intake_concurrency: OnceLock<usize>,
     open_retry_base: OnceLock<Duration>,
+    mount_probe_timeout: OnceLock<Duration>,
     /// nzo ids whose intake task is alive (see [`RunningClaim`]).
     running: Arc<Mutex<HashSet<String>>>,
 }
@@ -286,6 +288,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                 counters: Counters::default(),
                 intake_concurrency: OnceLock::new(),
                 open_retry_base: OnceLock::new(),
+                mount_probe_timeout: OnceLock::new(),
                 running: Arc::new(Mutex::new(HashSet::new())),
             }),
         }
@@ -303,6 +306,14 @@ impl<S: ByteSource + 'static> SabService<S> {
     /// milliseconds; the doubling and cap scale with it.
     pub fn with_open_retry_base(self, base: Duration) -> Self {
         let _ = self.inner.open_retry_base.set(base);
+        self
+    }
+
+    /// How long `/health` waits for the mount stat before it calls the mount
+    /// unhealthy (default 2 s). Tests shorten it so a hung probe times out in
+    /// milliseconds.
+    pub fn with_mount_probe_timeout(self, timeout: Duration) -> Self {
+        let _ = self.inner.mount_probe_timeout.set(timeout);
         self
     }
 
@@ -1261,9 +1272,13 @@ impl<S: ByteSource + 'static> SabService<S> {
                 }
             }
         };
-        match tokio::time::timeout(MOUNT_PROBE_TIMEOUT, rx.wait_for(|result| result.is_some()))
-            .await
-        {
+        let timeout = self
+            .inner
+            .mount_probe_timeout
+            .get()
+            .copied()
+            .unwrap_or(MOUNT_PROBE_TIMEOUT);
+        match tokio::time::timeout(timeout, rx.wait_for(|result| result.is_some())).await {
             Ok(Ok(result)) => matches!(*result, Some(true)),
             _ => false,
         }
