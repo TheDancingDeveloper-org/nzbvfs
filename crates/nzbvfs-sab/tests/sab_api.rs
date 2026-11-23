@@ -145,6 +145,7 @@ impl ByteSource for GateSource {
 
 struct Harness {
     addr: SocketAddr,
+    service: Arc<SabService<GateSource>>,
     catalog: Catalog,
     _tmp: tempfile::TempDir,
     _server_task: tokio::task::JoinHandle<()>,
@@ -236,15 +237,17 @@ async fn start_service_stat(
         None => service,
     };
     let service = Arc::new(service);
+    let served = service.clone();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let _server_task = tokio::spawn(async move {
-        let _ = service.serve(listener).await;
+        let _ = served.serve(listener).await;
     });
 
     Harness {
         addr,
+        service,
         catalog,
         _tmp: tmp,
         _server_task,
@@ -1209,6 +1212,8 @@ async fn health_reports_pool_mount_and_cache_and_metrics_count() {
         ("nzbvfs_stream_avg_rate_bytes_per_second", "gauge"),
         ("nzbvfs_streams_active", "gauge"),
         ("nzbvfs_intake_jobs_total", "counter"),
+        ("nzbvfs_intake_jobs_active", "gauge"),
+        ("nzbvfs_intake_queue_length", "gauge"),
         ("nzbvfs_fuse_read_bytes_total", "counter"),
         ("nzbvfs_build_info", "gauge"),
     ] {
@@ -1559,4 +1564,50 @@ async fn a_busy_provider_at_open_does_not_fail_the_job() {
     );
     let rows = harness.catalog.members_for_nzo(&nzo_id).unwrap();
     assert!(rows.iter().all(|row| row.state != State::Failed));
+}
+
+/// GitHub #54: a job pending when the process stopped has a stored NZB and no
+/// task. After a restart (`resume_pending`) it must reach a verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_jobs_are_resumed_after_a_restart() {
+    let fixture = fixture_release(false).await;
+    let nzb = fixture.nzb.clone();
+    let harness = start_service_stat(
+        fixture,
+        Arc::new(tokio::sync::Semaphore::new(1 << 20)),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+        COMPLETE_DIR,
+        None,
+        Some(Default::default()),
+        Default::default(),
+    )
+    .await;
+    // The rows the previous process left: stored, pending, no task.
+    for n in 0..3 {
+        insert_job(
+            &harness,
+            &format!("SABnzbd_nzo_stranded{n}"),
+            "tv",
+            100 + n,
+            &nzb,
+            false,
+        );
+    }
+    // A finished job must be left alone.
+    insert_job(&harness, "SABnzbd_nzo_done", "tv", 50, &nzb, true);
+    assert_eq!(harness.service.resume_pending(2), 3);
+    for n in 0..3 {
+        let nzo = format!("SABnzbd_nzo_stranded{n}");
+        let slot = wait_for_history(harness.addr, &nzo, "Completed").await;
+        assert_eq!(slot["status"], "Completed");
+        let rows = harness.catalog.members_for_nzo(&nzo).unwrap();
+        assert!(rows.iter().all(|row| row.state == State::Ready));
+    }
+    // Nothing is left pending, so a second restart finds no work, and the
+    // gauges are back at rest.
+    assert_eq!(harness.service.resume_pending(2), 0);
+    let text = http(harness.addr, "GET", "/metrics", &[], &[]).await.text();
+    assert!(text.contains("nzbvfs_intake_jobs_active 0"), "{text}");
+    assert!(text.contains("nzbvfs_intake_queue_length 0"), "{text}");
 }
