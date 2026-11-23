@@ -19,7 +19,7 @@ use futures_util::stream::FuturesOrdered;
 use nzbvfs_article::priority::{FetchClass, with_class};
 
 use crate::layout::Layout;
-use crate::recovery::REPAIR_MAX_BYTES;
+use crate::recovery::repair_set_exceeds_cap;
 use crate::source::{ByteSource, MessageId, Presence};
 
 /// More than this share of Unknown answers makes the check inconclusive: a
@@ -94,14 +94,11 @@ fn covered(layout: &Layout, volume: usize) -> bool {
 }
 
 /// Whether repairing any volume of this release would exceed
-/// `REPAIR_MAX_BYTES`: the size rule `repair_locked` applies (the whole set's
-/// source bytes are loaded for a repair of any one volume).
+/// `REPAIR_MAX_BYTES`: the size rule `repair_locked` applies, over every
+/// volume of the layout (it loads them all, whether or not a member reads
+/// them), through the same `repair_set_exceeds_cap`.
 pub fn repair_exceeds_cap(layout: &Layout) -> bool {
-    let total_bytes: u64 = used_volumes(layout)
-        .iter()
-        .map(|&v| layout.volumes[v].length)
-        .sum();
-    total_bytes > REPAIR_MAX_BYTES
+    repair_set_exceeds_cap(layout.volumes.iter().map(|v| v.length))
 }
 
 /// Decide the verdict. `missing_by_volume` maps a volume index to the number

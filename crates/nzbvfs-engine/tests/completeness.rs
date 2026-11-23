@@ -364,3 +364,22 @@ async fn an_under_cap_release_stays_sampled() {
     assert!(report.sampled);
     assert_eq!(report.counts.data_total, 6);
 }
+
+/// WI-4531: the cap counts every volume `repair_locked` loads, including one
+/// no member reads. Used volumes (400 MiB) fit; all volumes (600 MiB) do not.
+#[tokio::test]
+async fn an_unread_volume_counts_toward_the_repair_cap() {
+    let mut l = layout(400, MIB, Some(100));
+    l.volumes.push(volume("extra.bin", "x", 200, MIB));
+    // Clean sample: escalates to a full check rather than passing sampled.
+    let report = check_release_mode(&missing(&[]), &l, 8, Mode::Sampled { stride: 20 }).await;
+    assert!(!report.sampled);
+    assert_eq!(report.counts.data_total, 400);
+    assert_eq!(report.verdict, Verdict::Complete);
+    // Damage found by the full check is Unrecoverable: repair would load all 600 MiB.
+    let report = check_intake(&missing(&["<d2@t>"]), &l, 8, None).await;
+    match report.verdict {
+        Verdict::Unrecoverable { message } => assert!(message.contains("size limit"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
