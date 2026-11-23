@@ -56,6 +56,11 @@ pub const DEFAULT_PIPELINE_DEPTH: usize = 4;
 /// The deepest pipeline accepted. nzb-nntp's depth is a `u8`.
 const MAX_PIPELINE_DEPTH: usize = 64;
 
+/// The most STATs one lane sends before reading their replies. nzb-nntp's own
+/// batch limit is 100; staying well under it keeps a server that drops deep
+/// pipelines happy.
+const MAX_STAT_BATCH: usize = 32;
+
 /// A lane with nothing to do for this long gives its connection back.
 const LANE_IDLE: Duration = Duration::from_secs(30);
 
@@ -219,6 +224,38 @@ impl Mux {
         }
     }
 
+    /// Up to `max` further STATs from the front of the queue, for a lane that
+    /// is about to pipeline them with the one it already holds. Stops at the
+    /// first article request (order is kept) and drops jobs whose caller has
+    /// gone.
+    fn take_stats(&self, max: usize) -> Vec<Job> {
+        let mut taken = Vec::new();
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while taken.len() < max {
+            let Some(front) = queue.front() else { break };
+            if front.reply.is_closed() {
+                queue.pop_front();
+                self.outstanding.fetch_sub(1, Ordering::AcqRel);
+                continue;
+            }
+            if front.kind != Kind::Stat {
+                break;
+            }
+            if let Some(job) = queue.pop_front() {
+                taken.push(job);
+            }
+        }
+        taken
+    }
+
+    /// How many queued STATs one lane takes in a batch: its fair share of
+    /// what is waiting, so a short queue still spreads over the lanes.
+    fn stat_batch(&self) -> usize {
+        let queued = self.queue_len();
+        let lanes = self.lanes.load(Ordering::Acquire).max(1);
+        queued.div_ceil(lanes).clamp(0, MAX_STAT_BATCH)
+    }
+
     fn requeue_front(&self, job: Job) {
         self.queue
             .lock()
@@ -339,19 +376,17 @@ async fn serve(
             && carry.as_ref().is_some_and(|job| job.kind == Kind::Stat)
             && let Some(job) = carry.take()
         {
-            let reply = stat(conn, &job.id, mux.body_deadline).await;
-            let broken = matches!(&reply, Reply::Failed(_)) && !conn_ok(conn);
-            if broken
-                && job.replays < MAX_REPLAYS
-                && matches!(&reply, Reply::Failed(ArticleError::Timeout))
-            {
-                mux.requeue_front(Job {
-                    replays: job.replays + 1,
-                    ..job
-                });
+            let mut batch = vec![job];
+            batch.extend(mux.take_stats(mux.stat_batch()));
+            let broken = if batch.len() == 1 {
+                let job = batch.remove(0);
+                let reply = stat(conn, &job.id, mux.body_deadline).await;
+                let broken = matches!(&reply, Reply::Failed(_)) && !conn_ok(conn);
+                finish_stat(mux, job, reply, broken);
+                broken
             } else {
-                mux.finish(job, reply);
-            }
+                stat_batch(mux, conn, batch).await
+            };
             if broken {
                 return Stop::Broken;
             }
@@ -557,6 +592,85 @@ fn replayable(error: &NntpError) -> bool {
         error,
         NntpError::Io(_) | NntpError::Connection(_) | NntpError::Timeout(_)
     )
+}
+
+/// Answers one STAT job: a timeout that broke the connection is replayed once
+/// on a fresh one, anything else is final.
+fn finish_stat(mux: &Arc<Mux>, job: Job, reply: Reply, broken: bool) {
+    if broken && job.replays < MAX_REPLAYS && matches!(&reply, Reply::Failed(ArticleError::Timeout))
+    {
+        mux.requeue_front(Job {
+            replays: job.replays + 1,
+            ..job
+        });
+    } else {
+        mux.finish(job, reply);
+    }
+}
+
+/// Sends the STATs of `batch` in one write and reads their replies in order
+/// (nzb-nntp's `StatPipeline`), so a lane costs one round trip per batch, not
+/// one per article. Returns whether the connection is no longer usable.
+async fn stat_batch(mux: &Arc<Mux>, conn: &mut nzb_nntp::NntpConnection, batch: Vec<Job>) -> bool {
+    if !conn.capabilities().have_stat {
+        for job in batch {
+            mux.finish(
+                job,
+                Reply::Failed(ArticleError::Protocol {
+                    detail: "the server does not advertise STAT".into(),
+                }),
+            );
+        }
+        return false;
+    }
+    let mut pipe = nzb_nntp::pipeline::StatPipeline::new();
+    for job in &batch {
+        pipe.add(job.id.clone());
+    }
+    // One deadline for the whole batch, scaled with its length.
+    let deadline = mux
+        .body_deadline
+        .max(Duration::from_millis(250) * batch.len() as u32);
+    match tokio::time::timeout(deadline, pipe.execute(conn)).await {
+        Ok(Ok(results)) if results.len() == batch.len() => {
+            for (job, result) in batch.into_iter().zip(results) {
+                let reply = if result.exists {
+                    Reply::Present
+                } else {
+                    Reply::Missing
+                };
+                mux.finish(job, reply);
+            }
+            false
+        }
+        Ok(Ok(_)) => {
+            conn.state = nzb_nntp::ConnectionState::Error;
+            for job in batch {
+                mux.finish(
+                    job,
+                    Reply::Failed(ArticleError::Protocol {
+                        detail: format!("{}: STAT batch answered short", mux.label),
+                    }),
+                );
+            }
+            true
+        }
+        Ok(Err(error)) => {
+            let error = classify(&error, "stat");
+            let broken = !conn_ok(conn);
+            for job in batch {
+                finish_stat(mux, job, Reply::Failed(error.clone()), broken);
+            }
+            broken
+        }
+        Err(_) => {
+            conn.state = nzb_nntp::ConnectionState::Error;
+            for job in batch {
+                finish_stat(mux, job, Reply::Failed(ArticleError::Timeout), true);
+            }
+            true
+        }
+    }
 }
 
 async fn stat(conn: &mut nzb_nntp::NntpConnection, id: &str, deadline: Duration) -> Reply {

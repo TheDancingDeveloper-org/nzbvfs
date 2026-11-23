@@ -142,7 +142,7 @@ module where noted.
 | `NZBVFS_API_KEY` | unset | Turns the SAB API on. Without it nzbvfs only mounts. Also the key for `/api/health/members`. |
 | `NZBVFS_LISTEN` | `0.0.0.0:8080` | SAB API listen address (production `:8085`). |
 | `NZBVFS_CATEGORIES` | none (only `*`) | `tv,movies` or `tv:tv,movies:films`: category and its directory under the complete dir. |
-| `NZBVFS_INTAKE_CONCURRENCY` | `min(16, connections/4)`, at least 1 | STATs in flight during the intake completeness check. |
+| `NZBVFS_INTAKE_CONCURRENCY` | `min(64, connections/4)`, at least 1 | STATs in flight during the intake completeness check. |
 
 ### Article fetch and read-ahead
 

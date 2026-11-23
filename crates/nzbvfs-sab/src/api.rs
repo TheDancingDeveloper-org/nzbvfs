@@ -202,7 +202,7 @@ impl Drop for RunningClaim {
 const INTAKE_PROGRESS_EVERY: Duration = Duration::from_secs(30);
 
 /// How many resumed jobs run at once after a restart.
-pub const RESUME_CONCURRENCY: usize = 4;
+pub const RESUME_CONCURRENCY: usize = 12;
 
 /// How long `/health` waits for the mount stat before it calls the mount
 /// unhealthy. A live mount answers in microseconds. Tests shorten it with
@@ -994,7 +994,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                         );
                     }
                 };
-                let report = completeness::check_release_intake(
+                let report = completeness::check_intake(
                     self.inner.engine.source().as_ref(),
                     &layout,
                     concurrency,

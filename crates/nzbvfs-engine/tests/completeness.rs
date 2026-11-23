@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use nzbvfs_engine::completeness::{
-    Mode, Verdict, articles_checked, check_release, check_release_mode,
+    Mode, Verdict, articles_checked, check_intake, check_release, check_release_mode,
 };
 use nzbvfs_engine::{
     ArticleError, ByteSource, Chunk, Container, Decoded, Layout, MemberLayout, MessageId,
@@ -226,4 +226,100 @@ async fn a_busy_provider_at_intake_is_inconclusive_not_failed() {
         assert_eq!(report.counts.data_missing, 0);
         assert_eq!(report.counts.unknown, report.counts.articles());
     }
+}
+
+/// Counts STATs and the most in flight at once, each taking `LATENCY`.
+struct Slow {
+    now: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    calls: std::sync::atomic::AtomicUsize,
+    missing: HashSet<String>,
+}
+
+impl Slow {
+    fn new(missing: &[&str]) -> Self {
+        Slow {
+            now: Default::default(),
+            peak: Default::default(),
+            calls: Default::default(),
+            missing: missing.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+impl ByteSource for Slow {
+    async fn fetch(&self, _: &MessageId, _: SizeHint) -> Result<Decoded, ArticleError> {
+        Err(ArticleError::Timeout)
+    }
+    async fn exists(&self, id: &MessageId) -> Presence {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.calls.fetch_add(1, SeqCst);
+        let now = self.now.fetch_add(1, SeqCst) + 1;
+        self.peak.fetch_max(now, SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        self.now.fetch_sub(1, SeqCst);
+        if self.missing.contains(id.as_str()) {
+            Presence::Missing { tried: vec![] }
+        } else {
+            Presence::Present
+        }
+    }
+}
+
+/// WI-4523: intake keeps its whole window of STATs in flight, so the time for
+/// a release is articles / window x latency, not articles x latency.
+#[tokio::test(start_paused = true)]
+async fn intake_keeps_its_window_of_stats_in_flight() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let source = Slow::new(&[]);
+    let started = tokio::time::Instant::now();
+    // No PAR2, so the whole of 640 articles is STATted.
+    let report = check_intake(&source, &layout(640, 1000, None), 64, None).await;
+    assert_eq!(report.verdict, Verdict::Complete);
+    assert_eq!(source.peak.load(SeqCst), 64);
+    // 640 / 64 = 10 rounds of 150 ms, with a little slack.
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1700),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// WI-4523: a release with PAR2 STATs only the sample at intake.
+#[tokio::test(start_paused = true)]
+async fn intake_samples_a_release_with_par2() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let source = Slow::new(&[]);
+    let report = check_intake(&source, &layout(1000, 1000, Some(10)), 64, None).await;
+    assert_eq!(report.verdict, Verdict::Complete);
+    // First, last and every 20th: 51 of 1000, and no recovery articles.
+    assert_eq!(source.calls.load(SeqCst), 51);
+    assert!(report.sampled);
+}
+
+/// WI-4523: one missing sampled article escalates intake to a full check.
+#[tokio::test(start_paused = true)]
+async fn intake_escalates_to_a_full_check_on_a_sampled_miss() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let source = Slow::new(&["<d1@t>", "<d2@t>"]);
+    let report = check_intake(&source, &layout(100, 1000, Some(10)), 16, None).await;
+    assert_eq!(report.counts.data_total, 100);
+    assert_eq!(report.counts.data_missing, 2);
+    assert!(matches!(
+        report.verdict,
+        Verdict::Degraded { missing: 2, .. }
+    ));
+    // The sample (6) plus the full pass (100 data + 4 recovery).
+    assert_eq!(source.calls.load(SeqCst), 6 + 104);
+}
+
+/// WI-4523: a release without PAR2 is checked in full at intake, and a miss
+/// in an article the sample would skip is still found.
+#[tokio::test(start_paused = true)]
+async fn intake_checks_a_release_without_par2_in_full() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let source = Slow::new(&["<d2@t>"]);
+    let report = check_intake(&source, &layout(100, 1000, None), 16, None).await;
+    assert_eq!(source.calls.load(SeqCst), 100);
+    assert!(matches!(report.verdict, Verdict::Unrecoverable { .. }));
 }
