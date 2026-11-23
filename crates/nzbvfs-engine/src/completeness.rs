@@ -19,7 +19,7 @@ use futures_util::stream::FuturesOrdered;
 use nzbvfs_article::priority::{FetchClass, with_class};
 
 use crate::layout::Layout;
-use crate::recovery::{StreamSettings, repair_set_exceeds};
+use crate::recovery::{Damage, StreamSettings, repair_set_exceeds};
 use crate::source::{ByteSource, MessageId, Presence};
 
 /// More than this share of Unknown answers makes the check inconclusive: a
@@ -96,13 +96,14 @@ fn covered(layout: &Layout, volume: usize) -> bool {
         .any(|file| base_name(&file.name) == base_name(&target.name) || file.size == target.length)
 }
 
-/// Decide the verdict. `missing_by_volume` maps a volume index to the number
-/// of its articles every server lacks; `missing_encoded_bytes` is the same
-/// articles' encoded sizes, summed per volume.
+/// Decide the verdict. `missing_by_volume` maps a volume index to
+/// the damage (blocks and encoded bytes, summed per article) of its articles
+/// every server lacks.
 pub fn assess(
     layout: &Layout,
     counts: &Counts,
-    missing_by_volume: &BTreeMap<usize, (u64, u64)>,
+    missing_by_volume: &BTreeMap<usize, Damage>,
+    adjacent_run: bool,
     stream: &StreamSettings,
 ) -> Verdict {
     let unknown_over = counts.unknown * 100 > counts.articles() * UNKNOWN_LIMIT_PERCENT;
@@ -132,27 +133,45 @@ pub fn assess(
         .unwrap_or(0);
 
     let block = par.block_size.max(1);
-    let mut needed = 0u64;
-    for (&volume, &(articles, encoded)) in missing_by_volume {
+    let mut damage = Damage::default();
+    for (&volume, volume_damage) in missing_by_volume {
         if !covered(layout, volume) {
             return fail("the PAR2 set does not cover the damaged volume", 0);
         }
-        // Each missing article spans its bytes in blocks, plus one for a
-        // block that straddles its edge.
-        needed = needed.saturating_add(encoded.div_ceil(block).saturating_add(articles));
+        damage.blocks = damage.blocks.saturating_add(volume_damage.blocks);
+        damage.bytes = damage.bytes.saturating_add(volume_damage.bytes);
     }
-    if needed > capacity {
+    if damage.blocks > capacity {
         return fail("more damage than recovery blocks", capacity);
     }
     // A set over the in-memory cap is repaired by streaming, whose memory
-    // is bounded by `StreamSettings`: the damage must fit that budget, by the
-    // same rule `repair_streamed` applies.
+    // is bounded by `StreamSettings`. `plan_repair` is the one rule, applied
+    // by `repair_streamed` to the same input.
     if repair_set_exceeds(
         layout.volumes.iter().map(|v| v.length),
         stream.in_memory_cap,
-    ) && !stream.damage_fits(block, needed)
-    {
-        return fail("damage exceeds the streamed repair budget", 0);
+    ) {
+        // A streamed repair writes back one missing article at a time, from
+        // its neighbours' extents: a run of adjacent missing articles has no
+        // extents to write back.
+        if adjacent_run {
+            return fail(
+                "adjacent articles are missing, which repair cannot rebuild",
+                0,
+            );
+        }
+        let largest = par
+            .volumes
+            .iter()
+            .map(|v| v.segments.iter().map(|s| s.encoded_bytes).sum::<u64>())
+            .max()
+            .unwrap_or(0);
+        if stream
+            .plan_repair(block, damage, par.usable_recovery, largest)
+            .is_none()
+        {
+            return fail("damage exceeds the streamed repair budget", 0);
+        }
     }
     Verdict::Degraded {
         missing,
@@ -276,7 +295,10 @@ async fn stat_all<S: ByteSource>(
 fn tally(work: &[&Work], answers: &[Presence], layout: &Layout, stream: &StreamSettings) -> Report {
     let mut counts = Counts::default();
     let mut first_missing = None;
-    let mut missing_by_volume: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+    let block = layout.parity.as_ref().map_or(1, |par| par.block_size);
+    let mut missing_by_volume: BTreeMap<usize, Damage> = BTreeMap::new();
+    let mut last_missing: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut adjacent_run = false;
     for ((id, volume, encoded), answer) in work.iter().map(|w| &**w).zip(answers) {
         match volume {
             Some(_) => counts.data_total += 1,
@@ -288,22 +310,29 @@ fn tally(work: &[&Work], answers: &[Presence], layout: &Layout, stream: &StreamS
             Presence::Missing { .. } => match volume {
                 Some(volume) => {
                     counts.data_missing += 1;
+                    let at = layout.volumes[*volume]
+                        .segments
+                        .iter()
+                        .position(|segment| segment.message_id == id.as_str());
                     if first_missing.is_none() {
-                        first_missing = layout.volumes[*volume]
-                            .segments
-                            .iter()
-                            .position(|segment| segment.message_id == id.as_str())
-                            .map(|segment| (*volume, segment));
+                        first_missing = at.map(|segment| (*volume, segment));
+                    }
+                    if let Some(at) = at
+                        && last_missing
+                            .insert(*volume, at)
+                            .is_some_and(|prev| prev + 1 == at)
+                    {
+                        adjacent_run = true;
                     }
                     let entry = missing_by_volume.entry(*volume).or_default();
-                    entry.0 += 1;
-                    entry.1 += encoded;
+                    // Per article, as `repair_streamed` measures it.
+                    entry.add(block, 1, *encoded);
                 }
                 None => counts.recovery_missing += 1,
             },
         }
     }
-    let verdict = assess(layout, &counts, &missing_by_volume, stream);
+    let verdict = assess(layout, &counts, &missing_by_volume, adjacent_run, stream);
     Report {
         counts,
         verdict,

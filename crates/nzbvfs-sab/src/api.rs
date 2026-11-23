@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nzbvfs_catalog::{Catalog, Member, NewMember, State};
+use nzbvfs_catalog::{Catalog, Member, NewMember, RepairJobState, State};
 use nzbvfs_engine::audit::{self, AuditStore, HealthState};
 use nzbvfs_engine::completeness::{self, Verdict};
-use nzbvfs_engine::{ByteSource, Engine, OpenError, RepairState};
+use nzbvfs_engine::{ByteSource, Engine, OpenError, Release, RepairFailure, RepairState};
 use nzbvfs_nzb::Nzb;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -201,6 +201,11 @@ impl Drop for RunningClaim {
 /// How often an intake job logs its progress while it STATs.
 const INTAKE_PROGRESS_EVERY: Duration = Duration::from_secs(30);
 
+/// How long a background repair waits for a busy session (a play-time repair)
+/// before it tries again, and how many times it does.
+const REPAIR_BUSY_WAIT: Duration = Duration::from_secs(60 * 60);
+const REPAIR_BUSY_ROUNDS: u32 = 3;
+
 /// How many resumed jobs run at once after a restart.
 pub const RESUME_CONCURRENCY: usize = 12;
 
@@ -257,6 +262,9 @@ struct Inner<S: ByteSource> {
     mount_probe_timeout: OnceLock<Duration>,
     /// nzo ids whose intake task is alive (see [`RunningClaim`]).
     running: Arc<Mutex<HashSet<String>>>,
+    /// nzo ids whose background repair task is alive, so a repair is never
+    /// driven twice (a restart re-drive racing the intake that queued it).
+    repairing: Arc<Mutex<HashSet<String>>>,
 }
 
 /// The API service. Cheap to clone; every clone shares one catalogue, engine
@@ -290,6 +298,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                 open_retry_base: OnceLock::new(),
                 mount_probe_timeout: OnceLock::new(),
                 running: Arc::new(Mutex::new(HashSet::new())),
+                repairing: Arc::new(Mutex::new(HashSet::new())),
             }),
         }
     }
@@ -333,6 +342,7 @@ impl<S: ByteSource + 'static> SabService<S> {
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
         // GitHub #54: jobs left pending by the last process get a task again.
         self.resume_pending(RESUME_CONCURRENCY);
+        self.resume_repairs(RESUME_CONCURRENCY);
         http::serve(listener, self).await
     }
 
@@ -1213,12 +1223,13 @@ impl<S: ByteSource + 'static> SabService<S> {
 
     /// A Degraded intake starts a streamed repair at once, at the Background
     /// class (the engine runs at most two at a time), so the damaged articles
-    /// are rebuilt before first play. The outcome lands in the members'
-    /// health `reason`.
+    /// are rebuilt before first play. The job is recorded in the catalogue so
+    /// a restart can re-drive it, and the outcome lands there with a
+    /// structured state and in the members' health `reason`.
     fn queue_intake_repair(
         &self,
         nzo_id: &str,
-        release: &nzbvfs_engine::Release<S>,
+        release: &Arc<Release<S>>,
         report: &completeness::Report,
     ) {
         if !matches!(report.verdict, Verdict::Degraded { .. }) {
@@ -1227,20 +1238,339 @@ impl<S: ByteSource + 'static> SabService<S> {
         let Some((volume, segment)) = report.first_missing else {
             return;
         };
-        let Some(handle) = release.queue_repair(volume, segment) else {
-            return;
+        self.start_repair(nzo_id, release, volume, segment);
+    }
+
+    /// Record and start the background repair of `release`, unless this
+    /// release's repair task is already alive.
+    fn start_repair(
+        &self,
+        nzo_id: &str,
+        release: &Arc<Release<S>>,
+        volume: usize,
+        segment: usize,
+    ) -> bool {
+        let Some(claim) = RunningClaim::claim(&self.inner.repairing, nzo_id) else {
+            return false;
         };
+        let Some(handle) = release.queue_repair(volume, segment) else {
+            return false;
+        };
+        if let Err(error) = self
+            .inner
+            .catalog
+            .queue_repair_job(nzo_id, volume, segment, unix_now())
+        {
+            log::warn!("nzbvfs: repair job {nzo_id} not recorded: {error}");
+        }
         self.record_repair_note(nzo_id, "repair queued".into());
         let service = self.clone();
         let nzo_id = nzo_id.to_string();
+        let release = Arc::clone(release);
         tokio::spawn(async move {
-            let note = match handle.await {
-                Ok(Ok(done)) => format!("repaired in background ({} blocks)", done.blocks),
-                Ok(Err(error)) => format!("background repair failed: {error}"),
-                Err(error) => format!("background repair aborted: {error}"),
-            };
-            service.record_repair_note(&nzo_id, note);
+            let _claim = claim;
+            service
+                .drive_repair(&nzo_id, &release, volume, segment, handle)
+                .await;
         });
+        true
+    }
+
+    /// Wait for a queued repair and record how it ended. A repair that finds
+    /// the release busy (a play-time repair holds it) is not a failure: wait
+    /// for that repair, and record the outcome of the one that decides it.
+    async fn drive_repair(
+        &self,
+        nzo_id: &str,
+        release: &Arc<Release<S>>,
+        volume: usize,
+        segment: usize,
+        handle: tokio::task::JoinHandle<Result<nzbvfs_engine::RepairOutcome, RepairFailure>>,
+    ) {
+        let mut result = handle.await;
+        let mut busy_rounds = 0u32;
+        loop {
+            match result {
+                Ok(Ok(done)) => {
+                    self.finish_repair(
+                        nzo_id,
+                        RepairJobState::Repaired,
+                        None,
+                        format!("repaired in background ({} blocks)", done.blocks),
+                    );
+                    return;
+                }
+                Ok(Err(RepairFailure::Busy)) if busy_rounds < REPAIR_BUSY_ROUNDS => {
+                    busy_rounds += 1;
+                    self.record_repair_note(
+                        nzo_id,
+                        "repair in progress (another repair is running)".into(),
+                    );
+                    let Some(session) = release.repair_session_for(volume) else {
+                        self.finish_repair(
+                            nzo_id,
+                            RepairJobState::Failed,
+                            Some("not_covered"),
+                            "no repair session for the volume".into(),
+                        );
+                        return;
+                    };
+                    let waited = tokio::time::timeout(REPAIR_BUSY_WAIT, session.wait_idle()).await;
+                    if waited.is_ok() && session.state() == RepairState::Repaired {
+                        self.finish_repair(
+                            nzo_id,
+                            RepairJobState::Repaired,
+                            None,
+                            "repaired by a concurrent repair".into(),
+                        );
+                        return;
+                    }
+                    result = match release.queue_repair(volume, segment) {
+                        Some(handle) => handle.await,
+                        None => {
+                            self.finish_repair(
+                                nzo_id,
+                                RepairJobState::Failed,
+                                Some("not_covered"),
+                                "no repair session for the volume".into(),
+                            );
+                            return;
+                        }
+                    };
+                }
+                Ok(Err(error)) => {
+                    self.finish_repair(
+                        nzo_id,
+                        RepairJobState::Failed,
+                        Some(error.kind()),
+                        format!("background repair failed: {error}"),
+                    );
+                    return;
+                }
+                Err(error) => {
+                    self.finish_repair(
+                        nzo_id,
+                        RepairJobState::Failed,
+                        Some("aborted"),
+                        format!("background repair aborted: {error}"),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Test hook: drive the repair of a stored release as if its first
+    /// background attempt had ended with `first`. It opens the release as a
+    /// restart would, so a `Busy` first answer exercises the wait-and-retry
+    /// path.
+    #[doc(hidden)]
+    pub async fn drive_repair_after(
+        &self,
+        nzo_id: &str,
+        volume: usize,
+        segment: usize,
+        first: RepairFailure,
+    ) -> Result<(), String> {
+        let rows = self
+            .inner
+            .catalog
+            .members_for_nzo(nzo_id)
+            .map_err(|error| error.to_string())?;
+        let row = rows.first().ok_or("no such release")?;
+        let release_dir = parent_of(&row.path).ok_or("member has no directory")?;
+        let nzb = Nzb::parse_bytes(&row.nzb_blob).map_err(|error| error.to_string())?;
+        let release = self
+            .inner
+            .engine
+            .open_named(nzo_id, name_of(release_dir).unwrap_or("download"), &nzb)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.inner
+            .catalog
+            .queue_repair_job(nzo_id, volume, segment, unix_now())
+            .map_err(|error| error.to_string())?;
+        let handle = tokio::spawn(async move { Err(first) });
+        self.drive_repair(nzo_id, &release, volume, segment, handle)
+            .await;
+        Ok(())
+    }
+
+    fn finish_repair(
+        &self,
+        nzo_id: &str,
+        state: RepairJobState,
+        failure: Option<&str>,
+        note: String,
+    ) {
+        if let Err(error) =
+            self.inner
+                .catalog
+                .finish_repair_job(nzo_id, state, failure, Some(&note), unix_now())
+        {
+            log::warn!("nzbvfs: repair job {nzo_id} outcome not recorded: {error}");
+        }
+        self.record_repair_note(nzo_id, note);
+    }
+
+    /// Re-drive the background repairs a restart interrupted: every job the
+    /// catalogue holds as queued, plus members left Degraded with a
+    /// "repair queued" note by a build that did not record jobs. Bounded to
+    /// `concurrency` opens at once, one repair per release, and a release
+    /// whose repair task is alive is skipped. Returns how many it found.
+    pub fn resume_repairs(&self, concurrency: usize) -> usize {
+        let rows = match self.inner.catalog.members_with_nzo() {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::error!("nzbvfs: resume: cannot list members for repairs: {error}");
+                return 0;
+            }
+        };
+        let mut hints: BTreeMap<String, Option<(usize, usize)>> = BTreeMap::new();
+        match self.inner.catalog.pending_repair_jobs() {
+            Ok(jobs) => {
+                for job in jobs {
+                    hints.insert(job.nzo_id, Some((job.volume, job.segment)));
+                }
+            }
+            Err(error) => log::error!("nzbvfs: resume: cannot list repair jobs: {error}"),
+        }
+        let mut jobs = Vec::new();
+        let mut seen = HashSet::new();
+        for row in rows.into_iter().filter(|row| row.state == State::Ready) {
+            let Some(nzo_id) = row.sab_nzo_id.clone() else {
+                continue;
+            };
+            if seen.contains(&nzo_id) {
+                continue;
+            }
+            let hint = match hints.get(&nzo_id) {
+                Some(hint) => *hint,
+                None => {
+                    let legacy = matches!(
+                        self.inner.catalog.member_health(row.id),
+                        Ok(Some(health)) if health.state == HealthState::Degraded
+                            && health.reason.as_deref() == Some("repair queued")
+                    );
+                    if !legacy || matches!(self.inner.catalog.repair_job(&nzo_id), Ok(Some(_))) {
+                        continue;
+                    }
+                    None
+                }
+            };
+            let Some(release_dir) = parent_of(&row.path).map(str::to_string) else {
+                continue;
+            };
+            let Some(claim) = RunningClaim::claim(&self.inner.repairing, &nzo_id) else {
+                continue;
+            };
+            seen.insert(nzo_id.clone());
+            jobs.push((nzo_id, row.nzb_blob, release_dir, hint, claim));
+        }
+        let found = jobs.len();
+        if found == 0 {
+            return 0;
+        }
+        log::info!("nzbvfs: resume: re-driving {found} queued repair(s)");
+        let service = self.clone();
+        let width = concurrency.max(1);
+        let handle = tokio::runtime::Handle::current();
+        // As `resume_pending`: the open futures are not `Send`, so the batch
+        // runs on a blocking thread.
+        tokio::task::spawn_blocking(move || {
+            use futures_util::StreamExt;
+            handle.block_on(
+                futures_util::stream::iter(jobs)
+                    .map(|(nzo_id, nzb_bytes, release_dir, hint, claim)| {
+                        let service = service.clone();
+                        async move {
+                            service
+                                .redrive_repair(&nzo_id, &nzb_bytes, &release_dir, hint, claim)
+                                .await;
+                        }
+                    })
+                    .buffer_unordered(width)
+                    .for_each(|()| async {}),
+            );
+        });
+        found
+    }
+
+    async fn redrive_repair(
+        &self,
+        nzo_id: &str,
+        nzb_bytes: &[u8],
+        release_dir: &str,
+        hint: Option<(usize, usize)>,
+        claim: RunningClaim,
+    ) {
+        // `start_repair` claims the release itself; this task holds the claim
+        // until it has opened and queued, then hands over.
+        let nzb = match Nzb::parse_bytes(nzb_bytes) {
+            Ok(nzb) => nzb,
+            Err(error) => {
+                self.finish_repair(
+                    nzo_id,
+                    RepairJobState::Failed,
+                    Some("open"),
+                    format!("background repair failed: NZB is unusable: {error}"),
+                );
+                return;
+            }
+        };
+        let release_name = name_of(release_dir).unwrap_or("download");
+        let release = match self
+            .inner
+            .engine
+            .open_named(nzo_id, release_name, &nzb)
+            .await
+        {
+            Ok(release) => release,
+            // A transient answer says nothing: leave the job queued for the
+            // next restart.
+            Err(OpenError::Article(error)) if error.is_transient() => {
+                log::warn!("nzbvfs: resume repair {nzo_id}: open transient: {error}");
+                return;
+            }
+            Err(error) => {
+                self.finish_repair(
+                    nzo_id,
+                    RepairJobState::Failed,
+                    Some("open"),
+                    format!("background repair failed: {error}"),
+                );
+                return;
+            }
+        };
+        let target = match hint {
+            Some(target) => Some(target),
+            None => {
+                let report = completeness::check_release_intake(
+                    self.inner.engine.source().as_ref(),
+                    release.layout(),
+                    self.inner.intake_concurrency.get().copied().unwrap_or(4),
+                    None,
+                )
+                .await;
+                match report.verdict {
+                    Verdict::Degraded { .. } => report.first_missing,
+                    _ => None,
+                }
+            }
+        };
+        let Some((volume, segment)) = target else {
+            self.finish_repair(
+                nzo_id,
+                RepairJobState::Failed,
+                Some("no_damage_found"),
+                "background repair found nothing to repair".into(),
+            );
+            return;
+        };
+        drop(claim);
+        if !self.start_repair(nzo_id, &release, volume, segment) {
+            log::info!("nzbvfs: resume repair {nzo_id}: already running or not repairable");
+        }
     }
 
     fn record_repair_note(&self, nzo_id: &str, note: String) {

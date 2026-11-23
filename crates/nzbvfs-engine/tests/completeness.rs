@@ -6,7 +6,7 @@ use nzbvfs_engine::completeness::{
     Mode, Verdict, articles_checked, check_intake, check_release, check_release_mode,
 };
 use nzbvfs_engine::{
-    ArticleError, ByteSource, Chunk, Container, Decoded, Layout, MemberLayout, MessageId,
+    ArticleError, ByteSource, Chunk, Container, Damage, Decoded, Layout, MemberLayout, MessageId,
     ParityFileLayout, ParityLayout, Presence, SegmentRef, SizeHint, StreamSettings, VolumeLayout,
 };
 
@@ -332,6 +332,11 @@ fn ids(range: std::ops::RangeInclusive<u32>) -> Vec<String> {
     range.map(|n| format!("<d{n}@t>")).collect()
 }
 
+/// `count` missing articles, every other one from d21, so no two are adjacent.
+fn scattered_ids(count: u32) -> Vec<String> {
+    (0..count).map(|n| format!("<d{}@t>", 21 + 2 * n)).collect()
+}
+
 fn missing_ids(ids: &[String]) -> Stat {
     Stat {
         missing: ids.iter().cloned().collect(),
@@ -374,7 +379,7 @@ async fn damage_beyond_the_streamed_budget_is_unrecoverable() {
     // 200 recovery blocks: enough parity, but 60 missing articles need 120
     // blocks and the default budget tracks at most 103 exponents.
     let l = layout(600, MIB, Some(200));
-    let gone = ids(21..=80);
+    let gone = scattered_ids(60);
     let report = check_intake(&missing_ids(&gone), &l, 8, None).await;
     match report.verdict {
         Verdict::Unrecoverable { message } => {
@@ -384,19 +389,19 @@ async fn damage_beyond_the_streamed_budget_is_unrecoverable() {
     }
 }
 
-/// WI-4531: intake judges damage by the rule `repair_streamed` uses, so the
-/// boundary is exactly `StreamSettings::max_tracked_exponents`.
+/// WI-4531: intake judges damage by the rule `repair_streamed` uses
+/// (`StreamSettings::plan_repair`). Each missing 1 MiB article needs 2 blocks
+/// and holds 1 MiB of buffer, so 41 fit the default 256 MiB budget and 42 do
+/// not.
 #[tokio::test]
 async fn the_intake_rule_is_the_one_repair_streamed_uses() {
     let settings = StreamSettings::default();
-    let max = settings.max_tracked_exponents(MIB);
-    assert_eq!(max, 103);
     let l = layout(600, MIB, Some(300));
-    // Each missing 1 MiB article needs 2 blocks.
-    for (count, fits) in [(51u32, true), (52, false)] {
-        let needed = u64::from(count) * 2;
-        assert_eq!(settings.damage_fits(MIB, needed), fits);
-        let gone = ids(21..=20 + count);
+    for (count, fits) in [(41u32, true), (42, false)] {
+        let mut damage = Damage::default();
+        damage.add(MIB, u64::from(count), u64::from(count) * MIB);
+        assert_eq!(settings.plan_repair(MIB, damage, 300, 3000).is_some(), fits);
+        let gone = scattered_ids(count);
         let report = check_intake(&missing_ids(&gone), &l, 8, None).await;
         assert_eq!(
             matches!(report.verdict, Verdict::Degraded { .. }),
@@ -404,6 +409,19 @@ async fn the_intake_rule_is_the_one_repair_streamed_uses() {
             "{count} missing: {:?}",
             report.verdict
         );
+    }
+}
+
+/// WI-4531: a run of adjacent missing articles cannot be written back by a
+/// streamed repair, so intake does not call it repairable.
+#[tokio::test]
+async fn adjacent_missing_articles_of_a_large_release_are_unrecoverable() {
+    let l = layout(600, MIB, Some(300));
+    let gone = ids(21..=22);
+    let report = check_intake(&missing_ids(&gone), &l, 8, None).await;
+    match report.verdict {
+        Verdict::Unrecoverable { message } => assert!(message.contains("adjacent"), "{message}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -425,7 +443,7 @@ async fn an_unread_volume_counts_toward_the_in_memory_cap() {
     l.volumes.push(volume("extra.bin", "x", 200, MIB));
     let report = check_intake(&missing(&[]), &l, 8, None).await;
     assert!(report.sampled);
-    let gone = ids(21..=80);
+    let gone = scattered_ids(60);
     let report = check_intake(&missing_ids(&gone), &l, 8, None).await;
     assert!(
         matches!(report.verdict, Verdict::Unrecoverable { .. }),

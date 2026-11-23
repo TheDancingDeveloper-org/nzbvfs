@@ -85,6 +85,30 @@ async fn harness_opts(
     drop: Vec<ArticleRef>,
     corrupt: Vec<ArticleRef>,
 ) -> Harness {
+    harness_rec(
+        kind,
+        data,
+        article_size,
+        slice_size,
+        keep_parity,
+        drop,
+        corrupt,
+        8,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn harness_rec(
+    kind: FixtureKind,
+    data: Vec<u8>,
+    article_size: usize,
+    slice_size: u64,
+    keep_parity: bool,
+    drop: Vec<ArticleRef>,
+    corrupt: Vec<ArticleRef>,
+    recovery_blocks: u32,
+) -> Harness {
     let tmp = tempfile::tempdir().unwrap();
     let media = tmp.path().join(MEDIA);
     fs::write(&media, &data).unwrap();
@@ -98,7 +122,7 @@ async fn harness_opts(
                 ..Default::default()
             },
             slice_size,
-            recovery_blocks: 8,
+            recovery_blocks,
             drop,
             corrupt,
             ..Default::default()
@@ -463,4 +487,93 @@ async fn a_queued_background_repair_completes() {
         "a queued repair never fetches urgently"
     );
     assert_eq!(nzbvfs_engine::BACKGROUND_REPAIRS, 2);
+}
+
+/// WI-4531 review: intake and `repair_streamed` apply one rule to the whole
+/// set's damage. About 20 articles are missing across the set and the target
+/// gap is two slices; at the smallest budget intake calls Degraded, the
+/// repair must succeed, and one block of budget less both refuse.
+#[tokio::test]
+async fn intake_and_the_streamed_repair_agree_at_the_budget_boundary() {
+    use nzbvfs_engine::Damage;
+    use nzbvfs_engine::completeness::{Verdict, check_intake_for};
+
+    // Index 20 is on the intake sample's stride, so the sample sees damage
+    // and escalates to the full check.
+    let mut gone = vec![DROPPED, 20];
+    gone.extend((0..18).map(|n| 10 + 8 * n));
+    let harness = harness_rec(
+        FixtureKind::Plain,
+        media_bytes(BIG),
+        ARTICLE,
+        SLICE,
+        true,
+        scattered(&gone),
+        Vec::new(),
+        160,
+    )
+    .await;
+    let settings = |memory_bytes: u64| StreamSettings {
+        in_memory_cap: 1024 * 1024,
+        memory_bytes,
+        fetch_window: 4,
+    };
+    let policy = |memory_bytes: u64| {
+        RepairPolicy::new(64, Duration::from_secs(60), Arc::new(NullRepairSink))
+            .with_stream_settings(settings(memory_bytes))
+    };
+    let probe = Engine::with_repair(harness.source.clone(), 8, policy(1 << 30))
+        .open("plain", &harness.nzb)
+        .await
+        .unwrap();
+    let layout = probe.layout().clone();
+    let par = layout.parity.as_ref().expect("a PAR2 set");
+    let mut damage = Damage::default();
+    for &index in &gone {
+        damage.add(SLICE, 1, layout.volumes[0].segments[index].encoded_bytes);
+    }
+    let largest = par
+        .volumes
+        .iter()
+        .map(|v| v.segments.iter().map(|s| s.encoded_bytes).sum::<u64>())
+        .max()
+        .unwrap();
+    // The smallest budget (in whole slices) that fits this damage.
+    let mut memory = 0u64;
+    while settings(memory)
+        .plan_repair(SLICE, damage, par.usable_recovery, largest)
+        .is_none()
+    {
+        memory += SLICE;
+        assert!(memory < 1 << 28, "the damage never fits");
+    }
+
+    for (memory_bytes, fits) in [(memory, true), (memory - SLICE, false)] {
+        let report = check_intake_for(
+            harness.source.as_ref(),
+            &layout,
+            8,
+            None,
+            &settings(memory_bytes),
+        )
+        .await;
+        assert_eq!(
+            matches!(report.verdict, Verdict::Degraded { .. }),
+            fits,
+            "intake at {memory_bytes} B: {:?}",
+            report.verdict
+        );
+        let engine = Engine::with_repair(harness.source.clone(), 8, policy(memory_bytes));
+        let release = engine.open("plain", &harness.nzb).await.unwrap();
+        let result = release
+            .queue_repair(0, DROPPED)
+            .expect("the release has a repair session")
+            .await
+            .unwrap();
+        match (fits, result) {
+            (true, Ok(done)) => assert!(done.blocks > 0),
+            (false, Err(nzbvfs_engine::RepairFailure::TooLarge)) => {}
+            (fits, other) => panic!("fits={fits}: repair gave {:?}", other.map(|d| d.blocks)),
+        }
+    }
 }

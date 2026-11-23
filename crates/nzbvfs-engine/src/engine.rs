@@ -99,6 +99,15 @@ impl<S: ByteSource> Release<S> {
         Some(tokio::spawn(session.repair_background(name, seg_index)))
     }
 
+    /// The repair session that covers the volume at `volume_index`.
+    pub fn repair_session_for(
+        &self,
+        volume_index: usize,
+    ) -> Option<Arc<crate::recovery::RepairSession<S>>> {
+        let name = &self.layout.volumes.get(volume_index)?.name;
+        self.members.iter().find_map(|m| m.repair_session(name))
+    }
+
     pub fn member_by_name(&self, name: &str) -> Option<&Arc<Member<S>>> {
         self.members.iter().find(|member| member.name() == name)
     }
