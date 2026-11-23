@@ -617,3 +617,53 @@ async fn a_volume_whose_nzb_name_differs_from_the_par2_name_is_repaired() {
     assert_eq!(read, harness.data, "matched by hash, not name");
     assert_eq!(counters.snapshot().succeeded, 1);
 }
+
+/// A source article that decodes cleanly (valid yEnc CRC) but carries other
+/// bytes than the poster's PAR2 set describes feeds the Reed-Solomon solve
+/// wrong input. The recovered bytes must be checked against the PAR2 slice
+/// checksums and refused, never served (WI-4502).
+#[tokio::test]
+async fn recovered_bytes_that_fail_the_par2_checksums_are_never_served() {
+    let data = media_bytes(200 * 1024);
+    let harness = harness(data.clone(), true).await;
+    let neighbour = harness.article_ids[DROPPED + 1].clone();
+    let mut tampered = data.clone();
+    for byte in &mut tampered[(DROPPED + 1) * ARTICLE..(DROPPED + 2) * ARTICLE] {
+        *byte = byte.wrapping_add(1);
+    }
+    let mut replacement = None;
+    nzbvfs_fixture::yenc::post_file(
+        MEDIA,
+        &tampered,
+        &PostOptions {
+            article_size: ARTICLE,
+            ..Default::default()
+        },
+        &mut |article| {
+            if article.message_id.contains(&format!(".{}.", DROPPED + 2)) {
+                replacement = Some(article);
+            }
+        },
+    );
+    let mut article = replacement.expect("the tampered article was posted");
+    article.message_id = neighbour.clone();
+    harness.store.insert(article);
+
+    let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let counters = policy.counters();
+    let engine = Engine::with_repair(harness.source.clone(), 8, policy);
+    let release = engine.open("tampered", &harness.nzb).await.unwrap();
+    let member = release.member(0).unwrap();
+    let mut buf = vec![0u8; ARTICLE];
+    let result = member.read_at((DROPPED * ARTICLE) as u64, &mut buf).await;
+    match result {
+        Err(ReadError::Repair { detail }) => assert!(
+            detail.contains("failed verification"),
+            "unexpected detail: {detail}"
+        ),
+        other => panic!("the unverified bytes must not be served: {other:?}"),
+    }
+    let metrics = counters.snapshot();
+    assert_eq!(metrics.succeeded, 0);
+    assert_eq!(metrics.failed, 1);
+}
