@@ -66,6 +66,8 @@ jobs:
           # it is read from); a bare name is not a documented form.
           secret-envs: |
             APPZ4FUN_CI_READ_TOKEN=APPZ4FUN_CI_READ_TOKEN
+          build-args: |
+            GIT_SHA=${{ github.sha }}
           # Loaded into the local daemon, not pushed: the smoke test below runs
           # this exact image, and the push step pushes that same image.
           push: false
