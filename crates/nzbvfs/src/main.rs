@@ -38,7 +38,7 @@ use atlas::config::UsenetServer;
 use nzbvfs_article::{
     A4fArticleSource, ArticleSource, AtlasArticleSource, DEFAULT_PIPELINE_DEPTH,
     NzbNntpArticleSource, Presence, PriorityArticleSource, RepairSink, RetryArticleSource,
-    SourceConfig,
+    SourceConfig, apply_direct_caps,
 };
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_catalog::Catalog;
@@ -436,6 +436,35 @@ async fn run() -> io::Result<()> {
             "NZBVFS_NNTP_PIPELINE: must be at least 1 (1 is no pipelining)",
         ));
     }
+    // WI-4522: direct provider mode. With the nzb-nntp client, providers in
+    // NZBVFS_USENET_SERVERS and no NZBVFS_USENET_SERVERS_VIA_PROXY, nzbvfs
+    // talks to each provider itself, held to 80% of its allowance. Otherwise
+    // the servers are used as given (a proxy is one server).
+    let direct = client == NntpClient::NzbNntp && direct_mode_from_env();
+    let servers = if direct {
+        let capped = apply_direct_caps(&servers);
+        for (server, cap) in servers.iter().zip(&capped) {
+            log::info!(
+                "nzbvfs: direct provider {}:{} priority {} connections {} cap {}",
+                server.host,
+                server.port,
+                server.priority,
+                server.connections(),
+                cap.connections()
+            );
+        }
+        capped
+    } else {
+        servers
+    };
+    log::info!(
+        "nzbvfs: nzb-nntp provider mode: {}",
+        if direct {
+            "direct (NZBVFS_USENET_SERVERS, no proxy)"
+        } else {
+            "as configured"
+        }
+    );
     let nzb_nntp =
         || NzbNntpArticleSource::with_pipeline(&servers, SourceConfig::default(), pipeline);
     let backend = match (client, cache.clone()) {
@@ -781,6 +810,20 @@ fn categories(spec: String) -> Vec<Category> {
     out
 }
 
+/// Direct provider mode is on when `NZBVFS_USENET_SERVERS` is set and
+/// `NZBVFS_USENET_SERVERS_VIA_PROXY` is not (WI-4522).
+fn direct_mode_from_env() -> bool {
+    let set = |name: &str| env::var(name).is_ok_and(|value| !value.trim().is_empty());
+    direct_mode(
+        set("NZBVFS_USENET_SERVERS"),
+        set("NZBVFS_USENET_SERVERS_VIA_PROXY"),
+    )
+}
+
+fn direct_mode(servers_set: bool, via_proxy: bool) -> bool {
+    servers_set && !via_proxy
+}
+
 fn atlas_servers(endpoints: &[ServerEndpoint]) -> Vec<UsenetServer> {
     endpoints
         .iter()
@@ -857,6 +900,10 @@ mod nntp_client_tests {
         assert_eq!(NntpClient::parse("atlas").unwrap(), NntpClient::Atlas);
         assert_eq!(NntpClient::parse(" A4F ").unwrap(), NntpClient::A4f);
         assert_eq!(NntpClient::parse("NZB-NNTP").unwrap(), NntpClient::NzbNntp);
+        // WI-4522: direct mode needs the servers and no proxy marker.
+        assert!(super::direct_mode(true, false));
+        assert!(!super::direct_mode(true, true));
+        assert!(!super::direct_mode(false, false));
         assert!(NntpClient::parse("bogus").is_err());
     }
 }
