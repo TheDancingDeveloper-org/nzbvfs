@@ -1183,31 +1183,19 @@ impl<S: ByteSource + 'static> SabService<S> {
         Ok(())
     }
 
-    /// Record the intake check for the auditor: `healthy` for a complete
-    /// release (its first audit is done), `degraded` for a damaged but
-    /// recoverable one. An inconclusive check records nothing.
+    /// Record the intake check for the auditor. A full clean check records
+    /// `healthy` (its first audit is done); a sampled clean check records a
+    /// sample check only, so the member stays due for a full audit (WI-4512);
+    /// a damaged but recoverable release records `degraded`. An inconclusive
+    /// or unrecoverable check records nothing here.
     fn record_intake_health(&self, nzo_id: &str, report: &completeness::Report) {
-        let verdict = match report.verdict {
-            Verdict::Complete => audit::Verdict::Healthy,
-            Verdict::Degraded { .. } => audit::Verdict::Degraded,
-            _ => return,
+        if !matches!(report.verdict, Verdict::Complete | Verdict::Degraded { .. }) {
+            return;
+        }
+        let Some(health) = audit::apply_backfill(&audit::Health::unchecked(), report, unix_now())
+        else {
+            return;
         };
-        let counts = &report.counts;
-        let tally = audit::Tally {
-            data_present: counts.data_total - counts.data_missing,
-            data_missing: counts.data_missing,
-            data_unknown: 0,
-            recovery_present: counts.recovery_total - counts.recovery_missing,
-            recovery_missing: counts.recovery_missing,
-            recovery_unknown: 0,
-        };
-        let health = audit::apply_full(
-            &audit::Health::unchecked(),
-            verdict,
-            &tally,
-            unix_now(),
-            false,
-        );
         let Ok(rows) = self.inner.catalog.members_for_nzo(nzo_id) else {
             return;
         };

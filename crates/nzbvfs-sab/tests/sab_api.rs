@@ -18,7 +18,8 @@ use nzbvfs_article::{
 };
 use nzbvfs_catalog::{Catalog, State};
 use nzbvfs_engine::{
-    ByteSource, Chunk, Container, Engine, Layout, MemberLayout, MessageId, SegmentRef, VolumeLayout,
+    ByteSource, Chunk, Container, Engine, Layout, MemberLayout, MessageId, NullRepairSink,
+    RepairPolicy, SegmentRef, VolumeLayout,
 };
 use nzbvfs_fixture::fixture::{FixtureKind, FixtureOptions, generate};
 use nzbvfs_fixture::nntp::{MockNntpServer, MockServerConfig};
@@ -66,6 +67,10 @@ struct FixtureRelease {
 }
 
 async fn fixture_release(missing: bool) -> FixtureRelease {
+    fixture_release_kind(FixtureKind::Plain, missing).await
+}
+
+async fn fixture_release_kind(kind: FixtureKind, missing: bool) -> FixtureRelease {
     let tmp = tempfile::tempdir().unwrap();
     let media = tmp.path().join(MEDIA);
     let data = media_bytes(200 * 1024);
@@ -74,12 +79,12 @@ async fn fixture_release(missing: bool) -> FixtureRelease {
         &media,
         &tmp.path().join("fixture"),
         &FixtureOptions {
-            kinds: vec![FixtureKind::Plain],
+            kinds: vec![kind],
             ..Default::default()
         },
     )
     .unwrap();
-    let release = fixture.release(FixtureKind::Plain).unwrap();
+    let release = fixture.release(kind).unwrap();
     let nzb = fs::read(&release.nzb).unwrap();
     let total_bytes = data.len() as u64;
 
@@ -193,6 +198,34 @@ async fn start_service_stat(
     missing: Option<std::collections::HashSet<String>>,
     transient: Arc<std::sync::atomic::AtomicUsize>,
 ) -> Harness {
+    start_service_repair(
+        fixture,
+        gate,
+        cache,
+        mount,
+        complete_dir,
+        mount_probe,
+        missing,
+        transient,
+        false,
+    )
+    .await
+}
+
+/// [`start_service_stat`] with PAR2 repair on or off. Repair on makes intake
+/// discover the PAR2 set, so the intake check samples.
+#[allow(clippy::too_many_arguments)]
+async fn start_service_repair(
+    fixture: FixtureRelease,
+    gate: Arc<tokio::sync::Semaphore>,
+    cache: Option<CacheHealth>,
+    mount: PathBuf,
+    complete_dir: &str,
+    mount_probe: Option<MountProbeFn>,
+    missing: Option<std::collections::HashSet<String>>,
+    transient: Arc<std::sync::atomic::AtomicUsize>,
+    repair: bool,
+) -> Harness {
     let tmp = tempfile::tempdir().unwrap();
     fs::create_dir_all(tmp.path().join("complete/tv")).unwrap();
     let catalog = Catalog::open(tmp.path().join("catalogue.sqlite")).unwrap();
@@ -201,12 +234,18 @@ async fn start_service_stat(
         &[server_config(fixture.server.port())],
         SourceConfig::default(),
     ));
-    let engine = Arc::new(Engine::with_default_capacity(Arc::new(GateSource {
+    let gated = Arc::new(GateSource {
         inner: source,
         gate,
         missing,
         transient,
-    })));
+    });
+    let engine = Arc::new(if repair {
+        let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
+        Engine::with_repair(gated, 8, policy)
+    } else {
+        Engine::with_default_capacity(gated)
+    });
 
     let service = SabService::new(
         SabConfig {
@@ -747,6 +786,47 @@ async fn intake_check_completes_a_whole_release_and_records_it_healthy() {
             .unwrap()
             .expect("audited");
         assert_eq!(health.state.as_str(), "healthy");
+    }
+}
+
+/// A sampled clean pass at intake is a sample check, not a full audit
+/// (WI-4512): the member stays due for a full audit.
+#[tokio::test]
+async fn sampled_intake_pass_is_not_recorded_as_a_full_audit() {
+    let fixture = fixture_release_kind(FixtureKind::Rar5, false).await;
+    let nzb = fixture.nzb.clone();
+    let harness = start_service_repair(
+        fixture,
+        Arc::new(tokio::sync::Semaphore::new(1 << 20)),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+        COMPLETE_DIR,
+        None,
+        Some(Default::default()),
+        Default::default(),
+        true,
+    )
+    .await;
+    let nzo_id = addfile(harness.addr, "Show.S01E05.1080p-GROUP.nzb", &nzb, "tv").await;
+    wait_for_history(harness.addr, &nzo_id, "Completed").await;
+    let rows = harness.catalog.members_for_nzo(&nzo_id).unwrap();
+    assert!(!rows.is_empty());
+    for row in rows {
+        let health = harness
+            .catalog
+            .member_health(row.id)
+            .unwrap()
+            .expect("sample recorded");
+        assert!(health.checked_at.is_some(), "the sample check is recorded");
+        assert_eq!(health.clean_full_audits, 0);
+        assert_eq!(health.full_checked_at, None);
+        assert_eq!(
+            health.due(i64::MAX / 2),
+            Some(nzbvfs_engine::audit::Kind::Full)
+        );
+        assert_eq!(health.next_full_at, 0, "full-audit deadline untouched");
+        assert_eq!(health.segments_total, 0);
+        assert_eq!(health.recovery_present, 0);
     }
 }
 
