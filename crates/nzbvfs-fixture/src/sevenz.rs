@@ -40,8 +40,8 @@ pub fn sevenz_stored(member_name: &str, data: &[u8]) -> Vec<u8> {
     sevenz_stored_with(member_name, data, None)
 }
 
-fn sevenz_stored_with(member_name: &str, data: &[u8], lzma2: Option<&[u8]>) -> Vec<u8> {
-    let next_header = end_header(member_name, data.len() as u64, lzma2);
+fn sevenz_stored_with(member_name: &str, data: &[u8], coder: Option<(&[u8], &[u8])>) -> Vec<u8> {
+    let next_header = end_header(member_name, data.len() as u64, coder);
     let mut file = Vec::with_capacity(32 + data.len() + next_header.len());
     file.extend_from_slice(MAGIC);
     file.extend_from_slice(&[0x00, 0x04]); // format version 0.4
@@ -70,9 +70,68 @@ pub fn sevenz_volumes(member_name: &str, data: &[u8], count: usize) -> Vec<Vec<u
 /// `data` as given, not a real LZMA2 stream: intake refuses the archive from
 /// its header alone, before any decoding, so a refusal test needs no encoder.
 pub fn sevenz_compressed(member_name: &str, data: &[u8]) -> Vec<u8> {
-    let mut file = sevenz_stored_with(member_name, data, Some(&[0x21, 0x18]));
+    let mut file = sevenz_stored_with(member_name, data, Some((&[0x21], &[0x18])));
     file.shrink_to_fit();
     file
+}
+
+/// The 7zAES coder id and a minimal property block (2^19 key rounds, no salt,
+/// no IV).
+const AES_ID: [u8; 4] = [0x06, 0xf1, 0x07, 0x01];
+const AES_PROPS: [u8; 1] = [0x13];
+
+/// A 7z archive whose one member is encrypted: the folder uses the 7zAES
+/// coder. The packed bytes are `data` as given, not real ciphertext: intake
+/// refuses the archive from its header alone, before any decoding.
+pub fn sevenz_encrypted_member(member_name: &str, data: &[u8]) -> Vec<u8> {
+    sevenz_stored_with(member_name, data, Some((&AES_ID, &AES_PROPS)))
+}
+
+/// A 7z archive whose header is encrypted (`7z a -mhe -p`): the next header is
+/// an encoded header whose folder is a 7zAES stream, so the member list cannot
+/// be read without the password. The packed header is 16 filler bytes.
+pub fn sevenz_encrypted_header(data: &[u8]) -> Vec<u8> {
+    let packed_header = [0xa5u8; 16];
+    let mut next_header = vec![0x17]; // kEncodedHeader
+    next_header.push(0x06); // kPackInfo
+    next_header.extend_from_slice(&number(data.len() as u64)); // pack position
+    next_header.extend_from_slice(&number(1));
+    next_header.push(0x09); // kSize
+    next_header.extend_from_slice(&number(packed_header.len() as u64));
+    next_header.push(0x00); // kEnd
+    next_header.push(0x07); // kUnPackInfo
+    next_header.push(0x0b); // kFolder
+    next_header.extend_from_slice(&number(1));
+    next_header.push(0x00); // external = 0
+    next_header.extend_from_slice(&number(1)); // one coder
+    next_header.push(0x20 | AES_ID.len() as u8);
+    next_header.extend_from_slice(&AES_ID);
+    next_header.extend_from_slice(&number(AES_PROPS.len() as u64));
+    next_header.extend_from_slice(&AES_PROPS);
+    next_header.push(0x0c); // kCodersUnPackSize
+    next_header.extend_from_slice(&number(packed_header.len() as u64));
+    next_header.push(0x00); // kEnd of UnPackInfo
+    next_header.push(0x00); // kEnd of StreamsInfo
+
+    let mut file = Vec::new();
+    file.extend_from_slice(MAGIC);
+    file.extend_from_slice(&[0x00, 0x04]);
+    let mut start = Vec::with_capacity(20);
+    start.extend_from_slice(&((data.len() + packed_header.len()) as u64).to_le_bytes());
+    start.extend_from_slice(&(next_header.len() as u64).to_le_bytes());
+    start.extend_from_slice(&crc32fast::hash(&next_header).to_le_bytes());
+    file.extend_from_slice(&crc32fast::hash(&start).to_le_bytes());
+    file.extend_from_slice(&start);
+    file.extend_from_slice(data);
+    file.extend_from_slice(&packed_header);
+    file.extend_from_slice(&next_header);
+    file
+}
+
+/// Cut a finished archive into `count` `.7z.NNN` pieces, as [`sevenz_volumes`]
+/// does for a stored archive.
+pub fn split_archive(archive: Vec<u8>, count: usize) -> Vec<Vec<u8>> {
+    split_bytes(archive, count)
 }
 
 fn split_bytes(bytes: Vec<u8>, count: usize) -> Vec<Vec<u8>> {
@@ -81,16 +140,16 @@ fn split_bytes(bytes: Vec<u8>, count: usize) -> Vec<Vec<u8>> {
     bytes.chunks(piece).map(<[u8]>::to_vec).collect()
 }
 
-fn end_header(member_name: &str, size: u64, lzma2: Option<&[u8]>) -> Vec<u8> {
+fn end_header(member_name: &str, size: u64, coder: Option<(&[u8], &[u8])>) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(0x01); // kHeader
-    streams_info(&mut out, size, lzma2);
+    streams_info(&mut out, size, coder);
     files_info(&mut out, member_name);
     out.push(0x00); // kEnd of header
     out
 }
 
-fn streams_info(out: &mut Vec<u8>, size: u64, lzma2: Option<&[u8]>) {
+fn streams_info(out: &mut Vec<u8>, size: u64, coder: Option<(&[u8], &[u8])>) {
     out.push(0x04); // kMainStreamsInfo
 
     // PackInfo: one pack stream, starting at offset 0.
@@ -107,16 +166,16 @@ fn streams_info(out: &mut Vec<u8>, size: u64, lzma2: Option<&[u8]>) {
     out.extend_from_slice(&number(1));
     out.push(0x00); // external = 0
     out.extend_from_slice(&number(1)); // one coder
-    match lzma2 {
+    match coder {
         None => {
             out.push(0x01); // flags: id size 1, no attributes, no properties
             out.push(0x00); // coder id 0x00: Copy
         }
-        Some(id_and_props) => {
-            out.push(0x21); // flags: id size 1, has properties
-            out.push(id_and_props[0]); // coder id 0x21: LZMA2
-            out.extend_from_slice(&number(1));
-            out.push(id_and_props[1]); // dictionary size property
+        Some((id, props)) => {
+            out.push(0x20 | id.len() as u8); // flags: id size, has properties
+            out.extend_from_slice(id);
+            out.extend_from_slice(&number(props.len() as u64));
+            out.extend_from_slice(props);
         }
     }
     out.push(0x0c); // kCodersUnPackSize
