@@ -233,7 +233,10 @@ async fn start_service_stat(
         None => service,
     };
     let service = match mount_probe {
-        Some(probe) => service.with_mount_probe(probe),
+        // An injected probe may hang on purpose; time it out in milliseconds.
+        Some(probe) => service
+            .with_mount_probe(probe)
+            .with_mount_probe_timeout(Duration::from_millis(200)),
         None => service,
     };
     let service = Arc::new(service);

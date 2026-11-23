@@ -77,3 +77,13 @@ par-rs = { git = "https://github.com/Appz4Fun/par-rs", rev = "13fba5deb6ffba8bd0
 zipfast = { git = "https://github.com/Appz4Fun/zipfast", rev = "89b5e6483d88356c25322d464f3a0e864a32edc8" }
 zipview = { git = "https://github.com/Appz4Fun/zipfast", rev = "89b5e6483d88356c25322d464f3a0e864a32edc8" }
 zip-container = { git = "https://github.com/Appz4Fun/zipfast", rev = "89b5e6483d88356c25322d464f3a0e864a32edc8" }
+
+# WI-4520: the RAR5 KDF test derives at the 2^24-iteration ceiling, which takes
+# about a minute in an unoptimized build. `Hmac<Sha256>` is generic, so its hot
+# loop is compiled in the engine crate, not in sha2/hmac: optimise the engine
+# and the block function's crate for tests. The test profile inherits dev, so
+# this covers `cargo test` and nextest.
+[profile.dev.package.nzbvfs-engine]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
