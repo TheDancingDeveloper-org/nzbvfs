@@ -667,3 +667,199 @@ async fn recovered_bytes_that_fail_the_par2_checksums_are_never_served() {
     assert_eq!(metrics.succeeded, 0);
     assert_eq!(metrics.failed, 1);
 }
+
+/// A source that stalls or fails every fetch except the dropped article's own,
+/// so a repair (which fetches its neighbours and parity) can be made slow or
+/// failing at will. It is inert until `arm` and then follows a schedule
+/// measured from that moment (WI-4530 review).
+struct SlowSource {
+    inner: Arc<AtlasArticleSource>,
+    spare: String,
+    /// Until this long after arming, every other fetch waits for it and then
+    /// reports the article missing.
+    fail_until: Duration,
+    /// After `fail_until`, each other fetch waits this long...
+    then_delay: Duration,
+    /// ...and then reports missing (true) or serves the real article (false).
+    then_fail: bool,
+    armed: std::sync::OnceLock<tokio::time::Instant>,
+}
+
+impl SlowSource {
+    fn new(
+        inner: Arc<AtlasArticleSource>,
+        spare: String,
+        fail_until: Duration,
+        then_delay: Duration,
+        then_fail: bool,
+    ) -> Self {
+        SlowSource {
+            inner,
+            spare,
+            fail_until,
+            then_delay,
+            then_fail,
+            armed: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn arm(&self) {
+        let _ = self.armed.set(tokio::time::Instant::now());
+    }
+}
+
+impl ByteSource for SlowSource {
+    async fn fetch(
+        &self,
+        id: &MessageId,
+        hint: SizeHint,
+    ) -> Result<Decoded, nzbvfs_engine::ArticleError> {
+        let missing = || nzbvfs_engine::ArticleError::Missing { tried: Vec::new() };
+        if let Some(armed) = self.armed.get().copied()
+            && id.as_str() != self.spare
+        {
+            let until = armed + self.fail_until;
+            if tokio::time::Instant::now() < until {
+                tokio::time::sleep_until(until).await;
+                return Err(missing());
+            }
+            tokio::time::sleep(self.then_delay).await;
+            if self.then_fail {
+                return Err(missing());
+            }
+        }
+        self.inner.fetch(id, hint).await
+    }
+}
+
+async fn slow_engine(
+    deadline: Duration,
+    fail_until: Duration,
+    then_delay: Duration,
+    then_fail: bool,
+) -> (
+    Harness,
+    Arc<SlowSource>,
+    Arc<nzbvfs_engine::Release<SlowSource>>,
+    Arc<nzbvfs_article::RepairCounters>,
+) {
+    let harness = harness(media_bytes(200 * 1024), true).await;
+    let source = Arc::new(SlowSource::new(
+        harness.source.clone(),
+        harness.article_ids[DROPPED].clone(),
+        fail_until,
+        then_delay,
+        then_fail,
+    ));
+    let policy = RepairPolicy::new(64, deadline, Arc::new(NullRepairSink));
+    let counters = policy.counters();
+    let engine = Engine::with_repair(source.clone(), 8, policy);
+    let release = engine.open("slow", &harness.nzb).await.unwrap();
+    source.arm();
+    (harness, source, release, counters)
+}
+
+/// Two reads of one damaged article: the second finds the repair running,
+/// waits for it, and is served the repaired bytes rather than an error.
+#[tokio::test]
+async fn a_read_that_arrives_during_a_repair_is_served_after_it() {
+    let (harness, _source, release, counters) = slow_engine(
+        Duration::from_secs(10),
+        Duration::ZERO,
+        Duration::from_millis(300),
+        false,
+    )
+    .await;
+    let member = release.member(0).unwrap();
+    let at = DROPPED * ARTICLE;
+    let (mut first, mut second) = (vec![0u8; 4096], vec![0u8; 4096]);
+    let (a, b) = tokio::join!(
+        member.read_at(at as u64, &mut first),
+        member.read_at(at as u64, &mut second),
+    );
+    assert_eq!(a.expect("the repairing read"), 4096);
+    assert_eq!(b.expect("the waiting read must not fail"), 4096);
+    assert_eq!(first, harness.data[at..at + 4096]);
+    assert_eq!(second, harness.data[at..at + 4096]);
+    assert_eq!(counters.snapshot().succeeded, 1, "one repair served both");
+}
+
+/// A repair that fails after a while, then a retry that is slow: the whole
+/// waiting read stays inside ONE deadline. Before the fix each retry waited a
+/// fresh deadline on its own repair, so this read took about 1.5 deadlines.
+#[tokio::test]
+async fn a_waiting_read_is_bounded_by_one_deadline() {
+    let deadline = Duration::from_millis(1000);
+    let (_harness, _source, release, _counters) = slow_engine(
+        deadline,
+        Duration::from_millis(300),
+        Duration::from_secs(30),
+        false,
+    )
+    .await;
+    let member = release.member(0).unwrap();
+    let at = (DROPPED * ARTICLE) as u64;
+    // Read A starts the repair that fails at ~300 ms.
+    let first = {
+        let member = member.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            member.read_at(at, &mut buf).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = tokio::time::Instant::now();
+    let mut buf = vec![0u8; 4096];
+    let error = member.read_at(at, &mut buf).await.unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(error, ReadError::RepairPending { .. }),
+        "the slow repair outlives the read, got {error:?}"
+    );
+    assert!(
+        elapsed <= deadline + Duration::from_millis(150),
+        "one deadline bounds the read, took {elapsed:?}"
+    );
+    let _ = first.await;
+}
+
+/// A repair that fails wakes the waiting read at once; the read then fails
+/// cleanly inside the budget instead of sitting out the deadline.
+#[tokio::test]
+async fn a_failed_repair_wakes_the_waiting_read() {
+    let deadline = Duration::from_secs(5);
+    let (_harness, _source, release, counters) = slow_engine(
+        deadline,
+        Duration::from_millis(300),
+        Duration::from_millis(100),
+        true,
+    )
+    .await;
+    let member = release.member(0).unwrap();
+    let at = (DROPPED * ARTICLE) as u64;
+    let first = {
+        let member = member.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            member.read_at(at, &mut buf).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = tokio::time::Instant::now();
+    let mut buf = vec![0u8; 4096];
+    let error = member.read_at(at, &mut buf).await.unwrap_err();
+    assert!(
+        matches!(error, ReadError::Repair { .. }),
+        "a failed repair is a clean repair error, got {error:?}"
+    );
+    assert!(
+        started.elapsed() < deadline,
+        "the waiter was woken, not timed out: {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(
+        first.await.unwrap(),
+        Err(ReadError::Repair { .. })
+    ));
+    assert!(counters.snapshot().failed >= 1);
+}
