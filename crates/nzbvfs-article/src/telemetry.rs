@@ -188,6 +188,8 @@ pub struct Telemetry {
     clients: [ClientStats; 3],
     /// Queue wait of the fetch-priority wrapper: urgent, then read-ahead.
     queue_wait: [WaitHist; 2],
+    /// WI-4504: open to first byte, open to startup set complete.
+    startup_wait: [WaitHist; 2],
     priority_promotions: AtomicU64,
     priority_cancellations: AtomicU64,
     pipeline_depths: Mutex<BTreeMap<u64, (String, usize)>>,
@@ -227,6 +229,7 @@ impl Telemetry {
         Telemetry {
             clients: [ClientStats::new(), ClientStats::new(), ClientStats::new()],
             queue_wait: [WaitHist::new(), WaitHist::new()],
+            startup_wait: [WaitHist::new(), WaitHist::new()],
             priority_promotions: AtomicU64::new(0),
             priority_cancellations: AtomicU64::new(0),
             pipeline_depths: Mutex::new(BTreeMap::new()),
@@ -343,6 +346,22 @@ impl Telemetry {
     /// was handed to the client, by class.
     pub fn queue_wait(&self, urgent: bool, elapsed: Duration) {
         self.queue_wait[usize::from(!urgent)].observe(elapsed);
+    }
+
+    /// WI-4504: a volume's first read returned its first byte `elapsed` after
+    /// the open (`complete == false`), or its startup set finished
+    /// (`complete == true`).
+    pub fn startup_wait(&self, complete: bool, elapsed: Duration) {
+        self.startup_wait[usize::from(complete)].observe(elapsed);
+    }
+
+    /// `(count, sum)` of one startup histogram.
+    pub fn startup_wait_totals(&self, complete: bool) -> (u64, Duration) {
+        let hist = &self.startup_wait[usize::from(complete)];
+        (
+            hist.count.load(Ordering::Relaxed),
+            Duration::from_micros(hist.sum_micros.load(Ordering::Relaxed)),
+        )
     }
 
     /// A queued read-ahead became urgent because a reader started waiting.
@@ -626,6 +645,31 @@ impl Telemetry {
                 "nzbvfs_fetch_queue_wait_seconds_bucket{{class=\"{label}\",le=\"+Inf\"}} {count}\n\
                  nzbvfs_fetch_queue_wait_seconds_sum{{class=\"{label}\"}} {sum}\n\
                  nzbvfs_fetch_queue_wait_seconds_count{{class=\"{label}\"}} {count}\n",
+                sum = hist.sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+            );
+        }
+        for (name, help, hist) in [
+            (
+                "nzbvfs_open_to_first_byte_seconds",
+                "Time from a volume's first read to its first byte.",
+                &self.startup_wait[0],
+            ),
+            (
+                "nzbvfs_open_to_startup_set_seconds",
+                "Time from a volume's first read to its startup set being fetched.",
+                &self.startup_wait[1],
+            ),
+        ] {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+            let mut cumulative = 0u64;
+            for (bound, bucket) in LATENCY_BUCKETS.iter().zip(&hist.buckets) {
+                cumulative += bucket.load(Ordering::Relaxed);
+                let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
+            }
+            let count = hist.count.load(Ordering::Relaxed);
+            let _ = write!(
+                out,
+                "{name}_bucket{{le=\"+Inf\"}} {count}\n{name}_sum {sum}\n{name}_count {count}\n",
                 sum = hist.sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0,
             );
         }

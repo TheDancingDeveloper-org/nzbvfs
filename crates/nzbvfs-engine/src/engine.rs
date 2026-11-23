@@ -180,6 +180,16 @@ impl<S: ByteSource> Engine<S> {
         self
     }
 
+    /// WI-4504: only the first `articles` of an open's burst are urgent
+    /// (oldest open first); `0` is off. No effect without prefetch.
+    pub fn with_startup_articles(mut self, articles: usize) -> Self {
+        self.prefetch = self
+            .prefetch
+            .take()
+            .map(|pool| pool.with_startup_articles(articles));
+        self
+    }
+
     /// Whether the fair-share scheduler is on (`None` without prefetch).
     pub fn fair_share(&self) -> Option<bool> {
         self.prefetch.as_ref().map(|pool| pool.fair_share())

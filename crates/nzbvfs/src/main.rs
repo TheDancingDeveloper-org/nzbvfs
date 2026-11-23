@@ -493,6 +493,11 @@ async fn run() -> io::Result<()> {
             .with_prefetch_window(prefetch_window_mib * 1024 * 1024)
             .with_fair_share(fair_share)
             .with_burst_at_read(fetch_priority)
+            .with_startup_articles(if fetch_priority {
+                env_u64("NZBVFS_STARTUP_ARTICLES", 4)? as usize
+            } else {
+                0
+            })
             .with_streaming(
                 env_u32("NZBVFS_STREAM_INFLIGHT", 128)?.max(1) as usize,
                 u64::from(env_u32("NZBVFS_STREAM_WINDOW_FLOOR_MIB", 64)?) * 1024 * 1024,

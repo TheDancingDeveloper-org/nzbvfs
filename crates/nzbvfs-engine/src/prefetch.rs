@@ -11,7 +11,7 @@
 //! so a stream whose window had grown to 64 MiB queued about a hundred fetches
 //! ahead of a stream that started a moment later.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -155,6 +155,13 @@ pub(crate) struct PrefetchPool {
     /// WI-4503: the head burst starts at the first read's offset, not at 0,
     /// and the tail burst is capped at [`FAIR_BURST_TAIL`].
     burst_at_read: bool,
+    /// WI-4504: articles of an open's startup set (the read's own plus this
+    /// many after it) that are urgent; the rest of the burst is read-ahead.
+    /// 0 = off, the whole burst is urgent.
+    startup_articles: usize,
+    /// Open order of the lanes whose startup jobs have not all started.
+    startup_open: Arc<Mutex<(u64, BTreeSet<u64>)>>,
+    startup_changed: Arc<Notify>,
     lanes: Arc<Mutex<Vec<LaneMeta>>>,
     scaling: Arc<Mutex<ScalingTable>>,
     /// `false` reproduces the scheduling before WI-4497 (no per-stream cap,
@@ -253,6 +260,9 @@ impl PrefetchPool {
             burst_head: DEFAULT_BURST_HEAD,
             burst_tail: FAIR_BURST_TAIL,
             burst_at_read: false,
+            startup_articles: 0,
+            startup_open: Arc::new(Mutex::new((0, BTreeSet::new()))),
+            startup_changed: Arc::new(Notify::new()),
             lanes: Arc::new(Mutex::new(Vec::new())),
             scaling: Arc::new(Mutex::new(ScalingTable::default())),
             fair_share: true,
@@ -323,6 +333,18 @@ impl PrefetchPool {
     pub fn with_burst_at_read(mut self, on: bool) -> Self {
         self.burst_at_read = on;
         self
+    }
+
+    /// WI-4504: only the first `articles` of an open's burst are urgent, oldest
+    /// open first; the rest is read-ahead. `0` is off.
+    pub fn with_startup_articles(mut self, articles: usize) -> Self {
+        self.startup_articles = articles;
+        self
+    }
+
+    /// The startup set size (0 = off).
+    pub fn startup_articles(&self) -> usize {
+        self.startup_articles
     }
 
     pub fn burst_at_read(&self) -> bool {
@@ -625,6 +647,21 @@ impl PrefetchPool {
         out
     }
 
+    /// Take a lane out of the startup queue once it has no startup job left.
+    fn settle_startup(&self, state: &mut LaneState) {
+        if state.jobs.keys().any(|key| key.0 == CLASS_STARTUP) {
+            return;
+        }
+        if let Some(seq) = state.open_seq.take() {
+            self.startup_open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .1
+                .remove(&seq);
+            self.startup_changed.notify_waiters();
+        }
+    }
+
     /// A new, empty lane for one stream.
     pub fn lane(&self) -> Lane {
         let state = LaneState::default();
@@ -690,6 +727,10 @@ struct LaneState {
     /// Planned fetches by article index; the lowest index, the one nearest
     /// the reader, starts first.
     jobs: BTreeMap<(u8, usize), (MessageId, SizeHint)>,
+    /// Open order of this lane's startup set, once it has queued one.
+    open_seq: Option<u64>,
+    /// Progress of this lane's startup set, for the metrics.
+    startup: Arc<StartupTrack>,
     /// A feeder task is running for this lane.
     feeding: bool,
     /// Fetches this lane has started and may still be running. A seek aborts
@@ -705,6 +746,38 @@ struct LaneState {
     ready: Arc<AtomicU64>,
     /// The stream's in-flight target from the buffer loop (0 = not seeded).
     ctl: Arc<AtomicU64>,
+}
+
+/// Counts a lane's startup-set fetches so the open-to-complete time is
+/// observed once, when the last one ends after the set is fully queued.
+struct StartupTrack {
+    opened: Mutex<Option<tokio::time::Instant>>,
+    remaining: AtomicUsize,
+    sealed: AtomicBool,
+    recorded: AtomicBool,
+}
+
+impl Default for StartupTrack {
+    fn default() -> Self {
+        StartupTrack {
+            opened: Mutex::new(None),
+            remaining: AtomicUsize::new(0),
+            sealed: AtomicBool::new(false),
+            recorded: AtomicBool::new(false),
+        }
+    }
+}
+
+impl StartupTrack {
+    fn maybe_record(&self) {
+        if self.sealed.load(Ordering::SeqCst)
+            && self.remaining.load(Ordering::SeqCst) == 0
+            && !self.recorded.swap(true, Ordering::SeqCst)
+            && let Some(at) = *self.opened.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            nzbvfs_article::telemetry::global().startup_wait(true, at.elapsed());
+        }
+    }
 }
 
 /// One started background fetch. Dropping it, whether the fetch finished or
@@ -724,12 +797,14 @@ impl Drop for Flight {
     }
 }
 
+/// Queue class of an open's startup set (WI-4504): urgent, oldest open first.
+pub const CLASS_STARTUP: u8 = 0;
 /// Queue class of the open burst's tail (a few articles, spared by a seek).
-pub const CLASS_BURST: u8 = 0;
+pub const CLASS_BURST: u8 = 1;
 /// Queue class of the open burst's head; a seek drops it like any readahead.
-pub const CLASS_HEAD: u8 = 1;
+pub const CLASS_HEAD: u8 = 2;
 /// Queue class of ordinary readahead.
-pub const CLASS_STREAM: u8 = 2;
+pub const CLASS_STREAM: u8 = 3;
 
 /// One stream's queue of planned fetches.
 pub(crate) struct Lane {
@@ -799,6 +874,13 @@ impl Lane {
         self.push_class(CLASS_STREAM, index, job, source, runtime);
     }
 
+    /// The startup set is fully queued: its completion may now be observed.
+    pub fn seal_startup(&self) {
+        let track = lock(&self.state).startup.clone();
+        track.sealed.store(true, Ordering::SeqCst);
+        track.maybe_record();
+    }
+
     /// Queue `job` in `class`; every job of a lower class starts first.
     pub fn push_class<S: ByteSource>(
         &self,
@@ -809,6 +891,30 @@ impl Lane {
         runtime: &tokio::runtime::Handle,
     ) {
         let mut state = lock(&self.state);
+        if class == CLASS_STARTUP {
+            if state.jobs.keys().all(|key| key.0 != CLASS_STARTUP) && state.open_seq.is_none() {
+                state
+                    .startup
+                    .opened
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert_with(tokio::time::Instant::now);
+            }
+            if !state.jobs.contains_key(&(class, index)) {
+                state.startup.remaining.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        if class == CLASS_STARTUP && state.open_seq.is_none() {
+            let mut open = self
+                .pool
+                .startup_open
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let seq = open.0;
+            open.0 += 1;
+            open.1.insert(seq);
+            state.open_seq = Some(seq);
+        }
         if state.jobs.insert((class, index), job).is_none() {
             self.pool.counters.queued.fetch_add(1, Ordering::Relaxed);
         }
@@ -842,8 +948,9 @@ impl Lane {
         if all {
             state.jobs.clear();
         } else {
-            state.jobs.retain(|key, _| key.0 == CLASS_BURST);
+            state.jobs.retain(|key, _| key.0 <= CLASS_BURST);
         }
+        self.pool.settle_startup(&mut state);
         let dropped = before - state.jobs.len() as u64;
         let counters = &self.pool.counters;
         counters.queued.fetch_sub(dropped, Ordering::Relaxed);
@@ -854,7 +961,7 @@ impl Lane {
             if handle.is_finished() {
                 continue;
             }
-            if !all && class == CLASS_BURST {
+            if !all && class <= CLASS_BURST {
                 kept.push((class, handle));
             } else {
                 handle.abort();
@@ -907,6 +1014,38 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
             }
             let _ = tokio::time::timeout(std::time::Duration::from_millis(250), freed).await;
         }
+        // WI-4504: a startup job waits for every older open's startup set to
+        // be dispatched, so the first stream to open starts first.
+        loop {
+            let changed = pool.startup_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let (mine, next) = {
+                let state = lock(&state);
+                let mine = state
+                    .jobs
+                    .first_key_value()
+                    .filter(|(key, _)| key.0 == CLASS_STARTUP)
+                    .and(state.open_seq);
+                let next = pool
+                    .startup_open
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .1
+                    .first()
+                    .copied();
+                (mine, next)
+            };
+            // Other jobs of a lane stand back while any open's startup set is
+            // undispatched: later seconds of one stream must not delay the
+            // first seconds of another.
+            if mine == next && mine.is_some()
+                || (mine.is_none() && (next.is_none() || pool.startup_articles == 0))
+            {
+                break;
+            }
+            changed.await;
+        }
         // Wait for the permit first and take the job after, so a seek that
         // cleared the lane meanwhile spends nothing. The semaphore is never
         // closed; if it were, the lane would simply stop.
@@ -921,7 +1060,7 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
             let burst_next = lock(&state)
                 .jobs
                 .first_key_value()
-                .is_none_or(|(key, _)| key.0 == CLASS_BURST);
+                .is_none_or(|(key, _)| key.0 <= CLASS_BURST);
             if burst_next
                 || pool.readers.waiting.load(Ordering::SeqCst) == 0
                 || counters.in_flight.load(Ordering::Relaxed) < READ_PRIORITY_BOUND
@@ -944,12 +1083,14 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
         let Some((class, (id, hint), permit)) = job else {
             let left = state.jobs.len() as u64;
             state.jobs.clear();
+            pool.settle_startup(&mut state);
             state.feeding = false;
             state.active.store(false, Ordering::Relaxed);
             counters.queued.fetch_sub(left, Ordering::Relaxed);
             counters.streams.fetch_sub(1, Ordering::Relaxed);
             return;
         };
+        pool.settle_startup(&mut state);
         counters.queued.fetch_sub(1, Ordering::Relaxed);
         counters.in_flight.fetch_add(1, Ordering::Relaxed);
         nzbvfs_article::telemetry::global().readahead_segment_consumed();
@@ -962,6 +1103,7 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
         };
         let source = source.clone();
         let timing = pool.clone();
+        let track = (class == CLASS_STARTUP).then(|| state.startup.clone());
         let (lane_rate, lane_ready, lane_ctl) =
             (state.rate.clone(), state.ready.clone(), state.ctl.clone());
         let handle = tokio::spawn(async move {
@@ -973,7 +1115,9 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
             // Nobody waits on this article yet: tell the fetch-priority
             // wrapper (NZBVFS_FETCH_PRIORITY) it is read-ahead. The open-time
             // burst and head are wanted by the reader's next probe: urgent.
-            let class = if class <= CLASS_HEAD {
+            let class = if class == CLASS_STARTUP
+                || (class <= CLASS_HEAD && timing.startup_articles == 0)
+            {
                 nzbvfs_article::FetchClass::Urgent
             } else {
                 nzbvfs_article::FetchClass::Readahead
@@ -985,6 +1129,10 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
                 let ready = lane_ready.fetch_add(decoded.data.len() as u64, Ordering::Relaxed)
                     + decoded.data.len() as u64;
                 timing.adjust(lane_rate.load(Ordering::Relaxed), ready, &lane_ctl);
+            }
+            if let Some(track) = track {
+                track.remaining.fetch_sub(1, Ordering::SeqCst);
+                track.maybe_record();
             }
         });
         state.running.retain(|(_, running)| !running.is_finished());
