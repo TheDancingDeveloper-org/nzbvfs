@@ -150,13 +150,17 @@ struct Counters {
 /// unhealthy. A live mount answers in microseconds.
 const MOUNT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The first wait of an intake open retry; tests shorten it with
+/// `SabService::with_open_retry_base`.
+const OPEN_RETRY_BASE: Duration = Duration::from_secs(1);
+
 /// The wait before the next try of an intake open that met a transient
-/// answer: 1 s doubling to a 60 s cap, with the clock's sub-second part as
-/// jitter so jobs added together do not retry in step.
-fn open_retry_wait(attempt: u32) -> Duration {
-    let ceiling = Duration::from_secs(1)
+/// answer: `base` (1 s) doubling to a cap of 60 `base`s, with the clock's
+/// sub-second part as jitter so jobs added together do not retry in step.
+fn open_retry_wait(base: Duration, attempt: u32) -> Duration {
+    let ceiling = base
         .saturating_mul(1u32.checked_shl(attempt.min(6)).unwrap_or(64))
-        .min(Duration::from_secs(60));
+        .min(base.saturating_mul(60));
     let jitter = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_millis())
@@ -190,6 +194,7 @@ struct Inner<S: ByteSource> {
     mount_slot: ProbeSlot,
     counters: Counters,
     intake_concurrency: OnceLock<usize>,
+    open_retry_base: OnceLock<Duration>,
 }
 
 /// The API service. Cheap to clone; every clone shares one catalogue, engine
@@ -220,6 +225,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                 mount_slot: Arc::new(Mutex::new(None)),
                 counters: Counters::default(),
                 intake_concurrency: OnceLock::new(),
+                open_retry_base: OnceLock::new(),
             }),
         }
     }
@@ -228,6 +234,14 @@ impl<S: ByteSource + 'static> SabService<S> {
     /// from the connection budget; the default is deliberately small.
     pub fn with_intake_concurrency(self, concurrency: usize) -> Self {
         let _ = self.inner.intake_concurrency.set(concurrency.max(1));
+        self
+    }
+
+    /// The first wait before an intake open is retried after a transient
+    /// answer (default 1 s). Tests shorten it so back-off runs in
+    /// milliseconds; the doubling and cap scale with it.
+    pub fn with_open_retry_base(self, base: Duration) -> Self {
+        let _ = self.inner.open_retry_base.set(base);
         self
     }
 
@@ -864,7 +878,13 @@ impl<S: ByteSource + 'static> SabService<S> {
                     ) {
                         return;
                     }
-                    let wait = open_retry_wait(attempt);
+                    let base = self
+                        .inner
+                        .open_retry_base
+                        .get()
+                        .copied()
+                        .unwrap_or(OPEN_RETRY_BASE);
+                    let wait = open_retry_wait(base, attempt);
                     log::warn!(
                         "nzbvfs: intake open title_id={row_id} release={release_name} \
                          transient: {error}; retry {} in {wait:?}",
