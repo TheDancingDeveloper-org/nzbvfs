@@ -14,7 +14,7 @@
 //! Nothing here touches the playback path: checks go straight to the source,
 //! never through a member's prefetch budget. They do not pause while a stream
 //! is active (WI-4507): they run at a small fixed concurrency, tagged
-//! [`FetchClass::Readahead`], so the priority wrapper lets playback's urgent
+//! [`FetchClass::Background`], so the priority wrapper lets playback's urgent
 //! fetches go first while the audit still makes progress.
 
 use std::collections::BTreeSet;
@@ -23,11 +23,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use futures_util::stream::FuturesOrdered;
+use futures_util::stream::{FuturesOrdered, FuturesUnordered};
 use nzbvfs_article::priority::{FetchClass, with_class};
 use nzbvfs_article::{ArticleError, ArticleSource, Presence, SizeHint};
+use tokio::sync::Semaphore;
 
-use crate::completeness::{Report, Verdict as Completeness, check_release};
+use crate::completeness::{Mode, Report, Verdict as Completeness, check_release_budgeted};
 use crate::{ByteSource, Layout, MessageId};
 
 const HOUR: i64 = 3_600;
@@ -547,7 +548,7 @@ impl Pacer {
 }
 
 /// Admission to one check: the pacer only. A stream does not hold the audit
-/// back (WI-4507); the Readahead class does the yielding.
+/// back (WI-4507); the Background class does the yielding.
 pub struct Gate {
     pacer: Pacer,
 }
@@ -612,7 +613,7 @@ pub struct BackfillDue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditConfig {
     /// In-flight checks, the auditor's guaranteed connection budget. Small on
-    /// purpose: they are Readahead-class and yield to playback.
+    /// purpose: they are Background-class and yield to playback and read-ahead.
     pub concurrency: usize,
     /// Checks per second, across the whole auditor.
     pub rate_per_sec: u32,
@@ -733,10 +734,35 @@ pub fn apply_backfill(prev: &Health, report: &Report, now: i64) -> Option<Health
     }
 }
 
-/// The one-off backfill (WI-4507): run the intake completeness check over
-/// every library member the backfill has not yet visited. Returns how many
-/// members it visited; zero means it is finished. `seen` memoises reports by
-/// layout, so the members of one release cost one check.
+static BACKFILL_DONE: AtomicU64 = AtomicU64::new(0);
+static BACKFILL_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Backfill progress in this process, for `/metrics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackfillProgress {
+    /// Releases checked so far.
+    pub done: u64,
+    /// Releases known so far: `done` plus those still pending when last
+    /// looked at, so it grows as batches are read.
+    pub total: u64,
+}
+
+pub fn backfill_progress() -> BackfillProgress {
+    BackfillProgress {
+        done: BACKFILL_DONE.load(Ordering::Relaxed),
+        total: BACKFILL_TOTAL.load(Ordering::Relaxed),
+    }
+}
+
+/// Lifetime articles STAT-checked by completeness checks, for `/metrics`.
+pub use crate::completeness::articles_checked;
+
+/// Backfill checks sample every `BACKFILL_STRIDE`-th article, escalating to a
+/// full check on any miss or when the release has no PAR2 set.
+pub const BACKFILL_STRIDE: usize = 20;
+
+/// The one-off backfill (WI-4507) with a full completeness check of every
+/// release. See [`backfill_pass`].
 pub async fn backfill_once<S, T>(
     store: &T,
     source: &S,
@@ -749,31 +775,125 @@ where
     S: ByteSource,
     T: AuditStore,
 {
+    backfill_pass(store, source, concurrency, batch, now, seen, Mode::Full).await
+}
+
+/// Run the completeness check over every library member the backfill has not
+/// yet visited, in `mode`. Returns how many members it visited; zero means it
+/// is finished. Every release in the batch is checked concurrently, all drawing on one budget of `concurrency` in-flight STATs
+/// (Background class), and each release's members are saved as that release
+/// finishes. `seen` memoises reports by layout, so the members of one release
+/// cost one check. Logs each release's start and result.
+pub async fn backfill_pass<S, T>(
+    store: &T,
+    source: &S,
+    concurrency: usize,
+    batch: usize,
+    now: i64,
+    seen: &mut std::collections::HashMap<u64, Report>,
+    mode: Mode,
+) -> Result<usize, String>
+where
+    S: ByteSource,
+    T: AuditStore,
+{
     let due = store.backfill_due(batch)?;
     let count = due.len();
+    let known = BACKFILL_DONE.load(Ordering::Relaxed) + count as u64;
+    BACKFILL_TOTAL.fetch_max(known, Ordering::Relaxed);
+
+    // Group members by release, in order; one check per release.
+    let mut groups: Vec<(u64, Vec<BackfillDue>)> = Vec::new();
     for member in due {
-        let report = match seen.get(&member.layout_key) {
-            Some(report) => report.clone(),
-            None => {
-                let report = check_release(source, &member.layout, concurrency).await;
-                seen.insert(member.layout_key, report.clone());
-                report
-            }
-        };
-        let next = apply_backfill(&member.health, &report, now).unwrap_or(member.health.clone());
-        if matches!(report.verdict, Completeness::Unrecoverable { .. }) {
-            log::warn!(
-                "nzbvfs: audit unrecoverable title_id={} release={} {}",
-                member.member_id,
-                member.release,
-                next.reason.as_deref().unwrap_or("")
-            );
-        } else {
-            log_verdict(member.member_id, &member.release, &member.health, &next);
+        match groups.iter_mut().find(|(key, _)| *key == member.layout_key) {
+            Some((_, members)) => members.push(member),
+            None => groups.push((member.layout_key, vec![member])),
         }
-        store.save_backfill(member.member_id, &next, now)?;
     }
-    Ok(count)
+    let budget = Semaphore::new(concurrency.max(1));
+    let budget = &budget;
+    let mut finished = FuturesUnordered::new();
+    let mut waiting = groups.into_iter();
+    let mut first_error: Option<String> = None;
+    loop {
+        // Start every release at once; the shared budget paces their STATs.
+        for (key, members) in waiting.by_ref() {
+            let known = seen.get(&key).cloned();
+            finished.push(async move {
+                let report = match known {
+                    Some(report) => report,
+                    None => check_logged(source, &members[0], concurrency, mode, budget).await,
+                };
+                (key, members, report)
+            });
+        }
+        let Some((key, members, report)) = finished.next().await else {
+            break;
+        };
+        seen.insert(key, report.clone());
+        if first_error.is_some() {
+            continue;
+        }
+        for member in members {
+            if let Err(error) = save_backfilled(store, &member, &report, now) {
+                first_error = Some(error);
+                break;
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(count),
+    }
+}
+
+async fn check_logged<S: ByteSource>(
+    source: &S,
+    member: &BackfillDue,
+    concurrency: usize,
+    mode: Mode,
+    budget: &Semaphore,
+) -> Report {
+    log::info!(
+        "nzbvfs: audit backfill start title_id={} release={}",
+        member.member_id,
+        member.release
+    );
+    let started = std::time::Instant::now();
+    let report =
+        check_release_budgeted(source, &member.layout, concurrency, mode, Some(budget)).await;
+    log::info!(
+        "nzbvfs: audit backfill checked title_id={} release={} articles={} missing={} unknown={} elapsed_ms={}",
+        member.member_id,
+        member.release,
+        report.counts.articles(),
+        report.counts.data_missing + report.counts.recovery_missing,
+        report.counts.unknown,
+        started.elapsed().as_millis()
+    );
+    report
+}
+
+fn save_backfilled<T: AuditStore>(
+    store: &T,
+    member: &BackfillDue,
+    report: &Report,
+    now: i64,
+) -> Result<(), String> {
+    let next = apply_backfill(&member.health, report, now).unwrap_or(member.health.clone());
+    if matches!(report.verdict, Completeness::Unrecoverable { .. }) {
+        log::warn!(
+            "nzbvfs: audit unrecoverable title_id={} release={} {}",
+            member.member_id,
+            member.release,
+            next.reason.as_deref().unwrap_or("")
+        );
+    } else {
+        log_verdict(member.member_id, &member.release, &member.health, &next);
+    }
+    store.save_backfill(member.member_id, &next, now)?;
+    BACKFILL_DONE.fetch_add(1, Ordering::Relaxed);
+    Ok(())
 }
 
 /// One info line when an audit changes a title's verdict. A check that leaves
@@ -807,7 +927,7 @@ fn breaker<T: AuditStore>(store: &T, now: i64) -> Result<bool, String> {
 /// audit is spawned as a `Send` task.
 async fn check_one<S: ArticleSource>(source: &S, gate: &Gate, id: &MessageId) -> Presence {
     gate.admit().await;
-    let presence = with_class(FetchClass::Readahead, source.exists(id)).await;
+    let presence = with_class(FetchClass::Background, source.exists(id)).await;
     let counter = match presence {
         Presence::Present => &CHECKS_PRESENT,
         Presence::Missing { .. } => &CHECKS_MISSING,
@@ -912,7 +1032,7 @@ async fn sample_check<S: ArticleSource>(
         }
         gate.admit().await;
         match with_class(
-            FetchClass::Readahead,
+            FetchClass::Background,
             source.fetch(&ids[at], SizeHint::default()),
         )
         .await

@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use nzbvfs_engine::completeness::{Verdict, check_release};
+use nzbvfs_engine::completeness::{
+    Mode, Verdict, articles_checked, check_release, check_release_mode,
+};
 use nzbvfs_engine::{
     ArticleError, ByteSource, Chunk, Container, Decoded, Layout, MemberLayout, MessageId,
     ParityFileLayout, ParityLayout, Presence, SegmentRef, SizeHint, VolumeLayout,
@@ -149,4 +151,58 @@ async fn unanswered_stats_are_inconclusive_not_failed() {
     }
     let report = check_release(&Mute, &layout(20, 1000, None), 4).await;
     assert_eq!(report.verdict, Verdict::Inconclusive);
+}
+
+/// A sampled check STATs far fewer articles than a full one, and a clean
+/// sample reports Complete.
+#[tokio::test]
+async fn a_sampled_check_of_a_clean_release_stats_only_the_sample() {
+    let l = layout(100, 1000, Some(10));
+    let full = check_release(&missing(&[]), &l, 4).await;
+    let sampled = check_release_mode(&missing(&[]), &l, 4, Mode::Sampled { stride: 20 }).await;
+    assert_eq!(sampled.verdict, Verdict::Complete);
+    // 1, 21, 41, 61, 81 and 100: no recovery articles.
+    assert_eq!(sampled.counts.data_total, 6);
+    assert_eq!(sampled.counts.recovery_total, 0);
+    assert!(sampled.counts.articles() < full.counts.articles());
+}
+
+/// One missing sampled article escalates to the full check, which sees every
+/// article and rules on the real damage.
+#[tokio::test]
+async fn a_missing_sampled_article_escalates_to_a_full_check() {
+    let l = layout(100, 1000, Some(10));
+    // d1 is in the sample; d2 is not, so only the full pass can find it.
+    let report = check_release_mode(
+        &missing(&["<d1@t>", "<d2@t>"]),
+        &l,
+        4,
+        Mode::Sampled { stride: 20 },
+    )
+    .await;
+    assert_eq!(report.counts.data_total, 100);
+    assert_eq!(report.counts.recovery_total, 4);
+    assert_eq!(report.counts.data_missing, 2);
+    assert!(matches!(
+        report.verdict,
+        Verdict::Degraded { missing: 2, .. }
+    ));
+}
+
+/// A release with no PAR2 set is always checked in full.
+#[tokio::test]
+async fn a_release_without_par2_is_checked_in_full_even_when_sampling() {
+    let l = layout(100, 1000, None);
+    let report =
+        check_release_mode(&missing(&["<d2@t>"]), &l, 4, Mode::Sampled { stride: 20 }).await;
+    assert_eq!(report.counts.data_total, 100);
+    assert!(matches!(report.verdict, Verdict::Unrecoverable { .. }));
+}
+
+#[tokio::test]
+async fn the_articles_checked_counter_advances_by_the_stats_made() {
+    let l = layout(20, 1000, Some(10));
+    let before = articles_checked();
+    let report = check_release(&missing(&[]), &l, 4).await;
+    assert!(articles_checked() - before >= report.counts.articles());
 }

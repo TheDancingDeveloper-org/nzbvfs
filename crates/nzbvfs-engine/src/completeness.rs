@@ -10,6 +10,9 @@
 //! front.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::sync::Semaphore;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesOrdered;
@@ -145,29 +148,56 @@ pub fn assess(
     }
 }
 
-async fn stat<S: ByteSource>(source: &S, id: &MessageId) -> Presence {
-    with_class(FetchClass::Readahead, source.exists(id)).await
+static ARTICLES_STATTED: AtomicU64 = AtomicU64::new(0);
+
+/// Lifetime count of articles STAT-checked by completeness checks (intake and
+/// backfill) in this process, for `/metrics`.
+pub fn articles_checked() -> u64 {
+    ARTICLES_STATTED.load(Ordering::Relaxed)
 }
 
-/// STAT every data and recovery article of the release with up to
-/// `concurrency` in flight, at the read-ahead class so playback is never
-/// queued behind it, and return the verdict.
-pub async fn check_release<S: ByteSource>(
-    source: &S,
-    layout: &Layout,
-    concurrency: usize,
-) -> Report {
-    let used = used_volumes(layout);
-    // (id, volume index or None for recovery, encoded bytes)
-    let mut work: Vec<(MessageId, Option<usize>, u64)> = Vec::new();
+async fn stat<S: ByteSource>(source: &S, id: &MessageId) -> Presence {
+    let presence = with_class(FetchClass::Background, source.exists(id)).await;
+    ARTICLES_STATTED.fetch_add(1, Ordering::Relaxed);
+    presence
+}
+
+/// How much of a release a check STATs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Every article. Intake always uses this.
+    Full,
+    /// The first and last article of each volume plus every `stride`-th one.
+    /// Escalates to a full check when any sampled data article is missing or
+    /// the release has no PAR2 set.
+    Sampled { stride: usize },
+}
+
+/// A work item: (id, volume index or None for recovery, encoded bytes).
+type Work = (MessageId, Option<usize>, u64);
+
+/// Whether position `i` of `len` is in the sample: first, last, or every
+/// `stride`-th.
+fn in_sample(i: usize, len: usize, stride: usize) -> bool {
+    i == 0 || i + 1 == len || i.is_multiple_of(stride.max(1))
+}
+
+/// The release's articles, deduplicated, data first. The `bool` marks the
+/// data articles a sampled check STATs; `stride` only affects that mark.
+fn build_work(layout: &Layout, stride: usize) -> Vec<(Work, bool)> {
+    let mut work: Vec<(Work, bool)> = Vec::new();
     let mut seen = BTreeSet::new();
-    for &volume in &used {
-        for segment in &layout.volumes[volume].segments {
+    for &volume in &used_volumes(layout) {
+        let segments = &layout.volumes[volume].segments;
+        for (i, segment) in segments.iter().enumerate() {
             if seen.insert(segment.message_id.clone()) {
                 work.push((
-                    MessageId::new(segment.message_id.clone()),
-                    Some(volume),
-                    segment.encoded_bytes,
+                    (
+                        MessageId::new(segment.message_id.clone()),
+                        Some(volume),
+                        segment.encoded_bytes,
+                    ),
+                    in_sample(i, segments.len(), stride),
                 ));
             }
         }
@@ -176,17 +206,39 @@ pub async fn check_release<S: ByteSource>(
         for volume in std::iter::once(&par.index).chain(par.volumes.iter()) {
             for segment in &volume.segments {
                 if seen.insert(segment.message_id.clone()) {
-                    work.push((MessageId::new(segment.message_id.clone()), None, 0));
+                    work.push(((MessageId::new(segment.message_id.clone()), None, 0), false));
                 }
             }
         }
     }
+    work
+}
 
-    let window = concurrency.max(1);
+async fn stat_budgeted<S: ByteSource>(
+    source: &S,
+    id: &MessageId,
+    budget: Option<&Semaphore>,
+) -> Presence {
+    // The permit is held across the STAT, so every release sharing the budget
+    // draws on one in-flight limit.
+    let _permit = match budget {
+        Some(budget) => budget.acquire().await.ok(),
+        None => None,
+    };
+    stat(source, id).await
+}
+
+async fn stat_all<S: ByteSource>(
+    source: &S,
+    ids: &[&MessageId],
+    window: usize,
+    budget: Option<&Semaphore>,
+) -> Vec<Presence> {
+    let window = window.max(1);
     let mut in_flight = FuturesOrdered::new();
-    let mut answers: Vec<Presence> = Vec::with_capacity(work.len());
-    for (id, _, _) in &work {
-        in_flight.push_back(stat(source, id));
+    let mut answers = Vec::with_capacity(ids.len());
+    for id in ids {
+        in_flight.push_back(stat_budgeted(source, id, budget));
         if in_flight.len() >= window
             && let Some(answer) = in_flight.next().await
         {
@@ -196,10 +248,13 @@ pub async fn check_release<S: ByteSource>(
     while let Some(answer) = in_flight.next().await {
         answers.push(answer);
     }
+    answers
+}
 
+fn tally(work: &[&Work], answers: &[Presence], layout: &Layout) -> Report {
     let mut counts = Counts::default();
     let mut missing_by_volume: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
-    for ((_, volume, encoded), answer) in work.iter().zip(&answers) {
+    for ((_, volume, encoded), answer) in work.iter().map(|w| &**w).zip(answers) {
         match volume {
             Some(_) => counts.data_total += 1,
             None => counts.recovery_total += 1,
@@ -220,4 +275,57 @@ pub async fn check_release<S: ByteSource>(
     }
     let verdict = assess(layout, &counts, &missing_by_volume);
     Report { counts, verdict }
+}
+
+/// STAT every data and recovery article of the release with up to
+/// `concurrency` in flight, at the read-ahead class so playback is never
+/// queued behind it, and return the verdict.
+pub async fn check_release<S: ByteSource>(
+    source: &S,
+    layout: &Layout,
+    concurrency: usize,
+) -> Report {
+    check_release_mode(source, layout, concurrency, Mode::Full).await
+}
+
+/// [`check_release`] with a choice of [`Mode`]. A sampled check that finds
+/// nothing missing reports `Complete` over the sampled articles only (its
+/// counts are the sample's); any missing sampled article, or a release with
+/// no PAR2 set, makes it run the full check instead.
+pub async fn check_release_mode<S: ByteSource>(
+    source: &S,
+    layout: &Layout,
+    concurrency: usize,
+    mode: Mode,
+) -> Report {
+    check_release_budgeted(source, layout, concurrency, mode, None).await
+}
+
+/// [`check_release_mode`] where every STAT also takes a permit from `budget`,
+/// so several releases checked at once share one in-flight limit.
+pub async fn check_release_budgeted<S: ByteSource>(
+    source: &S,
+    layout: &Layout,
+    concurrency: usize,
+    mode: Mode,
+    budget: Option<&Semaphore>,
+) -> Report {
+    let stride = match mode {
+        Mode::Sampled { stride } => stride,
+        Mode::Full => 1,
+    };
+    let work = build_work(layout, stride);
+    if matches!(mode, Mode::Sampled { .. }) && layout.parity.is_some() {
+        let picked: Vec<&Work> = work.iter().filter(|(_, m)| *m).map(|(w, _)| w).collect();
+        let ids: Vec<&MessageId> = picked.iter().map(|w| &w.0).collect();
+        let answers = stat_all(source, &ids, concurrency, budget).await;
+        let report = tally(&picked, &answers, layout);
+        if report.counts.data_missing == 0 {
+            return report;
+        }
+    }
+    let all: Vec<&Work> = work.iter().map(|(w, _)| w).collect();
+    let ids: Vec<&MessageId> = all.iter().map(|w| &w.0).collect();
+    let answers = stat_all(source, &ids, concurrency, budget).await;
+    tally(&all, &answers, layout)
 }
