@@ -857,6 +857,14 @@ impl<S: ByteSource + 'static> SabService<S> {
                     Verdict::Unrecoverable { .. } => ("failed", report.counts.data_missing, 0),
                     Verdict::Inconclusive => ("inconclusive", report.counts.data_missing, 0),
                 };
+                nzbvfs_article::viewer::global().intake_verdict(match &report.verdict {
+                    Verdict::Complete => nzbvfs_article::viewer::IntakeVerdict::Complete,
+                    Verdict::Degraded { .. } => nzbvfs_article::viewer::IntakeVerdict::Degraded,
+                    Verdict::Unrecoverable { .. } => {
+                        nzbvfs_article::viewer::IntakeVerdict::Unrecoverable
+                    }
+                    Verdict::Inconclusive => nzbvfs_article::viewer::IntakeVerdict::Inconclusive,
+                });
                 log::info!(
                     "nzbvfs: intake check title_id={row_id} release={release_name} articles={} missing={} recoverable={} verdict={verdict_name}",
                     report.counts.articles(),
@@ -1282,6 +1290,11 @@ impl<S: ByteSource + 'static> SabService<S> {
         let body = body + &self.audit_metrics();
         let body = body + &prefetch_metrics(self.inner.engine.prefetch_stats());
         let body = body + &nzbvfs_article::telemetry::render();
+        let body = body
+            + &nzbvfs_article::viewer::render(
+                env!("CARGO_PKG_VERSION"),
+                option_env!("NZBVFS_GIT_SHA").unwrap_or("unknown"),
+            );
         Response::new(200, "text/plain; version=0.0.4", body)
     }
 

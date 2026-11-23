@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+use nzbvfs_article::viewer::{self, StreamTracker};
 
 use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
@@ -134,6 +136,8 @@ struct OpenHandle<S: ByteSource> {
     mtime: i64,
     /// See [`KeepCacheTracker`].
     fingerprint: u64,
+    /// Viewer-experience bookkeeping of this stream (WI-4514).
+    stream: Arc<Mutex<StreamTracker>>,
 }
 
 /// Whether a read ended because an article is gone from every server. Such a
@@ -543,6 +547,10 @@ impl<S: ByteSource> Inner<S> {
             size: row.size,
             mtime: row.mtime,
             fingerprint: fingerprint_of(&row),
+            stream: Arc::new(Mutex::new(StreamTracker::open(
+                viewer::global(),
+                Instant::now(),
+            ))),
         };
         Ok(handle)
     }
@@ -715,7 +723,7 @@ impl<S: ByteSource + 'static> Inner<S> {
             let end = offset.saturating_add(size as usize).min(data.len());
             return reply.data(&data[offset..end]);
         }
-        let (member, release_id, member_id, release_name) = {
+        let (member, release_id, member_id, release_name, stream) = {
             let handles = self.handles();
             let Some(Handle::Member(handle)) = handles.get(&fh) else {
                 log::debug!("nzbvfs: read fh={fh} offset={offset}: unknown handle");
@@ -726,6 +734,7 @@ impl<S: ByteSource + 'static> Inner<S> {
                 handle.release_id.clone(),
                 handle.member_id,
                 handle.release_name.clone(),
+                handle.stream.clone(),
             )
         };
         let catalog = self.catalog.clone();
@@ -745,6 +754,7 @@ impl<S: ByteSource + 'static> Inner<S> {
             return reply.error(libc::EINVAL);
         }
         let timeouts = self.timeouts.clone();
+        lock(&stream).read_begun(offset, Instant::now());
         self.reads.dispatch(
             member,
             offset,
@@ -762,7 +772,16 @@ impl<S: ByteSource + 'static> Inner<S> {
                     );
                 }
                 match outcome {
-                    Ok(data) => reply.data(&data),
+                    Ok(data) => {
+                        lock(&stream).read_served(
+                            viewer::global(),
+                            offset,
+                            data.len() as u64,
+                            elapsed,
+                            Instant::now(),
+                        );
+                        reply.data(&data)
+                    }
                     Err(error) => {
                         log::warn!(
                             "nzbvfs: read title_id={member_id} release={release_name} offset={offset} len={size} failed (EIO to the player): {error}"
@@ -801,6 +820,7 @@ impl<S: ByteSource + 'static> Inner<S> {
     ) {
         let closed = self.handles().remove(&fh);
         if let Some(Handle::Member(closed)) = closed {
+            lock(&closed.stream).close(viewer::global(), Instant::now());
             // Members of one release can share volumes, so the release's
             // readahead stops only once no open handle reads any of it.
             let still_read = self.handles().values().any(|handle| {

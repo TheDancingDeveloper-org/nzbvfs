@@ -16,6 +16,7 @@ mod nzb_nntp;
 pub mod priority;
 mod repair;
 pub mod telemetry;
+pub mod viewer;
 mod yenc;
 
 pub use a4f::A4fArticleSource;
