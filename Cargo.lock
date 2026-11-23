@@ -2630,6 +2630,7 @@ name = "nzbvfs-sab"
 version = "0.1.0"
 dependencies = [
  "atlas",
+ "futures-util",
  "log",
  "nzbvfs-article",
  "nzbvfs-catalog",

@@ -63,7 +63,7 @@ impl RetryPolicy {
     pub fn for_class(&self, class: FetchClass) -> ClassPolicy {
         match class {
             FetchClass::Urgent => self.urgent,
-            FetchClass::Readahead => self.readahead,
+            FetchClass::Readahead | FetchClass::Intake => self.readahead,
             FetchClass::Background => self.background,
         }
     }
