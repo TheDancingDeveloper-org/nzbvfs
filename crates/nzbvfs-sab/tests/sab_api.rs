@@ -1177,6 +1177,8 @@ async fn health_reports_pool_mount_and_cache_and_metrics_count() {
         ("nzbvfs_stream_stalls_total", "counter"),
         ("nzbvfs_stream_stall_seconds_total", "counter"),
         ("nzbvfs_stream_play_seconds_total", "counter"),
+        ("nzbvfs_stream_stalls_suppressed_total", "counter"),
+        ("nzbvfs_stream_avg_rate_bytes_per_second", "gauge"),
         ("nzbvfs_streams_active", "gauge"),
         ("nzbvfs_intake_jobs_total", "counter"),
         ("nzbvfs_fuse_read_bytes_total", "counter"),
