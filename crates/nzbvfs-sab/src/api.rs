@@ -562,6 +562,15 @@ impl<S: ByteSource + 'static> SabService<S> {
                 continue;
             }
             let (release, storage) = self.release_of(&rows[0]);
+            // A job whose every member has left its release directory was
+            // imported (Sonarr moves the files into /library). SABnzbd drops
+            // such a job from history once the *arr has taken it, and Sonarr
+            // treats a job that vanished from the client as done. Reporting a
+            // storage dir that no longer exists makes it retry forever with
+            // "No files found are eligible for import".
+            if !failed && !rows.iter().any(|row| self.in_place(row, &storage)) {
+                continue;
+            }
             let bytes = if failed {
                 nzb_total(&rows[0])
             } else {
@@ -775,7 +784,11 @@ impl<S: ByteSource + 'static> SabService<S> {
         let row = NewMember::new(path, nzb_bytes.clone(), 0, nzb.total_bytes(), now)
             .with_sab_nzo_id(nzo_id.clone())
             .with_category(category.name.clone())
-            .with_release_name(release.clone());
+            .with_release_name(release.clone())
+            .with_storage_dir(join_path(
+                &join_path(&self.inner.config.complete_dir, &[&category.dir]),
+                &[&release],
+            ));
         let row_id = self
             .inner
             .catalog
@@ -932,6 +945,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                     nzb_blob: nzb_bytes,
                     category,
                     release_name: row.release_name.as_deref().unwrap_or_default(),
+                    storage_dir: row.storage_dir.as_deref().unwrap_or_default(),
                 },
                 &paths,
                 layout,
@@ -1280,10 +1294,34 @@ impl<S: ByteSource + 'static> SabService<S> {
         // The stored name is the one SAB chose at intake. A path can change
         // under it (a season pack keeps files in a subfolder; an import
         // renames), so the path is only the fallback for rows without it.
-        match row.release_name.as_deref().filter(|name| !name.is_empty()) {
-            Some(stored) => (stored.to_string(), dir),
+        let name = row
+            .release_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or(name);
+        // The directory fixed at intake wins over any path derivation, so a
+        // member that has since moved cannot change what history reports.
+        match row.storage_dir.as_deref().filter(|dir| !dir.is_empty()) {
+            Some(stored) => (name, stored.to_string()),
             None => (name, dir),
         }
+    }
+
+    /// Whether the member still sits under the job's storage directory,
+    /// whether the row carries the mount prefix or not.
+    fn in_place(&self, row: &Member, storage: &str) -> bool {
+        let mut prefixes = vec![format!("{}/", storage.trim_end_matches('/'))];
+        let complete = self.inner.config.complete_dir.trim_end_matches('/');
+        if let Some(rest) = storage.strip_prefix(complete) {
+            let catalog = self.inner.config.catalog_complete_dir();
+            prefixes.push(format!(
+                "{}{}/",
+                catalog.trim_end_matches('/'),
+                rest.trim_end_matches('/')
+            ));
+        }
+        prefixes.iter().any(|prefix| row.path.starts_with(prefix))
     }
 
     /// The path-derived release name and its storage directory.

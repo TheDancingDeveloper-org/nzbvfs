@@ -1773,6 +1773,7 @@ mod tests {
             category: None,
             error: None,
             release_name: None,
+            storage_dir: None,
         };
         let base = fingerprint_of(&row);
         for changed in [

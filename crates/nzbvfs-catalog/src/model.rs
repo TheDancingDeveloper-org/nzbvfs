@@ -51,6 +51,9 @@ pub struct Member {
     /// The release's SAB name (WI-4486). `None` on rows written before the
     /// column existed.
     pub release_name: Option<String>,
+    /// The job's storage directory as SAB reports it (WI-4513). `None` on
+    /// rows written before the column existed.
+    pub storage_dir: Option<String>,
 }
 
 impl Member {
@@ -88,6 +91,7 @@ pub struct NewMember {
     pub sab_nzo_id: Option<String>,
     pub category: Option<String>,
     pub release_name: Option<String>,
+    pub storage_dir: Option<String>,
 }
 
 impl NewMember {
@@ -107,6 +111,7 @@ impl NewMember {
             sab_nzo_id: None,
             category: None,
             release_name: None,
+            storage_dir: None,
         }
     }
 
@@ -117,6 +122,11 @@ impl NewMember {
 
     pub fn with_category(mut self, category: impl Into<String>) -> Self {
         self.category = Some(category.into());
+        self
+    }
+
+    pub fn with_storage_dir(mut self, dir: impl Into<String>) -> Self {
+        self.storage_dir = Some(dir.into());
         self
     }
 
