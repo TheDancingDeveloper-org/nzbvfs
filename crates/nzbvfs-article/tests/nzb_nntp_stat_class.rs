@@ -117,37 +117,67 @@ fn spawn_stats(
 
 /// 16 lanes: 4 STAT lanes, 2 of them for Background. A Background flood is
 /// queued; intake STATs arrive after and are served ahead of the flood, and
-/// the flood never holds more than 2 lanes.
+/// the flood never holds more than 2 lanes. Asserted by order, not by time:
+/// the flood is only waited on until its first STAT is on the wire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn intake_stats_go_first_and_background_is_capped() {
     let (port, c) = start().await;
     let source = source(port, 16);
     let bg = spawn_stats(&source, FetchClass::Background, "bg", 400);
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let before = c.arrivals.lock().unwrap().len();
-    assert!(
-        before < 300,
-        "flood drained before intake arrived ({before})"
-    );
+    while c.arrivals.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
     let intake = spawn_stats(&source, FetchClass::Intake, "in", 12);
     for task in intake {
         assert_eq!(task.await.unwrap(), Presence::Present);
     }
-    let arrivals = c.arrivals.lock().unwrap().clone();
-    let last_intake = arrivals.iter().rposition(|intake| *intake).unwrap();
-    // Served within the batches already on the wire, not after the queue.
-    assert!(
-        last_intake < before + 40,
-        "intake STATs queued behind the background flood (submitted at {before}, last served at {last_intake})"
-    );
     for task in bg {
         assert_eq!(task.await.unwrap(), Presence::Present);
     }
+    let arrivals = c.arrivals.lock().unwrap().clone();
+    let last_intake = arrivals.iter().rposition(|intake| *intake).unwrap();
+    // Intake went ahead of the queued flood: Background STATs were still
+    // arriving after the last intake STAT.
+    let bg_after = arrivals[last_intake + 1..].len();
+    assert!(
+        bg_after >= 100,
+        "intake STATs queued behind the background flood ({bg_after} Background STATs after the last intake one)"
+    );
     assert!(
         c.peak_bg_conns.load(Ordering::SeqCst) <= 2,
         "background STATs held {} lanes, the cap is half of 4",
         c.peak_bg_conns.load(Ordering::SeqCst)
     );
+}
+
+/// 4 lanes means one shared STAT lane. With intake queued all the time,
+/// Background STATs still complete: the outcome is that they all finish while
+/// the intake stream is still going, within a bounded number of intake waves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_progresses_under_constant_intake() {
+    let (port, c) = start().await;
+    let source = source(port, 4);
+    let mut pending = spawn_stats(&source, FetchClass::Intake, "in", 16);
+    while c.arrivals.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let bg = spawn_stats(&source, FetchClass::Background, "bg", 6);
+    let mut waves = 0;
+    while !bg.iter().all(|t| t.is_finished()) {
+        waves += 1;
+        assert!(waves < 500, "background starved under constant intake");
+        let next = spawn_stats(&source, FetchClass::Intake, "in", 16);
+        for task in pending {
+            assert_eq!(task.await.unwrap(), Presence::Present);
+        }
+        pending = next;
+    }
+    for task in bg {
+        assert_eq!(task.await.unwrap(), Presence::Present);
+    }
+    for task in pending {
+        assert_eq!(task.await.unwrap(), Presence::Present);
+    }
 }
 
 /// With no intake the Background STATs use their whole share.
