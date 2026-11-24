@@ -1,6 +1,7 @@
 //! T10: the GUI status API (`/api/ui/`, WI-4545), through the handler without
 //! a socket. Each endpoint's shape is pinned; sync is 404 while its flag is
-//! off; POSTs refuse a foreign Origin; none of these routes needs the API key.
+//! off; GETs need no key; POSTs need the key (header or cookie, else 401), and
+//! a cookie POST without a same-origin Origin or Referer is refused (403).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -96,6 +97,17 @@ fn service(catalog: Catalog) -> SabService<NoArticles> {
         catalog,
         Arc::new(Engine::with_default_capacity(Arc::new(NoArticles))),
     )
+}
+
+const KEY: &str = "fixture-key";
+
+fn with(mut request: Request, name: &str, value: &str) -> Request {
+    request.headers.insert(name.to_string(), value.to_string());
+    request
+}
+
+fn keyed(request: Request) -> Request {
+    with(request, "x-api-key", KEY)
 }
 
 fn req(method: &str, path: &str, query: &[(&str, &str)], origin: Option<&str>) -> Request {
@@ -252,14 +264,22 @@ async fn sync_is_404_when_the_flag_is_off_and_present_when_on() {
 #[tokio::test]
 async fn pause_and_resume_keep_jobs_queued_not_failed() {
     let service = service(seeded().0);
-    let (status, body) = call(&service, req("POST", "/api/ui/intake/pause", &[], None)).await;
+    let (status, body) = call(
+        &service,
+        keyed(req("POST", "/api/ui/intake/pause", &[], None)),
+    )
+    .await;
     assert_eq!(status, 200);
     assert_eq!(body["state"], "paused");
     let (_, queued) = get(&service, "/api/ui/queue", &[("state", "queued")]).await;
     assert_eq!(queued["items"][0]["stage"], "paused");
     let (_, failed) = get(&service, "/api/ui/queue", &[("state", "failed")]).await;
     assert_eq!(failed["total"], 0);
-    let (_, body) = call(&service, req("POST", "/api/ui/intake/resume", &[], None)).await;
+    let (_, body) = call(
+        &service,
+        keyed(req("POST", "/api/ui/intake/resume", &[], None)),
+    )
+    .await;
     assert_eq!(body["state"], "running");
 }
 
@@ -268,29 +288,149 @@ async fn posts_need_post_and_a_same_origin_request() {
     let (catalog, ready, _) = seeded();
     let service = service(catalog);
     assert_eq!(get(&service, "/api/ui/intake/pause", &[]).await.0, 405);
-    let foreign = req(
+    let foreign = keyed(req(
         "POST",
         "/api/ui/intake/pause",
         &[],
         Some("http://evil.example"),
-    );
+    ));
     assert_eq!(call(&service, foreign).await.0, 403);
-    let same = req(
+    let same = keyed(req(
         "POST",
         "/api/ui/intake/pause",
         &[],
         Some("http://nzbvfs.local:8080"),
-    );
+    ));
     assert_eq!(call(&service, same).await.0, 200);
 
     let path = format!("/api/ui/library/{ready}/recheck");
-    let (status, body) = call(&service, req("POST", &path, &[], None)).await;
+    let (status, body) = call(&service, keyed(req("POST", &path, &[], None))).await;
     assert_eq!((status, body), (200, json!({"queued": true})));
     let (status, _) = call(
         &service,
-        req("POST", "/api/ui/library/999/recheck", &[], None),
+        keyed(req("POST", "/api/ui/library/999/recheck", &[], None)),
     )
     .await;
     assert_eq!(status, 404);
     assert_eq!(get(&service, "/api/ui/nope", &[]).await.0, 404);
+}
+
+async fn raw(service: &SabService<NoArticles>, request: Request) -> Response {
+    Handler::handle(service, request).await
+}
+
+fn cookie_of(response: &Response) -> String {
+    let (_, value) = response
+        .headers
+        .iter()
+        .find(|(name, _)| name == "Set-Cookie")
+        .expect("Set-Cookie");
+    assert!(value.contains("HttpOnly") && value.contains("SameSite=Strict"));
+    value.split(';').next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn unauthenticated_post_is_401_and_changes_nothing() {
+    let service = service(seeded().0);
+    for path in [
+        "/api/ui/intake/pause",
+        "/api/ui/intake/resume",
+        "/api/ui/library/1/recheck",
+    ] {
+        assert_eq!(
+            call(&service, req("POST", path, &[], None)).await.0,
+            401,
+            "{path}"
+        );
+    }
+    let wrong = with(
+        req("POST", "/api/ui/intake/pause", &[], None),
+        "x-api-key",
+        "nope",
+    );
+    assert_eq!(call(&service, wrong).await.0, 401);
+    let (_, status) = get(&service, "/api/ui/status", &[]).await;
+    assert_eq!(status["intake"]["state"], "running");
+}
+
+#[tokio::test]
+async fn header_key_works_without_an_origin() {
+    let service = service(seeded().0);
+    let (status, body) = call(
+        &service,
+        keyed(req("POST", "/api/ui/intake/pause", &[], None)),
+    )
+    .await;
+    assert_eq!((status, body["state"].as_str()), (200, Some("paused")));
+}
+
+#[tokio::test]
+async fn cookie_flow_works_and_never_returns_the_key() {
+    let service = service(seeded().0);
+    let login = raw(
+        &service,
+        keyed(req(
+            "POST",
+            "/api/ui/session",
+            &[],
+            Some("http://nzbvfs.local:8080"),
+        )),
+    )
+    .await;
+    assert_eq!(login.status, 200);
+    assert!(!String::from_utf8_lossy(&login.body).contains(KEY));
+    let cookie = cookie_of(&login);
+    assert!(!cookie.contains(KEY));
+    let wrong = req("POST", "/api/ui/session", &[], None);
+    assert_eq!(call(&service, wrong).await.0, 401);
+
+    let post = with(
+        req(
+            "POST",
+            "/api/ui/intake/pause",
+            &[],
+            Some("http://nzbvfs.local:8080"),
+        ),
+        "cookie",
+        &cookie,
+    );
+    let resp = raw(&service, post).await;
+    assert_eq!(resp.status, 200);
+    assert!(!String::from_utf8_lossy(&resp.body).contains(KEY));
+    // A Referer on our host also satisfies the check.
+    let by_referer = with(
+        with(
+            req("POST", "/api/ui/intake/resume", &[], None),
+            "referer",
+            "http://nzbvfs.local:8080/gui",
+        ),
+        "cookie",
+        &cookie,
+    );
+    assert_eq!(raw(&service, by_referer).await.status, 200);
+}
+
+#[tokio::test]
+async fn cookie_post_without_origin_or_referer_is_403() {
+    let service = service(seeded().0);
+    let login = raw(&service, keyed(req("POST", "/api/ui/session", &[], None))).await;
+    let cookie = cookie_of(&login);
+    let post = with(
+        req("POST", "/api/ui/intake/pause", &[], None),
+        "cookie",
+        &cookie,
+    );
+    assert_eq!(raw(&service, post).await.status, 403);
+    let (_, status) = get(&service, "/api/ui/status", &[]).await;
+    assert_eq!(status["intake"]["state"], "running");
+}
+
+#[tokio::test]
+async fn gets_need_no_key_and_never_contain_it() {
+    let service = service(seeded().0);
+    for path in ["status", "streams", "queue", "library", "attention"] {
+        let response = raw(&service, req("GET", &format!("/api/ui/{path}"), &[], None)).await;
+        assert_eq!(response.status, 200, "{path}");
+        assert!(!String::from_utf8_lossy(&response.body).contains(KEY));
+    }
 }

@@ -2259,7 +2259,7 @@ fn wants_xml(request: &Request) -> bool {
     }
 }
 
-fn constant_eq(left: &str, right: &str) -> bool {
+pub(super) fn constant_eq(left: &str, right: &str) -> bool {
     let left = left.as_bytes();
     let right = right.as_bytes();
     if left.len() != right.len() {
