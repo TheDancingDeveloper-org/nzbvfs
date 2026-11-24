@@ -4,7 +4,7 @@ Written 2026-11-23 against `main` at `bfcb04c`. It describes what the code does
 now; paths are relative to the repository root. The measurements behind the
 choices are in [findings.md](findings.md), and how to run it is in
 [operations.md](operations.md). It supersedes the architecture section of
-`docs/handover/2026-11-23/` where they overlap.
+`docs/internal/handover/2026-11-23/` where they overlap.
 
 ## 1. What it is
 
@@ -470,8 +470,8 @@ stateDiagram-v2
 
 ## 10. Deployment shape
 
-Node B runs the nzbvfs container (FUSE at `/mnt/4tnvme/nzbvfs/mnt`, SAB API on
-`:8085`) from the ops repo `personal/nzbvfs`. k3s runs `sonarr-nzb`, the proxy and
+Node B runs the nzbvfs container (FUSE at `<mount>`, SAB API on
+`:8085`) from the deployment repository. k3s runs `sonarr-nzb`, the proxy and
 exporters. Plex runs in Docker on Node B with a test library over the mount.
 Prometheus, Loki and Grafana observe every layer. The direction of travel is
 HTTP/WebDAV plus rclone (`docs/design/http-serving.md`), so the app need not own

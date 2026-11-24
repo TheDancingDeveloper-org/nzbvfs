@@ -1,0 +1,46 @@
+THIRD-PARTY NOTICES
+
+nzbvfs is licensed GPL-3.0-only (see LICENSE). It links the third-party
+components below. Each remains under its own licence; the full text is in the
+crate's published source. Versions are those in Cargo.lock. Regenerate the
+list with `cargo deny list` when dependencies change.
+
+1. MPL-2.0 (Mozilla Public License 2.0)
+   The MPL-2.0 files are used unmodified, as unmodified crates.io releases.
+   Their source is available at https://crates.io and from the project
+   repositories. Licence text: https://www.mozilla.org/MPL/2.0/
+
+   - symphonia, symphonia-bundle-flac, symphonia-bundle-mp3,
+     symphonia-codec-aac, symphonia-codec-vorbis, symphonia-common,
+     symphonia-core, symphonia-metadata (0.6.1)
+   - htmlescape 0.3.1 (Apache-2.0 / MIT / MPL-2.0; used under MIT)
+   - termina 0.3.3 (MIT OR MPL-2.0; used under MIT)
+
+2. bzip2-1.0.6
+   - libbz2-rs-sys 0.2.7. A Rust port of bzip2. Copyright (C) 1996-2010
+     Julian R Seward. All rights reserved. Redistribution is permitted under
+     the bzip2-1.0.6 licence: the origin must not be misrepresented, altered
+     versions must be plainly marked as such, the author's name must not be
+     used to endorse derived products, and this notice must be retained.
+
+3. zlib-acknowledgement
+   - fastdivide 0.4.2 (zlib-acknowledgement OR MIT; used under MIT). The
+     zlib-acknowledgement licence is the zlib licence with a request, not a
+     requirement, to acknowledge the use of the software in a product's
+     documentation.
+
+4. WTFPL (Do What The Fuck You Want To Public License, version 2)
+   - terminfo 0.9.0. Licence text: http://www.wtfpl.net/about/
+
+5. Vendored source: vendor/tiny_http
+   - tiny_http 0.12.0, Copyright (c) 2014-2019 The tiny-http contributors.
+     Licensed MIT OR Apache-2.0. The licence texts are vendor/tiny_http/LICENSE-MIT
+     and vendor/tiny_http/LICENSE-APACHE. Local changes are described in
+     vendor/tiny_http/ATLAS-PATCH.md; upstream checksums are in
+     vendor/tiny_http/UPSTREAM-SHA256.json.
+
+6. Other permissive licences
+   Dependencies under MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib,
+   Unicode-3.0, BSL-1.0, CC0-1.0, Unlicense, 0BSD and CDLA-Permissive-2.0
+   (for example webpki-roots) are used under those licences. The copyright
+   notices of each are in the crate sources.
