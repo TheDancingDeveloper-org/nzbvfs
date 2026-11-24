@@ -138,6 +138,8 @@ struct OpenHandle<S: ByteSource> {
     fingerprint: u64,
     /// Viewer-experience bookkeeping of this stream (WI-4514).
     stream: Arc<Mutex<StreamTracker>>,
+    /// The status API's registry id, set by `open_inner`.
+    stream_id: u64,
 }
 
 /// Whether a read ended because an article is gone from every server. Such a
@@ -552,6 +554,7 @@ impl<S: ByteSource> Inner<S> {
                 viewer::global(),
                 Instant::now(),
             ))),
+            stream_id: 0,
         };
         Ok(handle)
     }
@@ -656,8 +659,8 @@ impl<S: ByteSource + 'static> Inner<S> {
         reply.ok();
     }
 
-    pub(crate) fn open(&self, ino: u64, flags: i32, reply: ReplyOpen) {
-        match self.open_inner(ino, flags) {
+    pub(crate) fn open(&self, ino: u64, flags: i32, client: (u32, u32), reply: ReplyOpen) {
+        match self.open_inner(ino, flags, client) {
             Ok((fh, open_flags)) => reply.opened(fh, open_flags),
             Err(errno) => reply.error(errno),
         }
@@ -665,7 +668,7 @@ impl<S: ByteSource + 'static> Inner<S> {
 
     /// What `open` replies with: the handle and the `FOPEN_*` flags. Split from
     /// `open` so tests can check the flags without a FUSE reply.
-    fn open_inner(&self, ino: u64, flags: i32) -> Result<(u64, u32), i32> {
+    fn open_inner(&self, ino: u64, flags: i32, client: (u32, u32)) -> Result<(u64, u32), i32> {
         let path = self.path_of(ino).ok_or(libc::ENOENT)?;
         let is_scratch = {
             let mut scratch = self.scratch();
@@ -688,7 +691,17 @@ impl<S: ByteSource + 'static> Inner<S> {
         if flags & libc::O_ACCMODE != libc::O_RDONLY {
             return Err(libc::EROFS);
         }
-        let handle = self.open_member(&path)?;
+        let mut handle = self.open_member(&path)?;
+        handle.stream_id = viewer::streams().register(
+            viewer::StreamMeta {
+                title: handle.release_name.clone(),
+                path: path.clone(),
+                pid: client.0,
+                uid: client.1,
+                started_at: unix_now(),
+            },
+            &handle.stream,
+        );
         let open_flags = lock(&self.keep_cache).flags(&path, handle.fingerprint);
         let fh = self.alloc_fh();
         self.handles().insert(fh, Handle::Member(handle));
@@ -822,6 +835,7 @@ impl<S: ByteSource + 'static> Inner<S> {
         let closed = self.handles().remove(&fh);
         if let Some(Handle::Member(closed)) = closed {
             lock(&closed.stream).close(viewer::global(), Instant::now());
+            viewer::streams().unregister(closed.stream_id);
             // Members of one release can share volumes, so the release's
             // readahead stops only once no open handle reads any of it.
             let still_read = self.handles().values().any(|handle| {
@@ -1185,8 +1199,9 @@ impl<S: ByteSource + 'static> Filesystem for FuseFs<S> {
         self.spawn(move |inner| inner.readdir(ino, fh, offset, reply));
     }
 
-    fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        self.spawn(move |inner| inner.open(ino, flags, reply));
+    fn open(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+        let client = (req.pid(), req.uid());
+        self.spawn(move |inner| inner.open(ino, flags, client, reply));
     }
 
     fn read(
@@ -1619,18 +1634,18 @@ mod tests {
         let ino = inner.ino_of(path);
         let keep = fuser::consts::FOPEN_KEEP_CACHE;
 
-        let (_, flags) = inner.open_inner(ino, libc::O_RDONLY).unwrap();
+        let (_, flags) = inner.open_inner(ino, libc::O_RDONLY, (0, 0)).unwrap();
         assert_eq!(flags & keep, keep, "first open sets KEEP_CACHE");
-        let (_, flags) = inner.open_inner(ino, libc::O_RDONLY).unwrap();
+        let (_, flags) = inner.open_inner(ino, libc::O_RDONLY, (0, 0)).unwrap();
         assert_eq!(flags & keep, keep, "re-open of an unchanged row keeps it");
 
         // Replace the row the way a re-grab does: same path and size, new mtime.
         // (SQLite may reuse the rowid, so the id alone cannot be relied on.)
         catalog.unlink(path).unwrap();
         ready_member(&catalog, path, 100, 1_700_000_002);
-        let (_, flags) = inner.open_inner(ino, libc::O_RDONLY).unwrap();
+        let (_, flags) = inner.open_inner(ino, libc::O_RDONLY, (0, 0)).unwrap();
         assert_eq!(flags & keep, 0, "first open after a replace drops it");
-        let (_, flags) = inner.open_inner(ino, libc::O_RDONLY).unwrap();
+        let (_, flags) = inner.open_inner(ino, libc::O_RDONLY, (0, 0)).unwrap();
         assert_eq!(flags & keep, keep, "and the next open keeps it again");
     }
 

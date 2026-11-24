@@ -448,6 +448,12 @@ impl<S: ByteSource> Engine<S> {
         self.recheck.forget(release_id);
     }
 
+    /// Queue `release_id` for a full re-check (status API). False when it is
+    /// already queued or being re-checked.
+    pub fn request_recheck(&self, release_id: &str) -> bool {
+        self.recheck.request(release_id)
+    }
+
     /// Releases the suspect queue still tracks (queued or being re-checked).
     pub fn recheck_tracked(&self) -> usize {
         self.recheck.tracked()
