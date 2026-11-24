@@ -35,8 +35,17 @@
         ok.className = "good";
         ok.textContent = "Saved. Changes take effect on restart.";
       }
-      window.htmx.trigger(document.body, "refresh");
+      if (config.path.indexOf("/api/ui/setup/") !== 0) {
+        window.htmx.trigger(document.body, "refresh");
+      }
     }
+  });
+  document.body.addEventListener("click", function (event) {
+    var button = event.target.closest ? event.target.closest("[data-copy]") : null;
+    if (!button) { return; }
+    var field = button.parentNode.querySelector("input");
+    if (field) { field.select(); }
+    if (navigator.clipboard) { navigator.clipboard.writeText(button.getAttribute("data-copy")); }
   });
   var cancel = document.getElementById("keycancel");
   if (cancel) { cancel.addEventListener("click", close); }

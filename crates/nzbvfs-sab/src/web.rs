@@ -15,7 +15,8 @@ const STYLE: &[u8] = include_bytes!("../ui/style.css");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-const PAGES: [(&str, &str); 6] = [
+const PAGES: [(&str, &str); 7] = [
+    ("setup", "Setup"),
     ("queue", "Queue and history"),
     ("attention", "Attention"),
     ("streams", "Streams"),
@@ -324,7 +325,7 @@ impl<S: ByteSource + 'static> SabService<S> {
             add("offset", offset.to_string());
         }
         // The settings form is not polled: a refresh would drop what is being typed.
-        let trigger = if page == "settings" {
+        let trigger = if matches!(page, "settings" | "setup") {
             "load, refresh from:body".to_string()
         } else {
             format!(
@@ -362,6 +363,8 @@ impl<S: ByteSource + 'static> SabService<S> {
             "library" => self.library_panel(request),
             "providers" => self.providers_panel().await,
             "settings" => self.settings_panel(),
+            "setup" => self.setup_panel(),
+            "setupcheck" => self.setup_check_panel().await,
             _ => return Response::json(404, &json!({"error": "not found"})),
         };
         html(200, fragment)
@@ -685,6 +688,153 @@ A value set by environment variable or config file wins and is locked.</p>",
                 &extra
             ),
         )
+    }
+
+    /// The Setup page: provider test, the SAB URL and key for Sonarr (shown
+    /// only after key auth), and the live connection check. Static: the key
+    /// is never in this fragment, and a re-render would drop what was revealed.
+    fn setup_panel(&self) -> String {
+        let resolver = self.resolver_for_web();
+        let stored = self.inner.catalog.settings_all().unwrap_or_default();
+        let show = |key: &str| -> String {
+            let Some(def) = crate::settings::find(key) else {
+                return String::new();
+            };
+            let value = resolver.effective(def, &stored).1;
+            match (def.secret, value) {
+                (true, Some(_)) => "set".into(),
+                (true, None) => "not set".into(),
+                (false, Some(v)) => v,
+                (false, None) => "not set".into(),
+            }
+        };
+        let rows: String = [
+            "provider.host",
+            "provider.port",
+            "provider.username",
+            "provider.password",
+            "provider.ssl",
+        ]
+        .iter()
+        .filter_map(|key| crate::settings::find(key))
+        .map(|def| {
+            format!(
+                "<tr><td>{}</td><td>{}</td></tr>",
+                esc(def.label),
+                esc(&show(def.key))
+            )
+        })
+        .collect();
+        format!(
+            "<h2>1. Usenet provider</h2>\
+<p class=\"dim\">Enter the provider on the <a href=\"/ui/settings\">Settings</a> page, then test it here. \
+The test connects and signs in; it needs the API key.</p>\
+<table><tbody>{rows}</tbody></table>\
+<p><button hx-post=\"/api/ui/setup/provider-test\" hx-target=\"#provider-result\" hx-swap=\"innerHTML\" hx-disabled-elt=\"this\">Test provider</button></p>\
+<div id=\"provider-result\"></div>\
+<h2>2. Sonarr and Radarr</h2>\
+<p class=\"dim\">Add nzbvfs as a SABnzbd download client. Showing the key needs the API key itself.</p>\
+<p><button hx-post=\"/api/ui/setup/reveal\" hx-target=\"#sab-reveal\" hx-swap=\"innerHTML\">Show SAB URL and API key</button></p>\
+<div id=\"sab-reveal\"></div>\
+<h2>3. Checks</h2>\
+<div id=\"setupcheck\" hx-get=\"/ui/p/setupcheck\" hx-trigger=\"load, every 5s\" hx-swap=\"innerHTML\"></div>"
+        )
+    }
+
+    fn resolver_for_web(&self) -> crate::settings::SettingsResolver {
+        self.inner
+            .settings
+            .get()
+            .cloned()
+            .unwrap_or_else(|| crate::settings::SettingsResolver::new(Value::Null))
+    }
+
+    async fn setup_check_panel(&self) -> String {
+        let check = body_json(&self.ui_setup_check().await);
+        let mount = &check["mount"];
+        let mounted = mount["state"] == "mounted";
+        let provider = &check["provider"];
+        let provider_line = if provider["tested_at"].is_null() {
+            if provider["configured"] == true {
+                tag("warn", "not tested yet")
+            } else {
+                tag("warn", "provider not set")
+            }
+        } else if provider["ok"] == true {
+            format!(
+                "{} {}",
+                tag("good", "tested"),
+                esc(&when(provider["tested_at"].as_i64().unwrap_or(0)))
+            )
+        } else {
+            format!(
+                "{} {}",
+                tag("bad", "test failed"),
+                esc(&text(&provider["message"]))
+            )
+        };
+        let arr = &check["arr"];
+        let arr_line = if arr["connected"] == true {
+            format!(
+                "{} {} {}",
+                tag("good", "connected"),
+                esc(&text(&arr["client"])),
+                esc(&when(arr["last_seen"].as_i64().unwrap_or(0)))
+            )
+        } else {
+            tag("warn", "waiting for Sonarr or Radarr")
+        };
+        format!(
+            "<table><tbody>\
+<tr><td>Provider</td><td>{provider_line}</td></tr>\
+<tr><td>Mount</td><td>{} <code>{}</code></td></tr>\
+<tr><td>Sonarr / Radarr</td><td>{arr_line}</td></tr></tbody></table>",
+            if mounted {
+                tag("good", "mounted")
+            } else {
+                tag("bad", "not mounted")
+            },
+            esc(&text(&mount["path"])),
+        )
+    }
+
+    pub(super) fn provider_test_html(&self, ok: bool, message: &str) -> Response {
+        html(
+            200,
+            format!(
+                "{} {}",
+                if ok {
+                    tag("good", "ok")
+                } else {
+                    tag("bad", "failed")
+                },
+                esc(message)
+            ),
+        )
+    }
+
+    pub(super) fn reveal_html(&self, url: &str, key: &str) -> Response {
+        let field = |label: &str, value: &str| {
+            format!(
+                "<tr><td>{}</td><td><input readonly value=\"{v}\" size=\"44\" autocomplete=\"off\"> \
+<button type=\"button\" data-copy=\"{v}\">Copy</button></td></tr>",
+                esc(label),
+                v = esc(value)
+            )
+        };
+        let mut response = html(
+            200,
+            format!(
+                "<table><tbody>{}{}</tbody></table>\
+<p class=\"dim\">In Sonarr or Radarr: Settings, Download Clients, add SABnzbd, paste the host and port from the URL and the key.</p>",
+                field("URL", url),
+                field("API key", key)
+            ),
+        );
+        response
+            .headers
+            .push(("Cache-Control".into(), "no-store".into()));
+        response
     }
 
     async fn providers_panel(&self) -> String {
