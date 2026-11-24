@@ -16,12 +16,25 @@
       document.getElementById("keyinput").focus();
     } else if (xhr.status === 403) {
       window.alert("Refused: the request was not same-origin.");
+    } else {
+      var flash = document.getElementById("flash");
+      if (flash) {
+        var text = "Request failed.";
+        try { text = JSON.parse(xhr.responseText).error || text; } catch (e) {}
+        flash.className = "bad";
+        flash.textContent = text;
+      }
     }
   });
   document.body.addEventListener("htmx:afterRequest", function (event) {
     var config = event.detail.requestConfig;
     if (event.detail.successful && config && config.verb === "post" &&
         config.path.indexOf("/api/ui/") === 0 && config.path !== "/api/ui/session") {
+      var ok = document.getElementById("flash");
+      if (ok && config.path === "/api/ui/settings") {
+        ok.className = "good";
+        ok.textContent = "Saved. Changes take effect on restart.";
+      }
       window.htmx.trigger(document.body, "refresh");
     }
   });

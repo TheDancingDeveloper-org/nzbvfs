@@ -15,11 +15,12 @@ const STYLE: &[u8] = include_bytes!("../ui/style.css");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-const PAGES: [(&str, &str); 4] = [
+const PAGES: [(&str, &str); 5] = [
     ("queue", "Queue and history"),
     ("streams", "Streams"),
     ("library", "Library"),
     ("providers", "Providers"),
+    ("settings", "Settings"),
 ];
 
 /// HTML-escape untrusted text for element content and quoted attributes.
@@ -258,7 +259,15 @@ impl<S: ByteSource + 'static> SabService<S> {
         if matches!(page, "queue" | "library") {
             add("offset", offset.to_string());
         }
-        let every = if page == "providers" { 5 } else { 3 };
+        // The settings form is not polled: a refresh would drop what is being typed.
+        let trigger = if page == "settings" {
+            "load, refresh from:body".to_string()
+        } else {
+            format!(
+                "load, every {}s, refresh from:body",
+                if page == "providers" { 5 } else { 3 }
+            )
+        };
         let body = format!(
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
@@ -268,8 +277,8 @@ impl<S: ByteSource + 'static> SabService<S> {
 <div class=\"layout\"><nav class=\"side\"><div class=\"brand\">nzbvfs</div>{nav}</nav>\
 <main><h1>{title}</h1>\
 <div id=\"strip\" hx-get=\"/ui/p/strip\" hx-trigger=\"load, every 3s, refresh from:body\" hx-swap=\"innerHTML\"></div>\
-<div id=\"panel\" hx-get=\"/ui/p/{page}{query}\" hx-trigger=\"load, every {every}s, refresh from:body\" hx-swap=\"innerHTML\"></div>\
-</main></div>\
+<div id=\"panel\" hx-get=\"/ui/p/{page}{query}\" hx-trigger=\"{trigger}\" hx-swap=\"innerHTML\"></div>\
+<div id=\"flash\"></div></main></div>\
 <div id=\"keybox\"><form id=\"keyform\"><label for=\"keyinput\">API key</label>\
 <input id=\"keyinput\" type=\"password\" autocomplete=\"off\" required>\
 <div id=\"keymsg\"></div><button type=\"submit\">Unlock actions</button> \
@@ -287,9 +296,74 @@ impl<S: ByteSource + 'static> SabService<S> {
             "streams" => self.streams_panel(),
             "library" => self.library_panel(request),
             "providers" => self.providers_panel().await,
+            "settings" => self.settings_panel(),
             _ => return Response::json(404, &json!({"error": "not found"})),
         };
         html(200, fragment)
+    }
+
+    /// The Settings form: grouped, one row per key with its source. Locked
+    /// keys are read-only; secrets show only "set" or "not set".
+    fn settings_panel(&self) -> String {
+        let list = self.settings_list();
+        let mut out = String::from(
+            "<form hx-post=\"/api/ui/settings\" hx-swap=\"none\" hx-disabled-elt=\"find button\">\
+<p class=\"dim\">Changes are stored in the database and take effect on restart. \
+A value set by environment variable or config file wins and is locked.</p>",
+        );
+        for group in crate::settings::GROUPS {
+            let mut rows = String::new();
+            for item in list.iter().filter(|i| i["group"] == group) {
+                let key = text(&item["key"]);
+                let locked = item["locked"] == true;
+                let secret = item["secret"] == true;
+                let source = text(&item["source"]);
+                let value = if secret {
+                    String::new()
+                } else {
+                    text(&item["value"])
+                };
+                let shown = if secret {
+                    if item["set"] == true {
+                        "set".to_string()
+                    } else {
+                        "not set".to_string()
+                    }
+                } else {
+                    value.clone()
+                };
+                let input = if locked {
+                    format!("<span class=\"locked\">{}</span>", esc(&shown))
+                } else {
+                    format!(
+                        "<input name=\"{k}\" type=\"{t}\" value=\"{v}\" placeholder=\"{p}\" autocomplete=\"off\">",
+                        k = esc(&key),
+                        t = if secret { "password" } else { "text" },
+                        v = esc(&value),
+                        p = if secret {
+                            esc(&format!("{shown} (leave blank to keep)"))
+                        } else {
+                            String::new()
+                        },
+                    )
+                };
+                let state = if locked {
+                    tag("warn", &format!("locked: {source}"))
+                } else {
+                    tag("info", &source)
+                };
+                rows.push_str(&format!(
+                    "<tr><td>{}</td><td>{input}</td><td>{state}</td></tr>",
+                    esc(&text(&item["label"]))
+                ));
+            }
+            out.push_str(&format!(
+                "<h2>{}</h2><table><thead><tr><th>Setting</th><th>Value</th><th>Source</th></tr></thead><tbody>{rows}</tbody></table>",
+                esc(group)
+            ));
+        }
+        out.push_str("<p><button type=\"submit\">Save</button></p></form>");
+        out
     }
 
     async fn strip(&self) -> String {

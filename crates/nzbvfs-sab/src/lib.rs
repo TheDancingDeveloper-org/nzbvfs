@@ -18,6 +18,7 @@
 mod api;
 mod http;
 mod multipart;
+pub mod settings;
 mod xml;
 
 pub use api::{
@@ -25,3 +26,4 @@ pub use api::{
     set_repair_budget_window_ms, web::esc,
 };
 pub use http::{Handler, Request, Response};
+pub use settings::SettingsResolver;

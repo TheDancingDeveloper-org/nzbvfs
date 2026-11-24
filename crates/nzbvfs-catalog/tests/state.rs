@@ -329,3 +329,21 @@ fn season_pack_members_keep_the_release_name() {
         assert_eq!(member.release(), "Show.S01.Pack", "{path}");
     }
 }
+
+#[test]
+fn settings_round_trip_and_reset() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    assert!(catalog.settings_all().unwrap().is_empty());
+    catalog.setting_set("a", "1").unwrap();
+    catalog.setting_set("a", "2").unwrap();
+    catalog.setting_set("b", "x").unwrap();
+    assert_eq!(
+        catalog.settings_all().unwrap(),
+        vec![("a".into(), "2".into()), ("b".into(), "x".into())]
+    );
+    catalog.setting_delete("a").unwrap();
+    assert_eq!(
+        catalog.settings_all().unwrap(),
+        vec![("b".into(), "x".into())]
+    );
+}
