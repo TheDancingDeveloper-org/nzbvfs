@@ -503,7 +503,7 @@ impl<S: ByteSource + 'static> SabService<S> {
     }
 
     /// Unplayable or damaged titles, repairs in progress, and jobs stuck.
-    fn attention(&self) -> Vec<Value> {
+    pub(super) fn attention(&self) -> Vec<Value> {
         let mut list = Vec::new();
         for state in ["unplayable", "unrecoverable", "suspect", "degraded"] {
             let Ok((rows, _)) = self.inner.catalog.library_page(Some(state), 200, 0) else {
@@ -528,6 +528,15 @@ impl<S: ByteSource + 'static> SabService<S> {
                     "title": self.release_of(&rows[0]).0,
                     "detail": null,
                     "since": null,
+                    "link": format!("/queue?id={nzo_id}"),
+                }));
+            }
+            if rows.iter().all(|row| row.state == State::Failed) {
+                list.push(json!({
+                    "kind": "failed",
+                    "title": self.release_of(&rows[0]).0,
+                    "detail": rows.iter().find_map(|row| row.error.clone()),
+                    "since": rows.iter().map(|row| row.mtime).max(),
                     "link": format!("/queue?id={nzo_id}"),
                 }));
             }

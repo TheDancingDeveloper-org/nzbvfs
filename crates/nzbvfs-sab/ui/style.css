@@ -53,3 +53,8 @@ td input{width:100%;min-width:10em;padding:4px 6px;background:#181818;color:var(
 #flash{margin-top:8px;min-height:1.4em}
 #flash.bad{color:var(--bad)}
 #flash.good{color:var(--good)}
+a.chip{color:var(--text);text-decoration:none}
+a.chip:hover{border-color:var(--accent)}
+.legend{margin:0 0 10px;color:var(--dim)}
+.legend dt{float:left;clear:left;min-width:110px;color:var(--text)}
+.legend dd{margin:0 0 4px 120px}
