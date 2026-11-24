@@ -44,3 +44,5 @@ list with `cargo deny list` when dependencies change.
    Unicode-3.0, BSL-1.0, CC0-1.0, Unlicense, 0BSD and CDLA-Permissive-2.0
    (for example webpki-roots) are used under those licences. The copyright
    notices of each are in the crate sources.
+
+htmx 2.0.4 (crates/nzbvfs-sab/ui/htmx.min.js), 0BSD, (c) Big Sky Software. Embedded in the web UI.
