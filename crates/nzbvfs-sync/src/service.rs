@@ -3,25 +3,31 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use nzbvfs_arr::{Instance, Side, SonarrV3};
 use nzbvfs_catalog::{Catalog, CatalogError};
 
 use crate::config::{SyncConfig, SyncSettings};
+use crate::diskswap::{SwapCycle, SwapSettings};
+use crate::health::CatalogHealth;
 use crate::metrics::Metrics;
 use crate::syncer::{PairSyncer, spawn_dry_run};
 
 #[derive(Debug)]
 pub enum StartError {
     Catalog(CatalogError),
+    /// Swap to disk is on but a setting it needs is missing.
+    Config(String),
 }
 
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StartError::Catalog(e) => write!(f, "sync state: {e}"),
+            StartError::Config(m) => write!(f, "sync configuration: {m}"),
         }
     }
 }
@@ -30,6 +36,8 @@ impl std::error::Error for StartError {}
 pub struct SyncHandle {
     pub stop: Arc<AtomicBool>,
     pub thread: JoinHandle<()>,
+    /// The swap-to-disk task, only when the ladder allows it.
+    pub swap_thread: Option<JoinHandle<()>>,
 }
 
 /// `Ok(None)` when the master flag is off. When on, creates the sync tables
@@ -43,19 +51,97 @@ pub fn start(
         return Ok(None);
     };
     catalog.enable_sync_schema().map_err(StartError::Catalog)?;
-    if settings.ladder.apply && !settings.writes_enabled() {
+    if settings.ladder.apply && !settings.writes_enabled() && !settings.swap_to_disk_active() {
         log::warn!(
             "sync ladder level {} requested; this build is dry-run only and writes nothing",
             settings.ladder.level()
         );
     }
     let stop = Arc::new(AtomicBool::new(false));
+    let swap_cycle = if settings.swap_to_disk_active() {
+        Some(swap_cycle(
+            settings,
+            catalog,
+            metrics.clone(),
+            stop.clone(),
+        )?)
+    } else {
+        None
+    };
     let thread = spawn_dry_run(
         pair_syncer(settings, metrics),
         settings.interval,
         stop.clone(),
     );
-    Ok(Some(SyncHandle { stop, thread }))
+    let swap_thread = swap_cycle.map(|c| spawn_swap(c, settings.interval, stop.clone()));
+    Ok(Some(SyncHandle {
+        stop,
+        thread,
+        swap_thread,
+    }))
+}
+
+/// The swap task. Its disk client opens the write gate only because
+/// [`SyncSettings::swap_to_disk_active`] is true: the ladder is at "allow disk
+/// writes" and the swap-to-disk step is on.
+fn swap_cycle(
+    s: &SyncSettings,
+    catalog: &Catalog,
+    metrics: Arc<Metrics>,
+    stop: Arc<AtomicBool>,
+) -> Result<SwapCycle, StartError> {
+    let mount = s.mount_path.clone().ok_or_else(|| {
+        StartError::Config("NZBVFS_SYNC_MOUNT_PATH is required with swap to disk".into())
+    })?;
+    let disk = Instance::new("sonarr-disk", &s.disk.base_url, &s.disk.api_key, Side::Disk);
+    let nzb = Instance::new("sonarr-nzb", &s.nzb.base_url, &s.nzb.api_key, Side::Nzb);
+    Ok(SwapCycle {
+        disk: Box::new(SonarrV3::new(disk).with_allow_writes(true)),
+        nzb: Box::new(SonarrV3::new(nzb)),
+        health: Box::new(CatalogHealth::new(catalog.clone(), mount)),
+        catalog: catalog.clone(),
+        metrics,
+        settings: SwapSettings {
+            apply: true,
+            allow_disk_writes: true,
+            max_swaps_per_day: s.max_swaps_per_day,
+            disk_root_folder: s.disk_root_folder.clone(),
+            disk_quality_profile_id: s.disk_quality_profile_id,
+            fallback_failures: s.fallback_failures,
+            fallback_no_release_hours: s.fallback_no_release_hours,
+        },
+        // Stopping the task is the flag going off: every step checks it.
+        enabled: Box::new(move || !stop.load(Ordering::Relaxed)),
+        now: Box::new(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64)
+        }),
+    })
+}
+
+fn spawn_swap(cycle: SwapCycle, interval: Duration, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match cycle.run_cycle() {
+                Ok(r) => log::info!(
+                    "sync swap cycle started={} swapped={} healed={} failed_back={} tripped={}",
+                    r.started,
+                    r.swapped,
+                    r.healed,
+                    r.failed_back,
+                    r.tripped
+                ),
+                Err(e) => log::warn!("sync swap cycle failed: {e}"),
+            }
+            let mut waited = Duration::ZERO;
+            while waited < interval && !stop.load(Ordering::Relaxed) {
+                let step = Duration::from_millis(250).min(interval - waited);
+                std::thread::sleep(step);
+                waited += step;
+            }
+        }
+    })
 }
 
 fn pair_syncer(s: &SyncSettings, metrics: Arc<Metrics>) -> PairSyncer {
