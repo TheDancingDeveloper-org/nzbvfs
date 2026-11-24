@@ -1078,37 +1078,11 @@ mod tests {
         let e = super::validate_startup_paths(None, Some(Path::new("/")), None)
             .unwrap_err()
             .to_string();
-        assert!(e.contains("mount.complete_dir"), "{e}");
+        assert!(e.contains("mount.complete_dir") && !e.contains('/'), "{e}");
         let e = super::validate_startup_paths(None, None, Some("hostsecret"))
             .unwrap_err()
             .to_string();
         assert!(e.contains("sab.listen") && !e.contains("hostsecret"), "{e}");
-    }
-
-    #[test]
-    fn startup_paths_reject_bad_values_naming_the_key_not_the_value() {
-        use std::path::Path;
-        assert!(
-            super::validate_startup_paths(
-                Some(Path::new("/mnt/nzbvfs")),
-                Some(Path::new("/mnt/nzbvfs/complete")),
-                Some("0.0.0.0:8080")
-            )
-            .is_ok()
-        );
-        assert!(super::validate_startup_paths(None, Some(Path::new("complete")), None).is_ok());
-        let e = super::validate_startup_paths(Some(Path::new("rel-secret")), None, None)
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("mount.path") && !e.contains("rel-secret"), "{e}");
-        let e = super::validate_startup_paths(None, Some(Path::new("/")), None)
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("mount.complete_dir"), "{e}");
-        let e = super::validate_startup_paths(None, None, Some("bogus-host"))
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("sab.listen") && !e.contains("bogus-host"), "{e}");
     }
 
     use super::parse_flag;
