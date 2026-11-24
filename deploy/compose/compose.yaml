@@ -1,0 +1,212 @@
+# nzbvfs reference stack.
+#
+#   docker compose --env-file .env up -d                      streaming mode
+#   docker compose --env-file .env --profile radarr up -d     ... plus Radarr
+#   docker compose --env-file .env --profile nzb-arr up -d    ... plus the nzb arr
+#                                                             instances (existing-library mode)
+#
+# Copy .env.example to .env and fill in the placeholders first. Every setting
+# the stack needs is in that file; no GUI step is required.
+#
+# Direct provider mode: nzbvfs talks to your Usenet provider itself
+# (NZBVFS_USENET_SERVERS). There is no NNTP proxy in this stack.
+
+name: nzbvfs
+
+x-arr-common: &arr-common
+  restart: unless-stopped
+  environment: &arr-env
+    PUID: ${PUID:-1000}
+    PGID: ${PGID:-1000}
+    TZ: ${TZ:-UTC}
+  depends_on:
+    nzbvfs:
+      condition: service_healthy
+
+# Arrs must see the FUSE mount at the same path nzbvfs reports, and must
+# receive the mounts nzbvfs makes after they started (rslave).
+x-mount: &arr-mount
+  type: bind
+  source: ${NZBVFS_HOST_DIR:-./data}/mnt
+  target: /mnt/nzbvfs
+  bind:
+    propagation: rslave
+
+x-wire: &wire
+  image: ${NZBVFS_IMAGE:-ghcr.io/thedancingdeveloper-org/nzbvfs:main}
+  entrypoint: ["/bin/sh", "/wire-arr.sh"]
+  restart: "no"
+  user: "0:0"
+  volumes:
+    - ./wire-arr.sh:/wire-arr.sh:ro
+  environment: &wire-env
+    SAB_HOST: nzbvfs
+    SAB_PORT: "8080"
+    SAB_API_KEY: ${NZBVFS_API_KEY:?set NZBVFS_API_KEY in .env}
+
+services:
+  nzbvfs:
+    image: ${NZBVFS_IMAGE:-ghcr.io/thedancingdeveloper-org/nzbvfs:main}
+    restart: unless-stopped
+    devices:
+      - /dev/fuse:/dev/fuse
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
+    environment:
+      NZBVFS_USENET_SERVERS: ${NZBVFS_USENET_SERVERS:?set NZBVFS_USENET_SERVERS in .env}
+      NZBVFS_API_KEY: ${NZBVFS_API_KEY:?set NZBVFS_API_KEY in .env}
+      NZBVFS_MOUNT: /mnt/nzbvfs
+      NZBVFS_COMPLETE_DIR: /complete
+      NZBVFS_CATEGORIES: tv,movies
+      NZBVFS_LISTEN: 0.0.0.0:8080
+      NZBVFS_CACHE_DIR: /var/cache/nzbvfs
+      NZBVFS_CACHE_BYTES: ${NZBVFS_CACHE_BYTES:-4294967296}
+      NZBVFS_CATALOGUE: /var/lib/nzbvfs/catalogue.sqlite
+      NZBVFS_UID: ${PUID:-1000}
+      NZBVFS_GID: ${PGID:-1000}
+    volumes:
+      - type: bind
+        source: ${NZBVFS_HOST_DIR:-./data}/mnt
+        target: /mnt/nzbvfs
+        bind:
+          propagation: rshared
+      - ${NZBVFS_HOST_DIR:-./data}/cache:/var/cache/nzbvfs
+      - ${NZBVFS_HOST_DIR:-./data}/state:/var/lib/nzbvfs
+    ports:
+      - "127.0.0.1:${NZBVFS_PORT:-8080}:8080"
+
+  # Streaming mode: the one Sonarr, wired to nzbvfs as its download client.
+  sonarr:
+    <<: *arr-common
+    image: lscr.io/linuxserver/sonarr:latest
+    environment:
+      <<: *arr-env
+      SONARR__AUTH__APIKEY: ${SONARR_API_KEY:?set SONARR_API_KEY in .env}
+    volumes:
+      - ${ARR_CONFIG_DIR:-./data/config}/sonarr:/config
+      - *arr-mount
+    ports:
+      - "127.0.0.1:${SONARR_PORT:-8989}:8989"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8989/ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  wire-sonarr:
+    <<: *wire
+    environment:
+      <<: *wire-env
+      ARR_KIND: sonarr
+      ARR_URL: http://sonarr:8989
+      ARR_API_KEY: ${SONARR_API_KEY}
+      ARR_CATEGORY: tv
+      ARR_ROOT_FOLDER: ${SONARR_ROOT_FOLDER:-/mnt/nzbvfs/tv}
+    depends_on:
+      sonarr:
+        condition: service_healthy
+
+  # Optional: Radarr, wired the same way.
+  radarr:
+    <<: *arr-common
+    profiles: [radarr]
+    image: lscr.io/linuxserver/radarr:latest
+    environment:
+      <<: *arr-env
+      RADARR__AUTH__APIKEY: ${RADARR_API_KEY:?set RADARR_API_KEY in .env}
+    volumes:
+      - ${ARR_CONFIG_DIR:-./data/config}/radarr:/config
+      - *arr-mount
+    ports:
+      - "127.0.0.1:${RADARR_PORT:-7878}:7878"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7878/ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  wire-radarr:
+    <<: *wire
+    profiles: [radarr]
+    environment:
+      <<: *wire-env
+      ARR_KIND: radarr
+      ARR_URL: http://radarr:7878
+      ARR_API_KEY: ${RADARR_API_KEY}
+      ARR_CATEGORY: movies
+      ARR_ROOT_FOLDER: ${RADARR_ROOT_FOLDER:-/mnt/nzbvfs/movies}
+    depends_on:
+      radarr:
+        condition: service_healthy
+
+  # Existing-library mode: the nzb arr instances, wired to nzbvfs. Your own
+  # arr stays outside this file and is not touched.
+  sonarr-nzb:
+    <<: *arr-common
+    profiles: [nzb-arr]
+    image: lscr.io/linuxserver/sonarr:latest
+    environment:
+      <<: *arr-env
+      SONARR__AUTH__APIKEY: ${SONARR_NZB_API_KEY:?set SONARR_NZB_API_KEY in .env}
+    volumes:
+      - ${ARR_CONFIG_DIR:-./data/config}/sonarr-nzb:/config
+      - *arr-mount
+    ports:
+      - "127.0.0.1:${SONARR_NZB_PORT:-8990}:8989"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8989/ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  wire-sonarr-nzb:
+    <<: *wire
+    profiles: [nzb-arr]
+    environment:
+      <<: *wire-env
+      ARR_KIND: sonarr
+      ARR_URL: http://sonarr-nzb:8989
+      ARR_API_KEY: ${SONARR_NZB_API_KEY}
+      ARR_CATEGORY: tv
+      ARR_ROOT_FOLDER: ${SONARR_NZB_ROOT_FOLDER:-/mnt/nzbvfs/tv}
+    depends_on:
+      sonarr-nzb:
+        condition: service_healthy
+
+  radarr-nzb:
+    <<: *arr-common
+    profiles: [nzb-arr]
+    image: lscr.io/linuxserver/radarr:latest
+    environment:
+      <<: *arr-env
+      RADARR__AUTH__APIKEY: ${RADARR_NZB_API_KEY:?set RADARR_NZB_API_KEY in .env}
+    volumes:
+      - ${ARR_CONFIG_DIR:-./data/config}/radarr-nzb:/config
+      - *arr-mount
+    ports:
+      - "127.0.0.1:${RADARR_NZB_PORT:-7879}:7878"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7878/ping"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  wire-radarr-nzb:
+    <<: *wire
+    profiles: [nzb-arr]
+    environment:
+      <<: *wire-env
+      ARR_KIND: radarr
+      ARR_URL: http://radarr-nzb:7878
+      ARR_API_KEY: ${RADARR_NZB_API_KEY}
+      ARR_CATEGORY: movies
+      ARR_ROOT_FOLDER: ${RADARR_NZB_ROOT_FOLDER:-/mnt/nzbvfs/movies}
+    depends_on:
+      radarr-nzb:
+        condition: service_healthy
