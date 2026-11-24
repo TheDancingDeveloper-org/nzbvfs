@@ -166,7 +166,13 @@ impl Catalog {
         connection.execute(
             "UPDATE sync_swaps SET last_error = ?4, updated_at = ?5
              WHERE series_key = ?1 AND season = ?2 AND episode = ?3",
-            params![series_key, season, episode, error, now],
+            params![
+                series_key,
+                season,
+                episode,
+                crate::redact::redact_secrets(error),
+                now
+            ],
         )?;
         Ok(())
     }

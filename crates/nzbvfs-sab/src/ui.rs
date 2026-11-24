@@ -128,7 +128,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                 "owner": o.owner, "reason": o.reason})).collect::<Vec<_>>(),
             "swaps": swaps.iter().map(|w| json!({
                 "series": w.series_key, "season": w.season, "episode": w.episode,
-                "direction": w.direction, "step": w.step, "last_error": w.last_error,
+                "direction": w.direction, "step": w.step, "last_error": w.last_error.as_deref().map(nzbvfs_catalog::redact_secrets),
                 "started_at": w.started_at, "updated_at": w.updated_at})).collect::<Vec<_>>(),
         })
     }
