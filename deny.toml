@@ -8,11 +8,13 @@ allow = [
     "BSL-1.0",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
-    "GPL-3.0-only",
+    "GPL-3.0",
     "ISC",
     "MIT",
     "MIT-0",
     "MPL-2.0",
+    # zipfast, zipview, zip-container (Appz4Fun): maintainer-approved (WI-4551).
+    "RPL-1.5",
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "Unlicense",
@@ -22,3 +24,32 @@ allow = [
     "zlib-acknowledgement",
 ]
 confidence-threshold = 0.8
+
+# r-efi is `MIT OR Apache-2.0 OR LGPL-2.1-or-later`; the MIT option is allowed
+# above, so no exception is needed (WI-4551: take MIT).
+
+# Private git sources (Appz4Fun, TheDancingDeveloper-org, xbmc4lyfe). Not
+# consulted by `check licenses`; kept for a future `check sources`.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = [
+    "https://github.com/Appz4Fun/Atlas",
+    "https://github.com/Appz4Fun/par-rs",
+    "https://github.com/Appz4Fun/a4f-nntp",
+    "https://github.com/Appz4Fun/zipfast",
+    "https://github.com/TheDancingDeveloper-org/rustnzb",
+    "https://github.com/xbmc4lyfe/newznab-tmux",
+]
+
+# nntmux-yenc (xbmc4lyfe/newznab-tmux) declares no `license` field in its
+# Cargo.toml. The repository root carries the GPL-3.0 text, but the crate does
+# not say so, and the licensor has not confirmed it (WI-4551, blocker 3). This is
+# an explicit, temporary exception: it passes the private build and blocks ONLY
+# the public release, which stays NO-GO until the owner supplies a licence and
+# this clarification is replaced by the crate's real expression. WI-4568.
+[[licenses.clarify]]
+crate = "nntmux-yenc"
+expression = "LicenseRef-nntmux-yenc-unconfirmed"
+license-files = [{ path = "../../../LICENSE", hash = 0x00000000 }]
+
