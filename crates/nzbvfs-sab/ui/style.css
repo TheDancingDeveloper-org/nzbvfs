@@ -46,3 +46,10 @@ nav.side a.active{border-bottom-color:var(--accent)}
 main{padding:10px 8px}
 th,td{padding:6px 7px}
 }
+.dim{color:var(--dim)}
+h2{font-size:14px;margin:16px 0 6px;color:var(--dim);font-weight:500}
+td input{width:100%;min-width:10em;padding:4px 6px;background:#181818;color:var(--text);border:1px solid var(--line);border-radius:3px;font:inherit}
+.locked{color:var(--dim)}
+#flash{margin-top:8px;min-height:1.4em}
+#flash.bad{color:var(--bad)}
+#flash.good{color:var(--good)}

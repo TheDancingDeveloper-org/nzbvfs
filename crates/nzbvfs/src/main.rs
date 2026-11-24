@@ -62,6 +62,7 @@ const DEFAULT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Config {
+    #[serde(default)]
     usenet: Usenet,
     #[serde(default)]
     cache: Option<Cache>,
@@ -69,7 +70,7 @@ struct Config {
     fuse: Option<Fuse>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Usenet {
     servers: Vec<ServerEndpoint>,
 }
@@ -109,6 +110,7 @@ struct Cache {
 struct Fuse {
     #[serde(default)]
     mountpoint: Option<PathBuf>,
+    #[serde(default)]
     complete_dir: PathBuf,
     #[serde(default = "default_uid")]
     uid: u32,
@@ -350,28 +352,25 @@ async fn run() -> io::Result<()> {
     let config_path = env::var_os("NZBVFS_CONFIG")
         .map(PathBuf::from)
         .ok_or_else(|| invalid("NZBVFS_CONFIG is not set: point it at the nzbvfs JSON config"))?;
-    let config: Config = serde_json::from_slice(&fs::read(&config_path).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("cannot read {}: {error}", config_path.display()),
-        )
-    })?)
-    .map_err(|error| {
+    let raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config_path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot read {}: {error}", config_path.display()),
+            )
+        })?)
+        .map_err(|error| {
+            invalid(format!(
+                "cannot parse {} as JSON: {error}",
+                config_path.display()
+            ))
+        })?;
+    let mut config: Config = serde_json::from_value(raw.clone()).map_err(|error| {
         invalid(format!(
             "cannot parse {} as JSON: {error}",
             config_path.display()
         ))
     })?;
-
-    let fuse = config.fuse.as_ref().ok_or_else(|| {
-        invalid(format!(
-            "{} has no `fuse` section: nothing to mount",
-            config_path.display()
-        ))
-    })?;
-    if config.usenet.servers.is_empty() {
-        return Err(invalid("`usenet.servers` is empty"));
-    }
 
     let catalogue_path = env::var_os("NZBVFS_CATALOGUE")
         .map(PathBuf::from)
@@ -383,10 +382,48 @@ async fn run() -> io::Result<()> {
         ))
     })?;
 
+    // WI-4552: environment and config file win; the database fills the rest.
+    let resolver = nzbvfs_sab::SettingsResolver::new(raw);
+    let setting = |key: &str| resolver.value(&catalogue, key);
+    apply_provider_settings(&mut config.usenet.servers, &setting)?;
+    let fuse_mountpoint = setting("mount.path")
+        .map(PathBuf::from)
+        .or_else(|| config.fuse.as_ref().and_then(|f| f.mountpoint.clone()));
+    let fuse_complete_dir = setting("mount.complete_dir")
+        .map(PathBuf::from)
+        .or_else(|| config.fuse.as_ref().map(|f| f.complete_dir.clone()))
+        .filter(|dir| !dir.as_os_str().is_empty());
+    let (uid, gid) = config
+        .fuse
+        .as_ref()
+        .map_or((default_uid(), default_gid()), |f| (f.uid, f.gid));
+    let fuse = Fuse {
+        mountpoint: fuse_mountpoint,
+        complete_dir: fuse_complete_dir.ok_or_else(|| {
+            invalid(format!(
+                "{} has no `fuse.complete_dir` and NZBVFS_COMPLETE_DIR is not set: nothing to mount",
+                config_path.display()
+            ))
+        })?,
+        uid,
+        gid,
+    };
+    let fuse = &fuse;
+    if config.usenet.servers.is_empty() {
+        return Err(invalid(
+            "no usenet provider: set `usenet.servers` or NZBVFS_PROVIDER_HOST",
+        ));
+    }
+
     // Sync is off unless NZBVFS_SYNC is on, and off means absent: no task, no
     // arr connection, no sync table. A bad sync setting is a start-up error.
-    let sync_config =
-        nzbvfs_sync::SyncConfig::from_env().map_err(|error| invalid(error.to_string()))?;
+    let sync_config = nzbvfs_sync::SyncConfig::from_lookup(|name| {
+        nzbvfs_sab::settings::SETTINGS
+            .iter()
+            .find(|def| def.env == name)
+            .map_or_else(|| env::var(name).ok(), |def| setting(def.key))
+    })
+    .map_err(|error| invalid(error.to_string()))?;
     let _sync = nzbvfs_sync::start(
         &sync_config,
         &catalogue,
@@ -719,10 +756,7 @@ async fn run() -> io::Result<()> {
             .map(Path::to_path_buf)
     });
 
-    let sab = match env::var("NZBVFS_API_KEY")
-        .ok()
-        .filter(|key| !key.is_empty())
-    {
+    let sab = match setting("sab.api_key").filter(|key| !key.is_empty()) {
         Some(api_key) => {
             let complete_dir = absolute_complete_dir(&fuse.complete_dir);
             let mut service = SabService::new(
@@ -730,7 +764,7 @@ async fn run() -> io::Result<()> {
                     api_key,
                     complete_dir,
                     mount_path: mount_config.mount_path.clone(),
-                    categories: categories(env::var("NZBVFS_CATEGORIES").unwrap_or_default()),
+                    categories: categories(setting("sab.categories").unwrap_or_default()),
                     pool: PoolHealth {
                         servers: servers.len(),
                         state: if servers.is_empty() {
@@ -747,9 +781,10 @@ async fn run() -> io::Result<()> {
                 .iter()
                 .map(|s| s.connections() as usize)
                 .sum::<usize>();
+            service = service.with_settings(resolver.clone());
             service = service.with_intake_concurrency(intake_concurrency(
                 pool_slots,
-                env::var("NZBVFS_INTAKE_CONCURRENCY").ok().as_deref(),
+                setting("intake.concurrency").as_deref(),
             ));
             service.spawn_recheck_drain(std::time::Duration::from_secs(30));
             if let Some(cache) = cache {
@@ -761,7 +796,7 @@ async fn run() -> io::Result<()> {
                     }
                 }));
             }
-            let listen = env::var("NZBVFS_LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into());
+            let listen = setting("sab.listen").unwrap_or_else(|| "0.0.0.0:8080".into());
             let listener = TcpListener::bind(&listen).await.map_err(|error| {
                 io::Error::other(format!("cannot bind the SAB API to {listen}: {error}"))
             })?;
@@ -872,6 +907,58 @@ fn atlas_servers(endpoints: &[ServerEndpoint]) -> Vec<UsenetServer> {
             server
         })
         .collect()
+}
+
+/// Overlay the `provider.*` settings on the first configured server,
+/// creating it when the config file has none.
+fn apply_provider_settings(
+    servers: &mut Vec<ServerEndpoint>,
+    setting: &dyn Fn(&str) -> Option<String>,
+) -> io::Result<()> {
+    let Some(host) = setting("provider.host") else {
+        return Ok(());
+    };
+    let number = |key: &str| -> io::Result<Option<u64>> {
+        setting(key)
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|_| invalid(format!("{key}: not a number")))
+            })
+            .transpose()
+    };
+    if servers.is_empty() {
+        servers.push(ServerEndpoint {
+            host: host.clone(),
+            port: 563,
+            username: String::new(),
+            password: String::new(),
+            ssl: None,
+            connections: None,
+            priority: default_priority(),
+            compress: None,
+            index: None,
+            key: None,
+            fallback: None,
+        });
+    }
+    let first = &mut servers[0];
+    first.host = host;
+    if let Some(port) = number("provider.port")? {
+        first.port = u16::try_from(port).map_err(|_| invalid("provider.port: out of range"))?;
+    }
+    if let Some(user) = setting("provider.username") {
+        first.username = user;
+    }
+    if let Some(password) = setting("provider.password") {
+        first.password = password;
+    }
+    if let Some(ssl) = setting("provider.ssl").as_deref().and_then(parse_flag) {
+        first.ssl = Some(ssl);
+    }
+    if let Some(connections) = number("provider.connections")? {
+        first.connections = Some(connections as u32);
+    }
+    Ok(())
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
