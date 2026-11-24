@@ -10,7 +10,7 @@ nzbvfs has shown it works. The target is an open-source product an ordinary user
 
 | # | Decision |
 |---|---|
-| D1 | Sonarr and Radarr stay. nzbvfs does not replace them (no indexer search, metadata or quality logic of its own). |
+| D1 | Sonarr and Radarr stay. nzbvfs does not replace them (no metadata or library management of its own). **Amended 2026-11-24 (WI-4573):** nzbvfs may search Prowlarr itself and filter by the arr's quality profile to keep backup candidates, read-only towards the arrs. See `multi-candidate-2026-11-24.md`. |
 | D2 | "On disk" and "streamable" side by side is done with **two arr instances and the sync mechanism**. |
 | D3 | No symlink library. |
 | D4 | The FUSE mount stays a dedicated, streamable-only mount. It does not serve disk files. |
