@@ -186,3 +186,6 @@ jobs:
           fi
       - name: cargo deny check licenses
         run: cargo deny check licenses
+      - name: Remove git credential file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/appz4fun-git.gitconfig"

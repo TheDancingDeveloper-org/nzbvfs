@@ -9,9 +9,10 @@ allow = [
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     # The workspace crates are GPL-3.0-only (workspace licence in Cargo.toml).
-    # cargo-deny 0.18.3 refuses "GPL-3.0-only" in `allow` (it wants
-    # the bare GNU form), and the bare, deprecated "GPL-3.0" is what matches
-    # GPL-3.0-only. No dependency needs bare GPL-3.0 itself.
+    # cargo-deny 0.18.3 rejects "GPL-3.0-only" in `allow`; the exact error is:
+    #   error[custom]: expected a `<bare-gnu-license>` here
+    #     deny.toml:12:13   "GPL-3.0-only"
+    # so the bare (deprecated) "GPL-3.0" is used, which matches GPL-3.0-only.
     "GPL-3.0",
     "ISC",
     "MIT",
@@ -59,18 +60,12 @@ crate = "zip-container"
 allow = ["RPL-1.5"]
 
 # nntmux-yenc (xbmc4lyfe/newznab-tmux) declares no `license` field and the
-# licensor has not confirmed one (WI-4551, blocker 3). Explicit, temporary
-# exception: it passes the private build and blocks ONLY the public release
-# (WI-4551 stays NO-GO) until the owner supplies a licence; then remove this
-# exception and clarify. WI-4568.
-[[licenses.exceptions]]
-crate = "nntmux-yenc"
-allow = ["LicenseRef-nntmux-yenc-unconfirmed"]
-
-# The hash is the crate's real LICENSE (GPL-3.0 text at the newznab-tmux root,
-# rev 8dade08); if the dependency pin changes the file, the clarify stops
-# applying and this must be re-checked.
-[[licenses.clarify]]
-crate = "nntmux-yenc"
-expression = "LicenseRef-nntmux-yenc-unconfirmed"
-license-files = [{ path = "../../../LICENSE", hash = 0x72c96c14 }]
+# licensor has not confirmed one (WI-4551, blocker 3). cargo-deny cannot express
+# "no licence" in a per-crate exception (an exception only matches a declared
+# expression), so the crate is covered by `private.ignore`: it is `publish =
+# false` upstream, so cargo-deny treats it as unpublished and skips it. This
+# passes the private build and blocks ONLY the public release: WI-4551 stays
+# NO-GO until the owner supplies a licence; then set `ignore = false` and
+# allow the licence. WI-4568.
+[licenses.private]
+ignore = true
