@@ -120,6 +120,9 @@ fn step_name(level: u8) -> &'static str {
     }
 }
 
+/// Cycles between arr version reads.
+const VERSION_REFRESH_CYCLES: u32 = 30;
+
 /// Publish the arr versions, the ladder step and the owners after each run.
 /// The versions are read (GET) from the instances; no key reaches the snapshot.
 fn plan_publisher(
@@ -129,14 +132,28 @@ fn plan_publisher(
     let disk = Instance::new("sonarr-disk", &s.disk.base_url, &s.disk.api_key, Side::Disk);
     let nzb = Instance::new("sonarr-nzb", &s.nzb.base_url, &s.nzb.api_key, Side::Nzb);
     let step = step_name(s.ladder.level());
+    // Versions rarely change, and each read is a GET with a 10 s timeout:
+    // refresh every VERSION_REFRESH_CYCLES cycles, or at once after an error.
+    let mut cached: Vec<(String, String)> = Vec::new();
+    let mut cycles_since = 0u32;
     Box::new(move |plan| {
-        let arrs = [&disk, &nzb]
-            .iter()
-            .map(|i| {
-                let v = nzbvfs_arr::read_version_string(i).unwrap_or_else(|_| "unknown".into());
-                (i.name.clone(), v)
-            })
-            .collect();
+        if cached.is_empty() || cycles_since >= VERSION_REFRESH_CYCLES {
+            cached = [&disk, &nzb]
+                .iter()
+                .map(|i| {
+                    let v = nzbvfs_arr::read_version_string(i).unwrap_or_else(|_| "unknown".into());
+                    (i.name.clone(), v)
+                })
+                .collect();
+            cycles_since = 0;
+        } else {
+            cycles_since += 1;
+        }
+        // A failed read is retried on the next cycle.
+        if cached.iter().any(|(_, v)| v == "unknown") {
+            cycles_since = VERSION_REFRESH_CYCLES;
+        }
+        let arrs = cached.clone();
         let owners = plan
             .episode_actions
             .iter()
