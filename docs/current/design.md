@@ -113,8 +113,9 @@ memory, and history is newest first.
    - **Degraded**: articles missing but the PAR2 set can rebuild them. It
      requires that every damaged volume is covered by name or by length, that
      the blocks needed (each missing article's bytes in blocks, plus one for a
-     straddled edge) fit in the recovery blocks still present, and that the
-     used volumes' total length is at most `REPAIR_MAX_BYTES` (512 MiB).
+     straddled edge) fit in the recovery blocks still present, and, for a set
+     above `REPAIR_MAX_BYTES` (512 MiB) that is repaired by streaming, that
+     `StreamSettings::plan_repair` accepts the damage (section 6).
    - **Unrecoverable**: anything else. The row becomes `failed` with a
      `fail_message` such as `N articles missing, M recoverable (no PAR2 set)`,
      and SAB history reports `Failed`. Sonarr blocklists the release and
@@ -279,21 +280,60 @@ for a full audit at once, whether or not the auditor is enabled.
 - **Matching.** PAR2 files are matched to volumes by name, or by length and the
   16 KiB hash when several share a length (WI-4502); recovered slices are
   verified against the PAR2 checksums before use.
+- **Two paths.** A set of at most `REPAIR_MAX_BYTES` (512 MiB) is repaired in
+  memory. A larger one is repaired by **streaming** (`repair_streamed`): every
+  slice is folded into a bank of syndromes as it streams past, the recovery
+  slices are read a volume at a time, and the damaged slices are solved
+  `STREAM_SOLVE_GROUP` (16) at a time. Peak memory scales with the block size
+  and the fetch window, not the release size, and is bounded by
+  `NZBVFS_REPAIR_MEMORY_MIB`.
 - **Limits.**
-  - `REPAIR_MAX_BYTES` = **512 MiB** of source data in memory per repair. A
-    volume set above it is not repaired: the read fails as it would without
-    repair and the title is counted `too_large`
-    (`nzbvfs_repair_too_large_total`).
-  - `RECOVERY_TOTAL_CAP` = 256 MiB of recovery data held per repair.
+  - `NZBVFS_REPAIR_MEMORY_MIB` = 256: what a streamed repair may track (the
+    syndrome bank, recovery slices in flight, staging slices, solver output
+    and the damaged articles' buffers).
+  - `NZBVFS_REPAIR_FETCH_WINDOW` = 16: articles fetched at once by a streamed
+    repair; it sets the staging slices (`2 * window + 2`).
+  - `RECOVERY_TOTAL_CAP` = 256 MiB of recovery data held per in-memory repair.
   - `NZBVFS_REPAIR_MAX_BLOCKS_PER_HOUR` = 64 blocks an hour in total.
   - `NZBVFS_REPAIR_DEADLINE_MS` = 2000 ms: a read does not wait longer.
-  - One repair per session at a time.
+  - One repair per session at a time; at most two background repairs run at
+    once across the process.
   - Repair rebuilds *missing or damaged articles' windows*, not whole files.
-- **Consequence at intake.** The completeness check applies the same limit in
-  `assess`, summing the length of every volume the members use, so a release
-  whose used volumes exceed 512 MiB with any missing article is judged
-  unrecoverable even if one small volume is the damaged one. That is
-  conservative, and a deliberate choice to fail early so Sonarr re-grabs.
+  - A streamed repair writes back one missing article from its neighbours'
+    extents, so the run of missing articles around the repair target must be
+    a single article. Runs elsewhere are solved as part of the repair.
+- **One rule at intake and repair.** `StreamSettings::plan_repair` decides
+  whether the damage fits: the blocks needed, the buffers for the damaged
+  articles and the largest recovery volume against the memory budget, and
+  whether the target's run is a single article. `assess` and
+  `repair_streamed` both call it with the same inputs, so intake does not
+  accept a release that repair then refuses, nor refuse one repair can solve.
+  A release the rule refuses is `Unrecoverable` at intake (`damage exceeds the
+  streamed repair budget`, or `adjacent articles are missing around the
+  repair target`).
+- **Sampled intake.** For a release with a PAR2 set the intake STATs a sample
+  first (the first and last article of each volume and every N-th). A clean
+  sample passes for a release of any size, because a repair that is needed
+  later is bounded by the budget above, not by the release size. Any sampled
+  miss escalates to the full check, and `assess` then rules on all the damage
+  found. A release with no PAR2 set is always checked in full.
+- **Background repair and `repair_jobs`.** A Degraded intake queues a repair
+  at the Background fetch class and records it in the `repair_jobs` table
+  (one row per release: the volume and segment it starts at, state `queued`,
+  `repaired` or `failed`, a failure kind, a detail and an attempt count). A
+  restart re-drives every `queued` job (`resume_repairs`). Outcomes:
+  - `repaired`: done.
+  - `failed` with a kind (`not_covered`, `geometry`, `too_large`, `repair`,
+    `unverified`, `open`, ...): final. When no repair session covers the
+    volume, the job is recorded `failed` / `not_covered` with the reason, so
+    the Degraded member is never left without a record.
+  - **Busy** (another repair, such as a play-time one, holds the release): the
+    task waits for it up to three times (an hour each). If it is still busy
+    the job stays `queued` with kind `busy` and the next resume re-drives it;
+    it is not a failure.
+  - **Budget** (the hourly block limit): temporary. The job stays `queued`
+    with kind `budget`, the task waits out the window (an hour) and retries,
+    up to three times, after which the next resume re-drives it.
 
 ## 7. The auditor (`crates/nzbvfs-engine/src/audit.rs`)
 

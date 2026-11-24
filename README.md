@@ -169,6 +169,8 @@ module where noted.
 | --- | --- | --- |
 | `NZBVFS_REPAIR_MAX_BLOCKS_PER_HOUR` | `64` | PAR2 repair block budget per hour. |
 | `NZBVFS_REPAIR_DEADLINE_MS` | `2000` | How long a read waits for a repair before failing. |
+| `NZBVFS_REPAIR_MEMORY_MIB` | `256` | Memory a streamed repair (a set over 512 MiB) may track; peak memory is bounded by this, not by release size. |
+| `NZBVFS_REPAIR_FETCH_WINDOW` | `16` | Articles a streamed repair fetches at once; sets its staging slices. |
 | `NZBVFS_PROBE_TOTAL_MIB` | `4096` | Probe-cache bound. `0` turns the cache off. |
 | `NZBVFS_PROBE_MEMBER_KIB` | `2048` | Most the probe cache keeps per member. |
 | `NZBVFS_PROBE_DIR` | `probe-cache/` beside the catalogue | Probe-cache directory. |
