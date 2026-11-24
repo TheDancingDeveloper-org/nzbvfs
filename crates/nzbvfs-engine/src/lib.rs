@@ -27,6 +27,7 @@ mod rar_layout;
 mod recovery;
 mod sevenz_map;
 mod source;
+pub mod suspect;
 mod volume;
 
 pub use atlas;
