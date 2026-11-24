@@ -43,6 +43,11 @@ pub struct HttpConfig {
     pub max_connections: usize,
     /// How long a connection may sit between requests.
     pub idle_timeout: Duration,
+    /// The most one body read (including waiting out a repair) may take
+    /// before the response is abandoned.
+    pub read_timeout: Duration,
+    /// The most one socket write may take before the connection is dropped.
+    pub write_timeout: Duration,
 }
 
 impl Default for HttpConfig {
@@ -52,6 +57,8 @@ impl Default for HttpConfig {
             chunk_bytes: 1024 * 1024,
             max_connections: 256,
             idle_timeout: Duration::from_secs(60),
+            read_timeout: Duration::from_secs(30),
+            write_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -640,28 +647,100 @@ async fn get<W: AsyncWrite + Unpin>(
     let chunk = config.chunk_bytes.max(4096);
     // Read the first chunk before the status line: a read that fails up front
     // can still be a clean 502/503 instead of a cut-off 200.
-    let first = read_chunk(&*reader, start, len.min(chunk as u64)).await?;
-    write_head(w, status, &headers, Some(len), keep_alive).await?;
-    match stream_body(w, &*reader, first, start, len, chunk).await {
+    // A repair still running is a 503 with Retry-After here, not a wait: the
+    // client retries, and nothing has been promised yet.
+    let first = read_chunk(
+        &*reader,
+        start,
+        len.min(chunk as u64),
+        config.read_timeout,
+        false,
+    )
+    .await?;
+    with_write_timeout(
+        config,
+        write_head(w, status, &headers, Some(len), keep_alive),
+    )
+    .await?;
+    match stream_body(w, &*reader, first, start, len, chunk, config).await {
         Ok(()) => Ok(keep_alive),
-        Err(error) => {
-            log::debug!("nzbvfs-http: body of {path} aborted at {start}+{len}: {error}");
+        Err(abort) => {
+            // Once the head is out the status cannot change. Closing the
+            // socket leaves the client a short body to retry; leaving it open
+            // would stall it forever.
+            log::warn!(
+                "nzbvfs-http: aborted {path} range {start}+{len}: class={} reason={}",
+                abort.class,
+                abort.reason
+            );
             Ok(false)
         }
     }
 }
 
+/// Why a response was abandoned after its head went out.
+struct Abort {
+    class: &'static str,
+    reason: String,
+}
+
+async fn with_write_timeout<T>(
+    config: &HttpConfig,
+    write: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    match tokio::time::timeout(config.write_timeout, write).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "write timed out: the client stopped reading",
+        )),
+    }
+}
+
+/// How long to wait before asking the engine again after a retryable error.
+const RETRY_PAUSE: Duration = Duration::from_millis(100);
+
+/// Read exactly `len` bytes at `offset`. No single `read_at` may outlast
+/// `timeout`, and with `wait_for_repair` the whole read keeps retrying a
+/// retryable error (a repair in progress) until `timeout` has passed in all,
+/// as the FUSE path waits for one repair within one deadline.
 async fn read_chunk(
     reader: &dyn FileReader,
     offset: u64,
     len: u64,
+    timeout: Duration,
+    wait_for_repair: bool,
 ) -> Result<Vec<u8>, LibraryError> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut buf = vec![0u8; len as usize];
     let mut filled = 0usize;
     while filled < buf.len() {
-        let read = reader
-            .read_at(offset + filled as u64, &mut buf[filled..])
-            .await?;
+        let attempt = tokio::time::timeout_at(
+            deadline,
+            reader.read_at(offset + filled as u64, &mut buf[filled..]),
+        )
+        .await;
+        let read = match attempt {
+            Err(_) => {
+                return Err(LibraryError::new(
+                    true,
+                    format!(
+                        "read of {len} bytes at {offset} timed out after {}s",
+                        timeout.as_secs_f32()
+                    ),
+                ));
+            }
+            Ok(Ok(read)) => read,
+            Ok(Err(error))
+                if wait_for_repair
+                    && error.retryable
+                    && tokio::time::Instant::now() + RETRY_PAUSE < deadline =>
+            {
+                tokio::time::sleep(RETRY_PAUSE).await;
+                continue;
+            }
+            Ok(Err(error)) => return Err(error),
+        };
         if read == 0 {
             return Err(LibraryError::new(
                 false,
@@ -675,7 +754,7 @@ async fn read_chunk(
 
 /// Write `len` bytes starting at `start`, already holding the first chunk. The
 /// next chunk is read while the current one is written, so the socket and the
-/// engine overlap instead of taking turns.
+/// engine overlap instead of taking turns. Every read and write is bounded.
 async fn stream_body<W: AsyncWrite + Unpin>(
     w: &mut W,
     reader: &dyn FileReader,
@@ -683,30 +762,49 @@ async fn stream_body<W: AsyncWrite + Unpin>(
     start: u64,
     len: u64,
     chunk: usize,
-) -> io::Result<()> {
+    config: &HttpConfig,
+) -> Result<(), Abort> {
     let end = start + len;
     let mut current = first;
     let mut next_at = start + current.len() as u64;
     loop {
         let want = (end - next_at).min(chunk as u64);
-        let (written, next) = tokio::join!(w.write_all(&current), async {
-            if want == 0 {
-                None
-            } else {
-                Some(read_chunk(reader, next_at, want).await)
-            }
-        });
-        written?;
+        let (written, next) =
+            tokio::join!(with_write_timeout(config, w.write_all(&current)), async {
+                if want == 0 {
+                    None
+                } else {
+                    Some(read_chunk(reader, next_at, want, config.read_timeout, true).await)
+                }
+            });
+        written.map_err(|error| Abort {
+            class: "write",
+            reason: error.to_string(),
+        })?;
         match next {
             None => break,
             Some(Ok(buf)) => {
                 next_at += buf.len() as u64;
                 current = buf;
             }
-            Some(Err(error)) => return Err(io::Error::other(error)),
+            Some(Err(error)) => {
+                return Err(Abort {
+                    class: if error.retryable {
+                        "retryable"
+                    } else {
+                        "unrecoverable"
+                    },
+                    reason: error.message,
+                });
+            }
         }
     }
-    w.flush().await
+    with_write_timeout(config, w.flush())
+        .await
+        .map_err(|error| Abort {
+            class: "write",
+            reason: error.to_string(),
+        })
 }
 
 // ------------------------------------------------------------------ writing
