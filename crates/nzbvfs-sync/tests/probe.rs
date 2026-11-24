@@ -681,7 +681,7 @@ fn a_drop_interrupted_by_a_crash_finishes_on_restart() {
     // The nzb file is unlinked, then the answer is lost.
     w.nzb
         .with(|s| s.fail_after = Some("DELETE /episodefile".into()));
-    assert!(w.try_run().is_err());
+    assert!(w.try_run().unwrap().errors > 0);
     assert_eq!(w.row().unwrap().state, SwapState::Active);
     assert!(w.ctx()["drop_reason"].as_str().is_some());
     w.set_time(T0 + 4 * HOUR);
@@ -985,7 +985,7 @@ fn a_closed_disk_gate_stops_the_disk_steps() {
         gate_open: false,
         ..FULL
     };
-    assert!(w.cycle(closed).run_cycle().is_err());
+    assert!(w.cycle(closed).run_cycle().unwrap().errors > 0);
     assert!(w.disk.all_writes().is_empty());
     assert!(w.disk_has_file(DISK_FILE));
     assert_ne!(w.row().unwrap().state, SwapState::Done);
@@ -1125,4 +1125,69 @@ fn start_runs_the_probe_task_only_at_the_swap_to_usenet_step() {
         .unwrap();
     assert!(h.probe_thread.is_some());
     stop(h);
+}
+
+// ---- WI-4660 follow-ups ---------------------------------------------------------
+
+fn pair(w: &World, with_catalog: bool, preview: bool) -> nzbvfs_sync::PairSyncer {
+    nzbvfs_sync::PairSyncer {
+        disk: w.disk.instance("sonarr-disk", Side::Disk, false),
+        nzb: w.nzb.instance("sonarr-nzb", Side::Nzb, false),
+        metrics: w.metrics.clone(),
+        tag_disk: "owner:disk".into(),
+        tag_nzb: "owner:nzb".into(),
+        probes: Default::default(),
+        catalog: with_catalog.then(|| w.catalog.clone()),
+        probe_preview: preview.then(|| nzbvfs_sync::ProbePreview {
+            probes_per_day: 3,
+            nzb_root_folder: Some("/mnt/nzbvfs/library".into()),
+        }),
+    }
+}
+
+#[test]
+fn planner_leaves_an_in_flight_probe_alone() {
+    let w = world("/recycle");
+    assert_eq!(w.run().started, 1);
+    // Without the catalogue the planner sees a monitored pair and acts on it.
+    let blind = pair(&w, false, false).run_cycle().unwrap();
+    assert!(
+        blind.actions >= 1,
+        "the probe episode is plannable: {blind:?}"
+    );
+    // With open probe rows fed in, it is skipped.
+    let aware = pair(&w, true, false).run_cycle().unwrap();
+    assert_eq!(aware.actions, 0, "{aware:?}");
+}
+
+#[test]
+fn dry_run_preview_makes_only_gets_and_writes_nothing() {
+    let w = world("/recycle");
+    let r = pair(&w, true, true).run_cycle().unwrap();
+    assert_eq!(r.tagged, 0);
+    assert!(!w.disk.requests().is_empty(), "the preview reads");
+    assert!(w.disk.all_writes().is_empty());
+    assert!(w.nzb.all_writes().is_empty());
+    assert!(w.catalog.active_swaps().unwrap().is_empty());
+    assert_eq!(
+        w.catalog
+            .swap_starts_today(nzbvfs_sync::PROBE_COUNT, T0)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn one_failing_row_does_not_abort_the_cycle() {
+    let w = world("/recycle");
+    // A row with an unknown step fails; it sorts before the real probe.
+    w.catalog
+        .restart_swap("tvdb:1", 1, 1, DIR_TO_NZB, "{}", T0 - 10)
+        .unwrap();
+    w.catalog
+        .record_swap_step("tvdb:1", 1, 1, "bogus", T0 - 10)
+        .unwrap();
+    let r = w.try_run().unwrap();
+    assert_eq!(r.errors, 1);
+    assert_eq!(r.started, 1, "the real probe still started");
 }

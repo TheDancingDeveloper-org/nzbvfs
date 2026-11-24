@@ -385,25 +385,41 @@ impl<S: ByteSource + 'static> SabService<S> {
     /// credential.
     async fn ui_provider_test(&self, request: &Request) -> Response {
         const MIN_GAP: Duration = Duration::from_secs(5);
+        let gap_response = || {
+            let mut response = bad(429, "provider test is rate-limited; wait a few seconds");
+            response.headers.push(("Retry-After".into(), "5".into()));
+            response
+        };
+        let recently =
+            |started: &Option<Instant>| matches!(started, Some(last) if last.elapsed() < MIN_GAP);
+        if recently(
+            &self
+                .inner
+                .provider_test_started
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        ) {
+            return gap_response();
+        }
+        let (host, port, user, pass, ssl) = match self.provider_config() {
+            Ok(config) => config,
+            Err(message) => return bad(400, &message),
+        };
+        // Only a test that will really run uses up the window, so a 400 does not.
         {
             let mut started = self
                 .inner
                 .provider_test_started
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(last) = *started
-                && last.elapsed() < MIN_GAP
-            {
-                let mut response = bad(429, "provider test is rate-limited; wait a few seconds");
-                response.headers.push(("Retry-After".into(), "5".into()));
-                return response;
+            if recently(&started) {
+                return gap_response();
             }
             *started = Some(Instant::now());
         }
-        let (host, port, user, pass, ssl) = match self.provider_config() {
-            Ok(config) => config,
-            Err(message) => return bad(400, &message),
-        };
+        // `check_provider` bounds connect, TLS and login with atlas'
+        // DEFAULT_TIMEOUT (30 s per step), so a timed-out blocking thread ends
+        // by itself rather than running on.
         let deadline = self
             .inner
             .provider_test_timeout

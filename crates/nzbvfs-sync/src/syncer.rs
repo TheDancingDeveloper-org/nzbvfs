@@ -6,10 +6,13 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use nzbvfs_arr::{ArrError, SonarrApi};
+use nzbvfs_catalog::Catalog;
 use serde_json::Value;
 
+use crate::diskswap::SwapError;
 use crate::metrics::Metrics;
 use crate::plan::{EpisodeLists, PlanningError, plan_cycle, series_key};
+use crate::probe::{open_probe_episode_ids, preview_probes};
 
 /// The GET-only slice of the Arr client. No write method exists here, so the
 /// dry-run task cannot POST, PUT or DELETE.
@@ -35,6 +38,7 @@ impl<T: SonarrApi + ?Sized> ReadApi for T {
 pub enum SyncError {
     Arr(ArrError),
     Planning(PlanningError),
+    Probe(SwapError),
 }
 
 impl fmt::Display for SyncError {
@@ -42,6 +46,7 @@ impl fmt::Display for SyncError {
         match self {
             SyncError::Arr(e) => write!(f, "{e}"),
             SyncError::Planning(e) => write!(f, "{e}"),
+            SyncError::Probe(e) => write!(f, "{e}"),
         }
     }
 }
@@ -49,6 +54,11 @@ impl std::error::Error for SyncError {}
 impl From<ArrError> for SyncError {
     fn from(e: ArrError) -> Self {
         SyncError::Arr(e)
+    }
+}
+impl From<SwapError> for SyncError {
+    fn from(e: SwapError) -> Self {
+        SyncError::Probe(e)
     }
 }
 impl From<PlanningError> for SyncError {
@@ -66,6 +76,13 @@ pub struct CycleResult {
     pub episodes_resolved: usize,
 }
 
+/// Settings for the dry-run probe preview (reads and logs only).
+#[derive(Debug, Clone)]
+pub struct ProbePreview {
+    pub probes_per_day: u32,
+    pub nzb_root_folder: Option<String>,
+}
+
 /// One Sonarr disk/nzb pair, dry-run only.
 pub struct PairSyncer {
     pub disk: Box<dyn ReadApi + Send + Sync>,
@@ -74,6 +91,11 @@ pub struct PairSyncer {
     pub tag_disk: String,
     pub tag_nzb: String,
     pub probes: BTreeSet<i64>,
+    /// When set, open to-nzb probe rows are read from the catalogue each cycle
+    /// and added to `probes` for the planner. Catalogue reads only.
+    pub catalog: Option<Catalog>,
+    /// When set (with `catalog`), log the probes a live cycle would start.
+    pub probe_preview: Option<ProbePreview>,
 }
 
 /// Keep one log record on one line even when a title carries controls.
@@ -96,6 +118,10 @@ impl PairSyncer {
         let disk_tags = self.disk.list_tags()?;
         let nzb_tags = self.nzb.list_tags()?;
         let episodes = self.read_shared_episodes(&disk_series, &nzb_series)?;
+        let mut probes = self.probes.clone();
+        if let Some(catalog) = &self.catalog {
+            probes.extend(open_probe_episode_ids(catalog)?);
+        }
         let plan = plan_cycle(
             &disk_series,
             &nzb_series,
@@ -104,7 +130,7 @@ impl PairSyncer {
             &self.tag_disk,
             &self.tag_nzb,
             &episodes,
-            &self.probes,
+            &probes,
         )?;
 
         for s in &plan.shared {
@@ -144,6 +170,22 @@ impl PairSyncer {
                 e.owner,
                 e.side
             );
+        }
+        if let (Some(catalog), Some(preview)) = (&self.catalog, &self.probe_preview) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            // A preview failure must not fail the planning cycle.
+            if let Err(e) = preview_probes(
+                &*self.disk,
+                &*self.nzb,
+                catalog,
+                preview.probes_per_day,
+                preview.nzb_root_folder.as_deref(),
+                now,
+            ) {
+                log::warn!("dry-run probe preview failed: {e}");
+            }
         }
         Ok(CycleResult {
             shared: plan.shared.len(),

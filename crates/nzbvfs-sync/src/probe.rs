@@ -27,8 +27,7 @@
 //! - A disk file is deleted only at the last step, after the three gates have
 //!   passed (recorded as `gates_at`), after a healthy audit taken since
 //!   `swap_at`, and only if it is the very file the gates judged.
-//! - Progress is recorded in the catalogue: the attempt before a step runs,
-//!   the step once it has run. A drop or cancel records its intent before its
+//! - Progress is recorded in the catalogue: the step once it has run. A drop or cancel records its intent before its
 //!   first write, so a restart finishes it. Each step checks the arr first, so
 //!   a repeat writes nothing twice.
 //! - The master flag is read before every step; off stops the swap where it is.
@@ -49,6 +48,7 @@ use crate::health::{
 };
 use crate::metrics::Metrics;
 use crate::plan::series_key;
+use crate::syncer::ReadApi;
 
 pub const DIR_TO_NZB: &str = "to_nzb";
 /// Counts probes started per UTC day, apart from the swap cap.
@@ -113,6 +113,8 @@ pub struct ProbeResult {
     pub dropped: u32,
     pub refused: u32,
     pub tripped: bool,
+    /// Rows whose step failed this cycle; logged, and the cycle went on.
+    pub errors: u32,
     /// The flags were off: nothing was read or written.
     pub disabled: bool,
 }
@@ -159,13 +161,20 @@ impl ProbeCycle {
             if row.direction != DIR_TO_NZB {
                 continue;
             }
-            self.run_row(
+            // One row's failure is recorded on the row; the others still run.
+            if let Err(error) = self.run_row(
                 &row.series_key,
                 row.season,
                 row.episode,
                 &snapshot,
                 &mut result,
-            )?;
+            ) {
+                result.errors += 1;
+                log::warn!(
+                    "probe row failed {}: {error}",
+                    fields(&row.series_key, row.season, row.episode, None)
+                );
+            }
         }
 
         let now = (self.now)();
@@ -174,14 +183,35 @@ impl ProbeCycle {
         if room > 0 && self.settings.nzb_root_folder.is_none() {
             log::warn!("the nzb root folder is not set; no new probe is started");
         } else if room > 0 {
-            for (key, series, episode) in self.candidates()? {
+            let limit = usize::try_from(room).unwrap_or(usize::MAX);
+            for (key, series, episode) in self.candidates(limit)? {
                 if i64::from(result.started) >= room || !(self.enabled)() {
                     break;
                 }
-                let (season, number) = season_episode(&episode)?;
-                if self.start(&key, &series, &episode)? {
-                    result.started += 1;
-                    self.run_row(&key, season, number, &snapshot, &mut result)?;
+                let Ok((season, number)) = season_episode(&episode) else {
+                    continue;
+                };
+                match self.start(&key, &series, &episode) {
+                    Ok(true) => {
+                        result.started += 1;
+                        if let Err(error) =
+                            self.run_row(&key, season, number, &snapshot, &mut result)
+                        {
+                            result.errors += 1;
+                            log::warn!(
+                                "probe row failed {}: {error}",
+                                fields(&key, season, number, None)
+                            );
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        result.errors += 1;
+                        log::warn!(
+                            "probe start failed {}: {error}",
+                            fields(&key, season, number, None)
+                        );
+                    }
                 }
             }
         }
@@ -190,42 +220,9 @@ impl ProbeCycle {
 
     // ---- start ------------------------------------------------------------
 
-    /// Disk-owned episodes with a file, not yet probed or locked, in a fixed order.
-    fn candidates(&self) -> Result<Vec<(String, Value, Value)>, SwapError> {
-        let now = (self.now)();
-        let mut all = self.disk.list_series()?;
-        all.sort_by_key(series_key);
-        let mut out = Vec::new();
-        for series in all {
-            let key = series_key(&series);
-            if !key.starts_with("tvdb:") {
-                continue;
-            }
-            let mut episodes: Vec<Value> = self
-                .disk
-                .list_episodes(id_of(&series))?
-                .into_iter()
-                .filter(|e| {
-                    e.get("hasFile") == Some(&Value::Bool(true))
-                        && e.get("monitored") == Some(&Value::Bool(true))
-                        && geti_of(e, "episodeFileId") != 0
-                })
-                .collect();
-            episodes.sort_by_key(|e| season_episode(e).unwrap_or((u32::MAX, u32::MAX)));
-            for episode in episodes {
-                let Ok((season, number)) = season_episode(&episode) else {
-                    continue;
-                };
-                if self.catalog.swap(&key, season, number)?.is_some() {
-                    continue;
-                }
-                if self.catalog.episode_locked(&key, season, number, now)? {
-                    continue;
-                }
-                out.push((key.clone(), series.clone(), episode));
-            }
-        }
-        Ok(out)
+    /// Up to `limit` disk-owned episodes with a file, not yet probed or locked.
+    fn candidates(&self, limit: usize) -> Result<Vec<(String, Value, Value)>, SwapError> {
+        candidate_episodes(&*self.disk, &self.catalog, (self.now)(), limit)
     }
 
     fn start(&self, key: &str, series: &Value, episode: &Value) -> Result<bool, SwapError> {
@@ -305,9 +302,6 @@ impl ProbeCycle {
                     .finish_swap(key, season, episode, SwapState::Done, (self.now)())?;
                 return Ok(());
             };
-            // Recorded before the step runs.
-            ctx.insert("attempt".into(), json!(step));
-            self.save_ctx(&row, &ctx)?;
             match self.step(step, &row, &mut ctx, snapshot, result) {
                 Err(error) => {
                     let _ = self.save_ctx(&row, &ctx);
@@ -321,12 +315,10 @@ impl ProbeCycle {
                     return Err(error);
                 }
                 Ok(Next::Wait) => {
-                    ctx.remove("attempt");
                     self.save_ctx(&row, &ctx)?;
                     return Ok(());
                 }
                 Ok(Next::Done) => {
-                    ctx.remove("attempt");
                     self.save_ctx(&row, &ctx)?;
                     self.catalog
                         .record_swap_step(key, season, episode, step, (self.now)())?;
@@ -350,7 +342,6 @@ impl ProbeCycle {
                     reason,
                     restore_disk,
                 }) => {
-                    ctx.remove("attempt");
                     // The intent is recorded before the first write.
                     ctx.insert("drop_reason".into(), json!(reason));
                     ctx.insert("drop_restore".into(), json!(restore_disk));
@@ -885,6 +876,121 @@ impl ProbeCycle {
     }
 }
 
+/// Disk-owned episodes with a file, not yet probed or locked, in a fixed
+/// order, stopping once `limit` are found so a cap of 1-3 probes does not list
+/// every series. Reads only.
+pub(crate) fn candidate_episodes<A: ReadApi + ?Sized>(
+    disk: &A,
+    catalog: &Catalog,
+    now: i64,
+    limit: usize,
+) -> Result<Vec<(String, Value, Value)>, SwapError> {
+    let mut out = Vec::new();
+    if limit == 0 {
+        return Ok(out);
+    }
+    let mut all = disk.list_series()?;
+    all.sort_by_key(series_key);
+    for series in all {
+        let key = series_key(&series);
+        if !key.starts_with("tvdb:") {
+            continue;
+        }
+        let mut episodes: Vec<Value> = disk
+            .list_episodes(id_of(&series))?
+            .into_iter()
+            .filter(|e| {
+                e.get("hasFile") == Some(&Value::Bool(true))
+                    && e.get("monitored") == Some(&Value::Bool(true))
+                    && geti_of(e, "episodeFileId") != 0
+            })
+            .collect();
+        episodes.sort_by_key(|e| season_episode(e).unwrap_or((u32::MAX, u32::MAX)));
+        for episode in episodes {
+            let Ok((season, number)) = season_episode(&episode) else {
+                continue;
+            };
+            if catalog.swap(&key, season, number)?.is_some() {
+                continue;
+            }
+            if catalog.episode_locked(&key, season, number, now)? {
+                continue;
+            }
+            out.push((key.clone(), series.clone(), episode));
+            if out.len() >= limit {
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// nzb episode ids of the open to-nzb probes, for the planner: a probe's
+/// nzb episode is never resolved. Catalogue reads only.
+pub(crate) fn open_probe_episode_ids(
+    catalog: &Catalog,
+) -> Result<std::collections::BTreeSet<i64>, SwapError> {
+    let mut ids = std::collections::BTreeSet::new();
+    for row in catalog.active_swaps()? {
+        if row.direction != DIR_TO_NZB {
+            continue;
+        }
+        let text = catalog.swap_ctx(&row.series_key, row.season, row.episode)?;
+        if let Ok(Value::Object(ctx)) = serde_json::from_str::<Value>(&text)
+            && let Some(id) = ctx.get("nzb_episode_id").and_then(Value::as_i64)
+        {
+            ids.insert(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Dry-run preview of the probe: reads only, logs what a live cycle would
+/// start. `disk` and `nzb` are the GET-only slice, so nothing here can write,
+/// and the catalogue is only read (the day's count is not bumped).
+pub(crate) fn preview_probes<D, N>(
+    disk: &D,
+    nzb: &N,
+    catalog: &Catalog,
+    probes_per_day: u32,
+    nzb_root_folder: Option<&str>,
+    now: i64,
+) -> Result<usize, SwapError>
+where
+    D: ReadApi + ?Sized,
+    N: ReadApi + ?Sized,
+{
+    let room = i64::from(probes_per_day) - i64::from(catalog.swap_starts_today(PROBE_COUNT, now)?);
+    if room <= 0 {
+        return Ok(0);
+    }
+    if nzb_root_folder.is_none() {
+        log::warn!("dry-run probe: the nzb root folder is not set; no probe would start");
+        return Ok(0);
+    }
+    let candidates = candidate_episodes(
+        disk,
+        catalog,
+        now,
+        usize::try_from(room).unwrap_or(usize::MAX),
+    )?;
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+    let nzb_keys: Vec<String> = nzb.list_series()?.iter().map(series_key).collect();
+    for (key, _series, episode) in &candidates {
+        let Ok((season, number)) = season_episode(episode) else {
+            continue;
+        };
+        log::info!(
+            "dry-run probe would start {} add_series={} then=monitor,search",
+            fields(key, season, number, None),
+            !nzb_keys.contains(key)
+        );
+    }
+    Ok(candidates.len())
+}
+
 enum Verdict {
     Pass,
     Wait(String),
@@ -931,4 +1037,48 @@ fn quality_order(profile: &Value) -> BTreeMap<i64, usize> {
 /// `quality.quality.id` of an episode file.
 fn quality_id(file: &Value) -> Option<i64> {
     file.get("quality")?.get("quality")?.get("id")?.as_i64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nzbvfs_arr::ArrError;
+    use std::cell::Cell;
+
+    struct Fake {
+        calls: Cell<usize>,
+    }
+    impl ReadApi for Fake {
+        fn list_series(&self) -> Result<Vec<Value>, ArrError> {
+            Ok((1..=10)
+                .map(|n| json!({"id": n, "tvdbId": n, "title": format!("S{n}")}))
+                .collect())
+        }
+        fn list_tags(&self) -> Result<Vec<Value>, ArrError> {
+            Ok(vec![])
+        }
+        fn list_episodes(&self, series_id: i64) -> Result<Vec<Value>, ArrError> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(vec![json!({"id": series_id * 10, "seriesId": series_id,
+                "seasonNumber": 1, "episodeNumber": 1, "hasFile": true,
+                "monitored": true, "episodeFileId": 5})])
+        }
+    }
+
+    #[test]
+    fn candidates_stop_at_the_limit() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        catalog.enable_sync_schema().unwrap();
+        let fake = Fake {
+            calls: Cell::new(0),
+        };
+        let out = candidate_episodes(&fake, &catalog, 1_800_000_000, 2).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(fake.calls.get(), 2, "later series are not listed");
+        assert!(
+            candidate_episodes(&fake, &catalog, 0, 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
