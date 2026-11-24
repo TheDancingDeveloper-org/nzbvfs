@@ -63,6 +63,8 @@ pub struct Response {
     pub status: u16,
     pub content_type: String,
     pub body: Vec<u8>,
+    /// Extra header lines (name, value), e.g. `Set-Cookie`.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Response {
@@ -71,6 +73,7 @@ impl Response {
             status,
             content_type: content_type.into(),
             body: body.into(),
+            headers: Vec::new(),
         }
     }
 
@@ -130,19 +133,24 @@ async fn write_response(stream: &mut TcpStream, response: &Response) -> io::Resu
     let reason = match response.status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         405 => "Method Not Allowed",
         404 => "Not Found",
         503 => "Service Unavailable",
         _ => "Unknown",
     };
-    let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nPragma: no-cache\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nPragma: no-cache\r\nConnection: close\r\n",
         response.status,
         reason,
         response.content_type,
         response.body.len()
     );
+    for (name, value) in &response.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(&response.body).await?;
     stream.flush().await

@@ -1,9 +1,12 @@
 //! The GUI status API (WI-4545, design `docs/design/gui-2026-11-24.md` §4).
 //!
-//! Read-only JSON under `/api/ui/`, plus three safe POSTs (re-check a title,
-//! pause and resume intake). By operator decision there is no login on these
-//! routes: they are not behind the SAB API key. Every POST passes a
-//! same-origin check instead, and nothing here returns a secret.
+//! JSON under `/api/ui/`. By operator decision (2026-11-24) reads are open:
+//! every GET needs no key. Every state-changing route (re-check a title,
+//! pause and resume intake) needs the API key, as an `X-Api-Key` header or as
+//! the HttpOnly, SameSite=Strict cookie that `POST /api/ui/session` sets after
+//! the key is submitted once. Without either it answers 401. A cookie-
+//! authenticated POST must also carry a same-origin `Origin` or `Referer`.
+//! Nothing here returns the key.
 
 use super::*;
 
@@ -24,13 +27,39 @@ fn bad(status: u16, message: &str) -> Response {
 
 /// A browser sends `Origin` on every cross-origin POST and on same-origin
 /// ones from modern engines. When it is present its host must be ours.
-fn same_origin(request: &Request) -> bool {
-    let Some(origin) = request.header("origin") else {
-        return true;
+/// With neither header, only a header-key client (`strict` false) passes.
+fn same_origin(request: &Request, strict: bool) -> bool {
+    let Some(origin) = request
+        .header("origin")
+        .or_else(|| request.header("referer"))
+    else {
+        return !strict;
     };
     let host = request.header("host").unwrap_or("");
-    let origin_host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    let rest = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    let origin_host = rest.split('/').next().unwrap_or("");
     !host.is_empty() && origin_host.eq_ignore_ascii_case(host)
+}
+
+const COOKIE: &str = "nzbvfs_ui";
+
+/// The session cookie value: derived from the key, never the key itself.
+fn session_token(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest([b"nzbvfs-ui-session\0".as_slice(), key.as_bytes()].concat());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn cookie_value(request: &Request) -> Option<&str> {
+    request.header("cookie")?.split(';').find_map(|pair| {
+        let (name, value) = pair.trim().split_once('=')?;
+        (name == COOKIE).then_some(value)
+    })
+}
+
+enum Auth {
+    Header,
+    Cookie,
 }
 
 fn limit_of(request: &Request) -> usize {
@@ -62,6 +91,61 @@ impl<S: ByteSource + 'static> SabService<S> {
         self.inner.sync_enabled.get().copied().unwrap_or(false)
     }
 
+    fn ui_auth(&self, request: &Request) -> Option<Auth> {
+        let key = &self.inner.config.api_key;
+        if let Some(given) = request.header("x-api-key")
+            && !key.is_empty()
+            && constant_eq(given, key)
+        {
+            return Some(Auth::Header);
+        }
+        if let Some(given) = cookie_value(request)
+            && !key.is_empty()
+            && constant_eq(given, &session_token(key))
+        {
+            return Some(Auth::Cookie);
+        }
+        None
+    }
+
+    /// 401 without a key, 403 for a cookie POST that is not same-origin.
+    fn ui_guard(&self, request: &Request) -> Option<Response> {
+        match self.ui_auth(request) {
+            None => Some(bad(401, "api key required")),
+            Some(auth) if !same_origin(request, matches!(auth, Auth::Cookie)) => {
+                Some(bad(403, "cross-origin request refused"))
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// `POST /api/ui/session`: trade the key (header or `{"key":..}` body) for
+    /// the cookie. The key is not echoed.
+    fn ui_session(&self, request: &Request) -> Response {
+        let key = &self.inner.config.api_key;
+        let given = request.header("x-api-key").map(str::to_string).or_else(|| {
+            serde_json::from_slice::<Value>(&request.body)
+                .ok()
+                .and_then(|v| v["key"].as_str().map(str::to_string))
+        });
+        let ok = given.is_some_and(|g| !key.is_empty() && constant_eq(&g, key));
+        if !ok {
+            return bad(401, "api key required");
+        }
+        if !same_origin(request, false) {
+            return bad(403, "cross-origin request refused");
+        }
+        let mut response = Response::json(200, &json!({"ok": true}));
+        response.headers.push((
+            "Set-Cookie".into(),
+            format!(
+                "{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/api/ui/",
+                session_token(key)
+            ),
+        ));
+        response
+    }
+
     pub(super) async fn ui(&self, request: &Request) -> Response {
         let route = request.path.strip_prefix(PREFIX).unwrap_or("");
         let route = route.trim_end_matches('/');
@@ -77,15 +161,16 @@ impl<S: ByteSource + 'static> SabService<S> {
             (["sync"], true, _) if self.sync_enabled() => {
                 Response::json(200, &json!({"enabled": true, "step": null}))
             }
+            (["session"], _, true) => self.ui_session(request),
             (["library", id, "recheck"], _, true) => {
-                if !same_origin(request) {
-                    return bad(403, "cross-origin request refused");
+                if let Some(refused) = self.ui_guard(request) {
+                    return refused;
                 }
                 self.ui_recheck(id)
             }
             (["intake", action @ ("pause" | "resume")], _, true) => {
-                if !same_origin(request) {
-                    return bad(403, "cross-origin request refused");
+                if let Some(refused) = self.ui_guard(request) {
+                    return refused;
                 }
                 self.inner
                     .paused
@@ -264,7 +349,10 @@ impl<S: ByteSource + 'static> SabService<S> {
                 let items: Vec<Value> = rows.iter().map(|row| self.library_json(row)).collect();
                 Response::json(200, &json!({"items": items, "total": total}))
             }
-            Err(error) => bad(503, &error.to_string()),
+            Err(error) => {
+                log::warn!("nzbvfs: ui library query failed: {error}");
+                bad(503, "library unavailable")
+            }
         }
     }
 
@@ -275,7 +363,10 @@ impl<S: ByteSource + 'static> SabService<S> {
         let nzo = match self.inner.catalog.member_by_id(id) {
             Ok(Some(member)) if member.state == State::Ready => member.sab_nzo_id,
             Ok(_) => None,
-            Err(error) => return bad(503, &error.to_string()),
+            Err(error) => {
+                log::warn!("nzbvfs: ui recheck lookup failed: {error}");
+                return bad(503, "library unavailable");
+            }
         };
         let Some(nzo) = nzo else {
             return not_found();
