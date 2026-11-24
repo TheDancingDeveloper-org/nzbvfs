@@ -227,6 +227,29 @@ pub fn set_repair_budget_window_ms(ms: u64) {
     BUDGET_WINDOW_MS_OVERRIDE.store(ms, Ordering::Relaxed);
 }
 
+static RECHECK_PANIC_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Test hook: make the re-check of this release panic.
+#[doc(hidden)]
+pub fn set_recheck_panic_for(id: Option<&str>) {
+    if let Ok(mut slot) = RECHECK_PANIC_ID.lock() {
+        *slot = id.map(str::to_string);
+    }
+}
+
+/// Forgets a release from the suspect queue when its re-check ends, however
+/// it ends.
+struct RecheckGuard<S: ByteSource> {
+    engine: Arc<Engine<S>>,
+    nzo_id: String,
+}
+
+impl<S: ByteSource> Drop for RecheckGuard<S> {
+    fn drop(&mut self) {
+        self.engine.finish_recheck(&self.nzo_id);
+    }
+}
+
 /// How many resumed jobs run at once after a restart.
 pub const RESUME_CONCURRENCY: usize = 12;
 
@@ -1095,15 +1118,33 @@ impl<S: ByteSource + 'static> SabService<S> {
         let ids = self.inner.engine.take_recheck_requests();
         let mut done = 0;
         for nzo_id in ids {
-            self.recheck_release(&nzo_id).await;
-            // Finished (or impossible): forget it so `seen` stays bounded.
-            self.inner.engine.finish_recheck(&nzo_id);
+            // Each re-check runs in its own task so a panic is contained;
+            // the guard forgets the id on every outcome (finished, failed,
+            // panicked or cancelled) so `seen` stays bounded.
+            let guard = RecheckGuard {
+                engine: self.inner.engine.clone(),
+                nzo_id: nzo_id.clone(),
+            };
+            let service = self.clone();
+            let id = nzo_id.clone();
+            let task = tokio::spawn(async move { service.recheck_release(&id).await });
+            if let Err(error) = task.await {
+                log::error!("nzbvfs: suspect re-check nzo={nzo_id} failed: {error}");
+            }
+            drop(guard);
             done += 1;
         }
         done
     }
 
     async fn recheck_release(&self, nzo_id: &str) {
+        if RECHECK_PANIC_ID
+            .lock()
+            .map(|id| id.as_deref() == Some(nzo_id))
+            .unwrap_or(false)
+        {
+            panic!("injected re-check panic for {nzo_id}");
+        }
         let Ok(rows) = self.inner.catalog.members_for_nzo(nzo_id) else {
             return;
         };

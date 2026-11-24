@@ -842,10 +842,7 @@ impl<S: ByteSource> Volume<S> {
                 outcome.decoded,
             )),
             Ok(Ok(Err(RepairFailure::Busy))) => Err(ReadError::RepairPending { id }),
-            Ok(Ok(Err(RepairFailure::NotCovered))) => Err(ReadError::RepairNotCovered),
-            Ok(Ok(Err(failure))) => Err(ReadError::Repair {
-                detail: failure.to_string(),
-            }),
+            Ok(Ok(Err(failure))) => Err(failure.into()),
             Ok(Err(join)) => Err(ReadError::Repair {
                 detail: format!("repair task failed: {join}"),
             }),

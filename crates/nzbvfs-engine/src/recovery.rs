@@ -1850,8 +1850,11 @@ impl RepairSink for NullRepairSink {
 
 impl From<RepairFailure> for ReadError {
     fn from(failure: RepairFailure) -> Self {
-        ReadError::Repair {
-            detail: failure.to_string(),
+        match failure {
+            RepairFailure::NotCovered => ReadError::RepairNotCovered,
+            other => ReadError::Repair {
+                detail: other.to_string(),
+            },
         }
     }
 }
@@ -1861,6 +1864,24 @@ impl From<RepairFailure> for OpenError {
         OpenError::InvalidLayout {
             detail: failure.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::*;
+
+    fn convert(failure: RepairFailure) -> Result<(), ReadError> {
+        Err(failure)?;
+        Ok(())
+    }
+
+    /// WI-4534: a `?`-converted NotCovered is typed, hence suspect.
+    #[test]
+    fn a_converted_not_covered_is_suspect() {
+        let error = convert(RepairFailure::NotCovered).unwrap_err();
+        assert!(matches!(error, ReadError::RepairNotCovered), "{error:?}");
+        assert!(crate::suspect::is_suspect_failure(&error));
     }
 }
 

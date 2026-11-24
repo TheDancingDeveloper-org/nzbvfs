@@ -1970,3 +1970,48 @@ async fn a_suspect_release_gets_one_full_pass_and_is_failed_back() {
             .contains("articles missing")
     );
 }
+
+/// WI-4534: a re-check that panics must not kill the drain; the next release
+/// is still re-checked and the panicked id leaves `seen`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panicking_recheck_does_not_stop_the_drain() {
+    let fixture = fixture_release(false).await;
+    let nzb = fixture.nzb.clone();
+    let missing: std::collections::HashSet<String> =
+        ["<fixture@nzbvfs.invalid>".to_string()].into();
+    let harness = start_service_stat(
+        fixture,
+        Arc::new(tokio::sync::Semaphore::new(1 << 20)),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+        COMPLETE_DIR,
+        None,
+        Some(missing),
+        Default::default(),
+    )
+    .await;
+    let size = nzbvfs_nzb::Nzb::parse_bytes(&nzb).unwrap().total_bytes();
+    let engine = harness.service.engine();
+    for id in ["panic1", "after1"] {
+        insert_job(&harness, id, "tv", 1_000, &nzb, true);
+        let release = engine.reopen(id, completed_layout(size), None).unwrap();
+        let member = release.member(0).unwrap();
+        let mut buf = vec![0u8; 64];
+        for _ in 0..3 {
+            assert!(member.read_at(0, &mut buf).await.is_err());
+        }
+    }
+    assert_eq!(engine.recheck_tracked(), 2);
+
+    nzbvfs_sab::set_recheck_panic_for(Some("panic1"));
+    let done = harness.service.drain_rechecks().await;
+    nzbvfs_sab::set_recheck_panic_for(None);
+
+    assert_eq!(done, 2, "the drain went past the panic");
+    assert_eq!(engine.recheck_tracked(), 0, "panicked id left seen");
+    let rows = harness.catalog.members_for_nzo("after1").unwrap();
+    assert!(
+        rows.iter().all(|row| row.state == State::Failed),
+        "next release was re-checked: {rows:?}"
+    );
+}
