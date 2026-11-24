@@ -418,6 +418,8 @@ pub struct StreamTracker {
     /// progress (a read served, or the reads were dispatched to an idle
     /// stream). One stall interval per stream, however many reads share it.
     waiting_since: Option<Instant>,
+    /// Bytes served to the client over the stream's life (status API).
+    served_total: u64,
 }
 
 impl StreamTracker {
@@ -435,6 +437,19 @@ impl StreamTracker {
             pending: 0,
             in_flight: 0,
             waiting_since: None,
+            served_total: 0,
+        }
+    }
+
+    /// A read-only view for the status API.
+    pub fn snapshot(&self, now: Instant) -> TrackerView {
+        TrackerView {
+            starting: matches!(self.phase, Phase::Starting { .. }),
+            in_flight: self.in_flight,
+            waiting_ms: self
+                .waiting_since
+                .map(|since| now.saturating_duration_since(since).as_millis() as u64),
+            served_total: self.served_total,
         }
     }
 
@@ -482,6 +497,7 @@ impl StreamTracker {
     /// real time and waits by design), which counts as suppressed instead.
     pub fn read_served(&mut self, metrics: &ViewerMetrics, len: u64, now: Instant) {
         self.in_flight = self.in_flight.saturating_sub(1);
+        self.served_total = self.served_total.saturating_add(len);
         match &mut self.phase {
             Phase::Starting {
                 kind,
@@ -525,11 +541,162 @@ impl StreamTracker {
     }
 }
 
+/// What [`StreamTracker::snapshot`] reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackerView {
+    pub starting: bool,
+    pub in_flight: u64,
+    /// How long reads have been outstanding without progress.
+    pub waiting_ms: Option<u64>,
+    pub served_total: u64,
+}
+
+/// A waiting stream is reported stalled after this long.
+const STALLED_AFTER_MS: u64 = 5_000;
+
+/// Who and what a stream is, fixed at open.
+#[derive(Clone, Debug)]
+pub struct StreamMeta {
+    pub path: String,
+    pub title: String,
+    pub pid: u32,
+    pub uid: u32,
+    pub started_at: i64,
+}
+
+/// One row of the status API's stream list.
+#[derive(Clone, Debug)]
+pub struct StreamRow {
+    pub id: u64,
+    pub meta: StreamMeta,
+    pub starting: bool,
+    pub in_flight: u64,
+    pub stalled: bool,
+    pub served_total: u64,
+    /// Bytes per second since the previous snapshot of this stream.
+    pub speed_bps: u64,
+}
+
+struct Entry {
+    meta: StreamMeta,
+    tracker: std::sync::Weak<Mutex<StreamTracker>>,
+    last: Option<(Instant, u64, u64)>,
+}
+
+/// The open streams, for the status API. Registered by the filesystem at
+/// `open`, removed at `release`; holds only weak references.
+#[derive(Default)]
+pub struct StreamRegistry {
+    next: AtomicU64,
+    entries: Mutex<std::collections::BTreeMap<u64, Entry>>,
+}
+
+impl StreamRegistry {
+    pub fn register(
+        &self,
+        meta: StreamMeta,
+        tracker: &std::sync::Arc<Mutex<StreamTracker>>,
+    ) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.insert(
+                id,
+                Entry {
+                    meta,
+                    tracker: std::sync::Arc::downgrade(tracker),
+                    last: None,
+                },
+            );
+        }
+        id
+    }
+
+    pub fn unregister(&self, id: u64) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.remove(&id);
+        }
+    }
+
+    /// Every live stream, oldest first.
+    pub fn snapshot(&self, now: Instant) -> Vec<StreamRow> {
+        let Ok(mut entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        entries.retain(|_, entry| entry.tracker.strong_count() > 0);
+        let mut rows = Vec::new();
+        for (id, entry) in entries.iter_mut() {
+            let Some(tracker) = entry.tracker.upgrade() else {
+                continue;
+            };
+            let view = tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot(now);
+            let speed_bps = match entry.last {
+                Some((at, bytes, speed)) => {
+                    let dt = now.saturating_duration_since(at);
+                    if dt >= Duration::from_secs(1) {
+                        let rate = (view.served_total.saturating_sub(bytes) as f64
+                            / dt.as_secs_f64()) as u64;
+                        entry.last = Some((now, view.served_total, rate));
+                        rate
+                    } else {
+                        speed
+                    }
+                }
+                None => {
+                    entry.last = Some((now, view.served_total, 0));
+                    0
+                }
+            };
+            rows.push(StreamRow {
+                id: *id,
+                meta: entry.meta.clone(),
+                starting: view.starting,
+                in_flight: view.in_flight,
+                stalled: view.waiting_ms.is_some_and(|ms| ms >= STALLED_AFTER_MS),
+                served_total: view.served_total,
+                speed_bps,
+            });
+        }
+        rows
+    }
+}
+
+static STREAMS: OnceLock<StreamRegistry> = OnceLock::new();
+
+/// The process-wide stream registry.
+pub fn streams() -> &'static StreamRegistry {
+    STREAMS.get_or_init(StreamRegistry::default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn registry_lists_and_drops_streams() {
+        let registry = StreamRegistry::default();
+        let metrics = ViewerMetrics::new(Instant::now());
+        let tracker =
+            std::sync::Arc::new(Mutex::new(StreamTracker::open(&metrics, Instant::now())));
+        let meta = StreamMeta {
+            path: "/a/b.mkv".into(),
+            title: "b".into(),
+            pid: 7,
+            uid: 1000,
+            started_at: 1,
+        };
+        let id = registry.register(meta, &tracker);
+        let rows = registry.snapshot(Instant::now());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].meta.pid, 7);
+        assert!(rows[0].starting && !rows[0].stalled);
+        registry.unregister(id);
+        assert!(registry.snapshot(Instant::now()).is_empty());
+    }
 
     fn secs(s: f64) -> Duration {
         Duration::from_secs_f64(s)

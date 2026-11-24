@@ -24,6 +24,9 @@ use tokio::sync::watch;
 use crate::http::{Handler, Request, Response};
 use crate::{http, multipart, xml};
 
+#[path = "ui.rs"]
+mod ui;
+
 /// The SAB version Sonarr's version regex parses. Sonarr requires >= 0.7.0 and
 /// uses the version only to gate legacy paths; 5.0.4 keeps those paths off.
 pub const VERSION: &str = "5.0.4";
@@ -296,6 +299,7 @@ struct Inner<S: ByteSource> {
     catalog: Catalog,
     engine: Arc<Engine<S>>,
     paused: AtomicBool,
+    sync_enabled: OnceLock<bool>,
     history_update: AtomicI64,
     cache_probe: OnceLock<Arc<dyn Fn() -> CacheHealth + Send + Sync>>,
     mount_probe: OnceLock<MountProbe>,
@@ -333,6 +337,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                 catalog,
                 engine,
                 paused: AtomicBool::new(false),
+                sync_enabled: OnceLock::new(),
                 history_update: AtomicI64::new(1),
                 cache_probe: OnceLock::new(),
                 mount_probe: OnceLock::new(),
@@ -401,6 +406,8 @@ impl<S: ByteSource + 'static> SabService<S> {
             self.health().await
         } else if request.path == "/metrics" {
             self.metrics()
+        } else if request.path.starts_with("/api/ui/") {
+            self.ui(request).await
         } else if request.path == HEALTH_MEMBERS_PATH {
             self.health_members(request)
         } else {
@@ -990,6 +997,11 @@ impl<S: ByteSource + 'static> SabService<S> {
         release_dir: String,
         category: String,
     ) {
+        // Paused intake holds new work: the row stays Pending, so Sonarr sees
+        // it queued, not failed.
+        while self.inner.paused.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         self.inner.counters.opens.fetch_add(1, Ordering::Relaxed);
         let _active = ActiveIntake::new(&self.inner.counters.intake_active);
         let nzb = match Nzb::parse_bytes(&nzb_bytes) {

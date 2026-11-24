@@ -554,6 +554,17 @@ impl Telemetry {
             .insert(provider.to_string(), (cap, gauge));
     }
 
+    /// Every registered provider as `(name, cap, in_flight)`, by name.
+    pub fn provider_slots_snapshot(&self) -> Vec<(String, usize, usize)> {
+        let map = self
+            .provider_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .map(|(name, (cap, gauge))| (name.clone(), *cap, gauge.load(Ordering::Relaxed)))
+            .collect()
+    }
+
     /// Requests outstanding against one provider now.
     pub fn provider_in_flight(&self, provider: &str) -> usize {
         let map = self

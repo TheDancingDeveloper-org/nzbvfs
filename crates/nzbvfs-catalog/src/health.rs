@@ -57,6 +57,16 @@ fn read_health(row: &Row<'_>, base: usize) -> rusqlite::Result<Option<Health>> {
     }))
 }
 
+/// One ready title in the library list.
+#[derive(Clone, Debug)]
+pub struct LibraryRow {
+    pub id: i64,
+    pub path: String,
+    pub size: u64,
+    pub nzo_id: Option<String>,
+    pub health: Option<Health>,
+}
+
 fn text(error: CatalogError) -> String {
     error.to_string()
 }
@@ -117,6 +127,48 @@ impl Catalog {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(CatalogError::from)
+    }
+
+    /// Ready members for the status API's library list, newest id first,
+    /// optionally filtered to one health state (`unchecked` also matches a
+    /// member with no audit row). Returns the page and the filtered total.
+    pub fn library_page(
+        &self,
+        state: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<(Vec<LibraryRow>, u64)> {
+        let connection = self.lock()?;
+        let filter = "m.state = 'ready' AND (?1 IS NULL
+             OR (?1 = 'unchecked' AND (h.member_id IS NULL OR h.state = 'unchecked'))
+             OR h.state = ?1)";
+        let total: i64 = connection.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM members m
+                 LEFT JOIN member_health h ON h.member_id = m.id WHERE {filter}"
+            ),
+            params![state],
+            |row| row.get(0),
+        )?;
+        let sql = format!(
+            "SELECT m.id, m.path, m.size, m.sab_nzo_id, {HEALTH_COLUMNS}
+             FROM members m LEFT JOIN member_health h ON h.member_id = m.id
+             WHERE {filter} ORDER BY m.id DESC LIMIT ?2 OFFSET ?3"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(params![state, limit, offset], |row| {
+            Ok(LibraryRow {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                size: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                nzo_id: row.get(3)?,
+                health: read_health(row, 4)?,
+            })
+        })?;
+        let rows = rows
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(CatalogError::from)?;
+        Ok((rows, total.max(0) as u64))
     }
 
     /// How many audited members sit in each health state. States with no
