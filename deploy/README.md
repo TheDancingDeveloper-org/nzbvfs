@@ -71,3 +71,9 @@ docker run --rm \
   -v "$PWD/test-config.json:/run/nzbvfs/config.json:ro" \
   nzbvfs:test
 ```
+
+## Compose stack
+
+`deploy/compose/` holds the reference compose file (streaming mode by default,
+the nzb arr instances under the `nzb-arr` profile), `.env.example`, and the
+T13 smoke script. See the README quick start.

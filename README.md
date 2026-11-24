@@ -58,8 +58,66 @@ a later decision.
 
 ## Quick start
 
-nzbvfs is one container. It needs `/dev/fuse` and `CAP_SYS_ADMIN` to mount.
-Keep the mount, the cache and the state in sibling directories, never the
+The reference stack is `deploy/compose/compose.yaml`. It runs nzbvfs against
+your Usenet provider directly (no NNTP proxy), and every setting comes from one
+env file, so nothing needs the GUI. Needs Docker with Compose v2, `/dev/fuse`,
+and a Linux host.
+
+Prepare once:
+
+```sh
+cd deploy/compose
+cp .env.example .env          # fill in every <placeholder>; make keys with: openssl rand -hex 16
+mkdir -p data/mnt data/cache data/state
+sudo mount --bind data/mnt data/mnt && sudo mount --make-rshared data/mnt
+```
+
+The last line makes the host directory a shared mount, so the FUSE mount nzbvfs
+creates inside its container is visible in the arr containers. (If your data
+directory already sits on a shared mount, skip it.)
+
+### Streaming mode (default)
+
+nzbvfs plus one Sonarr. Sonarr is wired to nzbvfs as its SABnzbd client and
+gets its root folder from the env file; sync is off and there is no disk
+fallback. A release that cannot be streamed is reported Failed and Sonarr grabs
+another.
+
+```sh
+docker compose --env-file .env up -d --wait
+docker compose --env-file .env --profile radarr up -d --wait   # optional: add Radarr
+```
+
+Open Sonarr at `http://127.0.0.1:8989`, add your indexers and a series, and
+grab. Files appear under `/mnt/nzbvfs/complete/tv/<release>/` and import by
+rename. Point Plex at the same mount, at the same path.
+
+### Existing-library mode
+
+You keep your own Sonarr/Radarr and their disk library, untouched. The
+`nzb-arr` profile adds a second Sonarr and Radarr (ports 8990 and 7879), wired
+to nzbvfs the same way:
+
+```sh
+docker compose --env-file .env --profile nzb-arr up -d --wait
+```
+
+Add your indexers to the nzb instances (they do not copy settings from your
+existing arr yet). The in-app sync that moves episodes between the two arrs
+is a separate, flagged feature and is not part of this stack.
+
+### Checking it works (T13)
+
+`deploy/compose/smoke-t13.sh <small.nzb>` is the documented manual run of the
+compose smoke test: it brings the streaming stack up, checks the Sonarr
+download client, submits an NZB and reads the first MiB of the published file
+from inside the Sonarr container. It needs a real provider and an NZB the
+provider still has.
+
+### Single container
+
+nzbvfs alone, with `docker run`: it needs `/dev/fuse` and `CAP_SYS_ADMIN` to
+mount. Keep the mount, the cache and the state in sibling directories, never the
 cache or state inside the mount (mounting over the parent would hide the
 catalogue):
 
