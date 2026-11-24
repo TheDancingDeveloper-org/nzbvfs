@@ -5,15 +5,23 @@
 //! cannot write: it is built on [`ReadApi`], which has no write methods.
 
 mod config;
+mod diskswap;
+mod health;
 mod metrics;
 mod plan;
 mod service;
 mod swap;
 mod syncer;
+mod time;
 
 pub use config::{
     ConfigError, InstanceSettings, Ladder, SyncConfig, SyncSettings, WRITES_IMPLEMENTED,
 };
+pub use diskswap::{
+    DIR_FAIL_BACK, DIR_TO_DISK, LOCK_SECS, REGRAB_WINDOW_SECS, SwapCycle, SwapError, SwapResult,
+    SwapSettings,
+};
+pub use health::{CatalogHealth, HealthError, HealthSource, Member, Snapshot};
 pub use metrics::{Metrics, PREFIX};
 pub use plan::{
     Action, EpisodeAction, EpisodeLists, Plan, PlanningError, SharedSeries, episode_file_count,
