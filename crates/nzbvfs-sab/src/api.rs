@@ -26,6 +26,7 @@ use crate::{http, multipart, xml};
 
 #[path = "ui.rs"]
 mod ui;
+pub use ui::{EpisodeOwner, SyncSnapshot, SyncViewFn};
 #[path = "web.rs"]
 pub mod web;
 
@@ -302,6 +303,7 @@ struct Inner<S: ByteSource> {
     engine: Arc<Engine<S>>,
     paused: AtomicBool,
     sync_enabled: OnceLock<bool>,
+    sync_view: OnceLock<ui::SyncViewFn>,
     settings: OnceLock<crate::settings::SettingsResolver>,
     history_update: AtomicI64,
     cache_probe: OnceLock<Arc<dyn Fn() -> CacheHealth + Send + Sync>>,
@@ -348,6 +350,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                 engine,
                 paused: AtomicBool::new(false),
                 sync_enabled: OnceLock::new(),
+                sync_view: OnceLock::new(),
                 settings: OnceLock::new(),
                 history_update: AtomicI64::new(1),
                 cache_probe: OnceLock::new(),
