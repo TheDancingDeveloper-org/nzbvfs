@@ -26,6 +26,8 @@ use crate::{http, multipart, xml};
 
 #[path = "ui.rs"]
 mod ui;
+#[path = "web.rs"]
+pub mod web;
 
 /// The SAB version Sonarr's version regex parses. Sonarr requires >= 0.7.0 and
 /// uses the version only to gate legacy paths; 5.0.4 keeps those paths off.
@@ -408,6 +410,8 @@ impl<S: ByteSource + 'static> SabService<S> {
             self.metrics()
         } else if request.path.starts_with("/api/ui/") {
             self.ui(request).await
+        } else if let Some(page) = self.web(request).await {
+            page
         } else if request.path == HEALTH_MEMBERS_PATH {
             self.health_members(request)
         } else {
