@@ -62,7 +62,7 @@ enum Auth {
     Cookie,
 }
 
-fn limit_of(request: &Request) -> usize {
+pub(super) fn limit_of(request: &Request) -> usize {
     match unsigned_param(request, "limit") {
         0 => DEFAULT_LIMIT,
         n => n.min(MAX_LIMIT),
@@ -200,7 +200,7 @@ impl<S: ByteSource + 'static> SabService<S> {
         })
     }
 
-    async fn ui_status(&self) -> Response {
+    pub(super) async fn ui_status(&self) -> Response {
         let mounted = self.mount_is_live().await;
         let slots = nzbvfs_article::telemetry::global().provider_slots_snapshot();
         let in_use: usize = slots.iter().map(|(_, _, used)| used).sum();
@@ -231,7 +231,7 @@ impl<S: ByteSource + 'static> SabService<S> {
         )
     }
 
-    fn ui_streams(&self) -> Response {
+    pub(super) fn ui_streams(&self) -> Response {
         let rows = nzbvfs_article::viewer::streams().snapshot(Instant::now());
         let list: Vec<Value> = rows
             .into_iter()
@@ -260,7 +260,7 @@ impl<S: ByteSource + 'static> SabService<S> {
         Response::json(200, &Value::Array(list))
     }
 
-    fn ui_queue(&self, request: &Request) -> Response {
+    pub(super) fn ui_queue(&self, request: &Request) -> Response {
         let wanted = request.param("state").unwrap_or("");
         if !matches!(wanted, "" | "queued" | "active" | "completed" | "failed") {
             return bad(400, "state must be queued, active, completed or failed");
@@ -335,7 +335,7 @@ impl<S: ByteSource + 'static> SabService<S> {
         })
     }
 
-    fn ui_library(&self, request: &Request) -> Response {
+    pub(super) fn ui_library(&self, request: &Request) -> Response {
         let health = request.param("health").filter(|value| !value.is_empty());
         if let Some(value) = health
             && HealthState::parse(value).is_none()
