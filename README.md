@@ -18,6 +18,7 @@ Everything below describes the system as it is on `main`. The detail is in
 | [`docs/current/design.md`](docs/current/design.md) | Components, the data flow from Sonarr grab to NNTP, archives, repair, the auditor, the catalogue, arr-sync |
 | [`docs/current/findings.md`](docs/current/findings.md) | What we measured and learned, with numbers, and the policy for incomplete releases |
 | [`docs/current/operations.md`](docs/current/operations.md) | Deploy, rollback, bench scripts, metrics, verification |
+| [`docs/design/`](docs/design/README.md) | Target designs (not yet implemented): product target and in-app GUI |
 
 Older docs (`docs/handover-2026-11-19*.md`, `docs/state-and-plan-2026-11-19.md`,
 `docs/handover/2026-11-23/`) are kept as history; where they overlap with
