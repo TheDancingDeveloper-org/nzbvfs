@@ -393,6 +393,11 @@ async fn run() -> io::Result<()> {
         .map(PathBuf::from)
         .or_else(|| config.fuse.as_ref().map(|f| f.complete_dir.clone()))
         .filter(|dir| !dir.as_os_str().is_empty());
+    validate_startup_paths(
+        fuse_mountpoint.as_deref(),
+        fuse_complete_dir.as_deref(),
+        setting("sab.listen").as_deref(),
+    )?;
     let (uid, gid) = config
         .fuse
         .as_ref()
@@ -842,6 +847,27 @@ async fn run() -> io::Result<()> {
     Ok(())
 }
 
+/// Apply the GUI's value rules to the resolved mount and listen values, so a
+/// bad env or config value fails at start-up naming the key, never the value.
+fn validate_startup_paths(
+    mountpoint: Option<&std::path::Path>,
+    complete_dir: Option<&std::path::Path>,
+    listen: Option<&str>,
+) -> io::Result<()> {
+    use nzbvfs_catalog::rules;
+    if let Some(path) = mountpoint {
+        rules::check_path("mount.path", &path.to_string_lossy()).map_err(invalid)?;
+    }
+    if let Some(dir) = complete_dir {
+        rules::normalize_complete_dir("mount.complete_dir", &dir.to_string_lossy())
+            .map_err(invalid)?;
+    }
+    if let Some(listen) = listen {
+        rules::check_listen("sab.listen", listen).map_err(invalid)?;
+    }
+    Ok(())
+}
+
 /// `complete_dir` is a path on the mount; SAB reports it rooted.
 fn absolute_complete_dir(dir: &std::path::Path) -> String {
     let path = if dir.is_absolute() {
@@ -1025,6 +1051,56 @@ mod nntp_client_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn startup_validation_names_the_key_not_the_value() {
+        use std::path::Path;
+        let ok = super::validate_startup_paths(
+            Some(Path::new("/mnt/nzbvfs")),
+            Some(Path::new("/mnt/nzbvfs/complete")),
+            Some("0.0.0.0:8080"),
+        );
+        assert!(ok.is_ok());
+        assert!(super::validate_startup_paths(None, Some(Path::new("complete")), None).is_ok());
+        let e = super::validate_startup_paths(Some(Path::new("rel/secret")), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("mount.path") && !e.contains("secret"), "{e}");
+        let e = super::validate_startup_paths(None, Some(Path::new("/")), None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("mount.complete_dir"), "{e}");
+        let e = super::validate_startup_paths(None, None, Some("hostsecret"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("sab.listen") && !e.contains("hostsecret"), "{e}");
+    }
+
+    #[test]
+    fn startup_paths_reject_bad_values_naming_the_key_not_the_value() {
+        use std::path::Path;
+        assert!(
+            super::validate_startup_paths(
+                Some(Path::new("/mnt/nzbvfs")),
+                Some(Path::new("/mnt/nzbvfs/complete")),
+                Some("0.0.0.0:8080")
+            )
+            .is_ok()
+        );
+        assert!(super::validate_startup_paths(None, Some(Path::new("complete")), None).is_ok());
+        let e = super::validate_startup_paths(Some(Path::new("rel-secret")), None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("mount.path") && !e.contains("rel-secret"), "{e}");
+        let e = super::validate_startup_paths(None, Some(Path::new("/")), None)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("mount.complete_dir"), "{e}");
+        let e = super::validate_startup_paths(None, None, Some("bogus-host"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("sab.listen") && !e.contains("bogus-host"), "{e}");
+    }
+
     use super::parse_flag;
 
     #[test]

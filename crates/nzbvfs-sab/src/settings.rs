@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use nzbvfs_catalog::Catalog;
-use nzbvfs_catalog::rules::{check_listen, check_path, check_url};
+use nzbvfs_catalog::rules::{check_listen, check_path, check_url, normalize_complete_dir};
 use serde_json::Value;
 
 /// How a value is validated on write.
@@ -389,18 +389,22 @@ pub fn cross_check(get: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
         return Ok(());
     }
     let set = |k: &str| get(k).is_some_and(|v| !v.trim().is_empty());
-    if [
+    let missing: Vec<&str> = [
         "sync.disk_url",
         "sync.disk_api_key",
         "sync.nzb_url",
         "sync.nzb_api_key",
     ]
-    .iter()
-    .all(|k| set(k))
-    {
+    .into_iter()
+    .filter(|k| !set(k))
+    .collect();
+    if missing.is_empty() {
         Ok(())
     } else {
-        Err("sync.enabled: set both Sonarr instances (URL and API key each) first".into())
+        Err(format!(
+            "sync.enabled: also set {} first",
+            missing.join(", ")
+        ))
     }
 }
 
@@ -413,7 +417,10 @@ pub fn validate(def: &SettingDef, raw: &str) -> Result<String, String> {
     match def.kind {
         Kind::Text => {
             match def.key {
-                "mount.path" | "mount.complete_dir" => check_path(def.key, value)?,
+                "mount.path" => check_path(def.key, value)?,
+                "mount.complete_dir" => {
+                    return normalize_complete_dir(def.key, value);
+                }
                 "sync.disk_url" | "sync.nzb_url" => check_url(def.key, value)?,
                 "sab.listen" => check_listen(def.key, value)?,
                 _ => {}

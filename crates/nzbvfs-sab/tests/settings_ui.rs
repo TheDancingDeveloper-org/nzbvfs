@@ -346,10 +346,13 @@ fn refused(svc: &SabService<NoArticles>, catalog: &Catalog, key: &str, value: &s
 fn invalid_paths_urls_listen_and_numbers_are_400_and_not_stored() {
     let catalog = Catalog::open_in_memory().unwrap();
     let svc = service(catalog.clone(), &[], Value::Null);
-    for key in ["mount.path", "mount.complete_dir"] {
-        for bad in ["relative/x", "/", "/a/../b"] {
-            refused(&svc, &catalog, key, bad);
-        }
+    for bad in ["relative/x", "/", "/a/../b"] {
+        refused(&svc, &catalog, "mount.path", bad);
+    }
+    // complete_dir is rooted rather than refused when relative (one rule with
+    // start-up), but root and `..` are still refused.
+    for bad in ["/", "/a/../b", "a/../b"] {
+        refused(&svc, &catalog, "mount.complete_dir", bad);
     }
     for key in ["sync.disk_url", "sync.nzb_url"] {
         for bad in [
@@ -358,6 +361,7 @@ fn invalid_paths_urls_listen_and_numbers_are_400_and_not_stored() {
             "http://u:p@h",
             "http://h/?k=1",
             "http://h/#f",
+            "http://h:abc",
         ] {
             refused(&svc, &catalog, key, bad);
         }
