@@ -15,8 +15,9 @@ const STYLE: &[u8] = include_bytes!("../ui/style.css");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-const PAGES: [(&str, &str); 5] = [
+const PAGES: [(&str, &str); 6] = [
     ("queue", "Queue and history"),
+    ("attention", "Attention"),
     ("streams", "Streams"),
     ("library", "Library"),
     ("providers", "Providers"),
@@ -107,6 +108,72 @@ fn text(value: &Value) -> String {
 
 fn tag(class: &str, label: &str) -> String {
     format!("<span class=\"tag {}\">{}</span>", esc(class), esc(label))
+}
+
+/// What each status badge means; shown as a legend and as badge tooltips.
+const HEALTH_LEGEND: [(&str, &str); 6] = [
+    ("healthy", "Last audit found every article readable."),
+    ("unchecked", "Not audited yet."),
+    (
+        "degraded",
+        "Some articles are missing but PAR2 can still repair the title.",
+    ),
+    (
+        "suspect",
+        "A read failed in a way that suggests damage (PAR2 does not cover a missing article); a full re-check is queued or ran.",
+    ),
+    (
+        "unplayable",
+        "Failed: articles are missing and the title cannot be played right now.",
+    ),
+    (
+        "unrecoverable",
+        "Failed: missing articles exceed what PAR2 can repair.",
+    ),
+];
+const JOB_LEGEND: [(&str, &str); 4] = [
+    ("queued", "Waiting for the intake lane."),
+    ("active", "Being checked now."),
+    (
+        "completed",
+        "Intake finished and the title is in the library.",
+    ),
+    (
+        "failed",
+        "Intake gave up; the reason is shown under the name.",
+    ),
+];
+
+fn legend(entries: &[(&str, &str)]) -> String {
+    let items: String = entries
+        .iter()
+        .map(|(k, v)| format!("<dt>{}</dt><dd>{}</dd>", esc(k), esc(v)))
+        .collect();
+    format!("<details class=\"legend\"><summary>Legend</summary><dl>{items}</dl></details>")
+}
+
+fn health_tag(class: &str, health: &str, audited: Option<i64>) -> String {
+    let base = HEALTH_LEGEND
+        .iter()
+        .find(|(k, _)| *k == health)
+        .map_or("", |(_, v)| *v);
+    let title = if health == "suspect" {
+        match audited {
+            Some(at) => format!(
+                "{base} Last re-check: {} UTC, result: still suspect.",
+                when(at)
+            ),
+            None => format!("{base} No re-check has completed yet."),
+        }
+    } else {
+        base.to_string()
+    };
+    format!(
+        "<span class=\"tag {}\" title=\"{}\">{}</span>",
+        esc(class),
+        esc(&title),
+        esc(health)
+    )
 }
 
 fn table(headers: &[&str], rows: Vec<String>, empty: &str) -> String {
@@ -293,6 +360,7 @@ impl<S: ByteSource + 'static> SabService<S> {
         let fragment = match name {
             "strip" => self.strip().await,
             "queue" => self.queue_panel(request),
+            "attention" => self.attention_panel(),
             "streams" => self.streams_panel(),
             "library" => self.library_panel(request),
             "providers" => self.providers_panel().await,
@@ -380,10 +448,10 @@ A value set by environment variable or config file wins and is locked.</p>",
         };
         let mut out = String::new();
         out.push_str(&format!(
-            "<div class=\"strip\"><span class=\"chip\"><b>Mount</b>{}</span>\
-<span class=\"chip\"><b>Provider</b>{} ({}/{} conn)</span>\
-<span class=\"chip\"><b>Intake</b>{} &middot; {} active, {} pending</span>\
-<span class=\"chip\"><b>Attention</b>{}</span>\
+            "<div class=\"strip\"><a class=\"chip\" href=\"/ui/providers\"><b>Mount</b>{}</a>\
+<a class=\"chip\" href=\"/ui/providers\"><b>Provider</b>{} ({}/{} conn)</a>\
+<a class=\"chip\" href=\"/ui/queue\"><b>Intake</b>{} &middot; {} active, {} pending</a>\
+<a class=\"chip\" href=\"/ui/attention\"><b>Attention</b>{}</a>\
 <button hx-post=\"/api/ui/intake/{action}\" hx-swap=\"none\">{}</button></div>",
             tag(if mount == "mounted" { "good" } else { "bad" }, &mount),
             esc(&provider),
@@ -453,13 +521,14 @@ A value set by environment variable or config file wins and is locked.</p>",
             )
         };
         format!(
-            "{}{}{}",
+            "{}{}{}{}",
             filters(
                 "queue",
                 "state",
                 &["queued", "active", "completed", "failed"],
                 current
             ),
+            legend(&JOB_LEGEND),
             table(
                 &["Name", "Category", "State", "Stage", "Updated"],
                 rows,
@@ -472,6 +541,52 @@ A value set by environment variable or config file wins and is locked.</p>",
                 items.len(),
                 &extra
             ),
+        )
+    }
+
+    /// Every item needing attention, with why and the safe action.
+    fn attention_panel(&self) -> String {
+        let data = Value::Array(self.attention());
+        let rows: Vec<String> = data
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|item| {
+                let kind = text(&item["kind"]);
+                let (why, class) = match kind.as_str() {
+                    "suspect" => ("A read failed in a way that suggests damage (PAR2 does not cover a missing article); a full re-check is queued or ran.", "warn"),
+                    "degraded" => ("Some articles are missing; PAR2 may repair them.", "warn"),
+                    "unplayable" => ("Articles are missing and the title cannot be played.", "bad"),
+                    "unrecoverable" => ("Missing articles exceed what PAR2 can repair.", "bad"),
+                    "repairing" => ("A PAR2 repair is running.", "info"),
+                    "stuck" => ("Intake has been pending for over an hour.", "warn"),
+                    "failed" => ("Intake failed (see detail).", "bad"),
+                    _ => ("Needs a look.", "warn"),
+                };
+                let id = text(&item["link"])
+                    .strip_prefix("/library?id=")
+                    .and_then(|n| n.parse::<i64>().ok());
+                let action = match id {
+                    Some(id) => format!(
+                        "<button hx-post=\"/api/ui/library/{id}/recheck\" hx-swap=\"none\">Re-check</button>"
+                    ),
+                    None => String::new(),
+                };
+                format!(
+                    "<tr><td>{}</td><td class=\"wrap\">{}</td><td class=\"wrap\">{}<span class=\"reason\">{}</span></td><td>{}</td><td>{action}</td></tr>",
+                    tag(class, &kind),
+                    esc(&text(&item["title"])),
+                    esc(why),
+                    esc(&text(&item["detail"])),
+                    esc(&item["since"].as_i64().map(when).unwrap_or_default()),
+                )
+            })
+            .collect();
+        table(
+            &["Kind", "Title", "Why", "Since", "Action"],
+            rows,
+            "Nothing needs attention.",
         )
     }
 
@@ -537,7 +652,7 @@ A value set by environment variable or config file wins and is locked.</p>",
 <td><button hx-post=\"/api/ui/library/{id}/recheck\" hx-swap=\"none\">Re-check</button></td></tr>",
                     esc(&text(&row["path"])),
                     human_bytes(row["size"].as_u64().unwrap_or(0)),
-                    tag(class, &health),
+                    health_tag(class, &health, row["last_audit_at"].as_i64()),
                     esc(&row["last_audit_at"].as_i64().map(when).unwrap_or_default()),
                     esc(&text(&row["repair_state"])),
                 )
@@ -557,8 +672,9 @@ A value set by environment variable or config file wins and is locked.</p>",
             format!("&health={}", esc(&clean_param(current, &options)))
         };
         format!(
-            "{}{}{}",
+            "{}{}{}{}",
             filters("library", "health", &options, current),
+            legend(&HEALTH_LEGEND),
             table(
                 &["Path", "Size", "Health", "Last audit", "Repair", ""],
                 rows,
