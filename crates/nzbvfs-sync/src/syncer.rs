@@ -1,0 +1,214 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use nzbvfs_arr::{ArrError, SonarrApi};
+use serde_json::Value;
+
+use crate::metrics::Metrics;
+use crate::plan::{EpisodeLists, PlanningError, plan_cycle, series_key};
+
+/// The GET-only slice of the Arr client. No write method exists here, so the
+/// dry-run task cannot POST, PUT or DELETE.
+pub trait ReadApi {
+    fn list_series(&self) -> Result<Vec<Value>, ArrError>;
+    fn list_tags(&self) -> Result<Vec<Value>, ArrError>;
+    fn list_episodes(&self, series_id: i64) -> Result<Vec<Value>, ArrError>;
+}
+
+impl<T: SonarrApi + ?Sized> ReadApi for T {
+    fn list_series(&self) -> Result<Vec<Value>, ArrError> {
+        SonarrApi::list_series(self)
+    }
+    fn list_tags(&self) -> Result<Vec<Value>, ArrError> {
+        SonarrApi::list_tags(self)
+    }
+    fn list_episodes(&self, series_id: i64) -> Result<Vec<Value>, ArrError> {
+        SonarrApi::list_episodes(self, series_id)
+    }
+}
+
+#[derive(Debug)]
+pub enum SyncError {
+    Arr(ArrError),
+    Planning(PlanningError),
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SyncError::Arr(e) => write!(f, "{e}"),
+            SyncError::Planning(e) => write!(f, "{e}"),
+        }
+    }
+}
+impl std::error::Error for SyncError {}
+impl From<ArrError> for SyncError {
+    fn from(e: ArrError) -> Self {
+        SyncError::Arr(e)
+    }
+}
+impl From<PlanningError> for SyncError {
+    fn from(e: PlanningError) -> Self {
+        SyncError::Planning(e)
+    }
+}
+
+/// Outcome of one dry-run cycle. Nothing is tagged or resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CycleResult {
+    pub shared: usize,
+    pub actions: usize,
+    pub tagged: usize,
+    pub episodes_resolved: usize,
+}
+
+/// One Sonarr disk/nzb pair, dry-run only.
+pub struct PairSyncer {
+    pub disk: Box<dyn ReadApi + Send + Sync>,
+    pub nzb: Box<dyn ReadApi + Send + Sync>,
+    pub metrics: Arc<Metrics>,
+    pub tag_disk: String,
+    pub tag_nzb: String,
+    pub probes: BTreeSet<i64>,
+}
+
+/// Keep one log record on one line even when a title carries controls.
+fn log_text(v: &str) -> String {
+    v.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn join_or_dash(v: &[String]) -> String {
+    if v.is_empty() {
+        "-".into()
+    } else {
+        log_text(&v.join(","))
+    }
+}
+
+impl PairSyncer {
+    pub fn run_cycle(&self) -> Result<CycleResult, SyncError> {
+        let disk_series = self.disk.list_series()?;
+        let nzb_series = self.nzb.list_series()?;
+        let disk_tags = self.disk.list_tags()?;
+        let nzb_tags = self.nzb.list_tags()?;
+        let episodes = self.read_shared_episodes(&disk_series, &nzb_series)?;
+        let plan = plan_cycle(
+            &disk_series,
+            &nzb_series,
+            &disk_tags,
+            &nzb_tags,
+            &self.tag_disk,
+            &self.tag_nzb,
+            &episodes,
+            &self.probes,
+        )?;
+
+        for s in &plan.shared {
+            self.metrics
+                .increment("shared_series_total", &[("pair", "sonarr")]);
+            log::info!(
+                "shared key={} title={} disk_id={} nzb_id={} disk_files={} nzb_files={} action=per-episode",
+                s.key,
+                log_text(&s.title),
+                s.disk_id,
+                s.nzb_id,
+                s.disk_episode_files,
+                s.nzb_episode_files
+            );
+        }
+        for a in &plan.actions {
+            self.metrics
+                .increment("dry_run_actions_total", &[("pair", "sonarr")]);
+            log::info!(
+                "dry-run planned key={} side={} title={} add={} remove={}",
+                a.key,
+                a.side,
+                log_text(&a.title),
+                join_or_dash(&a.add_tags),
+                join_or_dash(&a.remove_tags)
+            );
+        }
+        for e in &plan.episode_actions {
+            self.metrics
+                .increment("dry_run_actions_total", &[("pair", "sonarr")]);
+            log::info!(
+                "dry-run planned episode key={} title={} S{:02}E{:02} owner={} unmonitor={}",
+                e.key,
+                log_text(&e.title),
+                e.season,
+                e.episode,
+                e.owner,
+                e.side
+            );
+        }
+        Ok(CycleResult {
+            shared: plan.shared.len(),
+            actions: plan.actions.len() + plan.episode_actions.len(),
+            tagged: 0,
+            episodes_resolved: 0,
+        })
+    }
+
+    /// Episodes for series on both sides. Reads only.
+    fn read_shared_episodes(
+        &self,
+        disk_series: &[Value],
+        nzb_series: &[Value],
+    ) -> Result<EpisodeLists, ArrError> {
+        let ids = |s: &[Value]| -> BTreeMap<String, i64> {
+            s.iter()
+                .map(|v| {
+                    (
+                        series_key(v),
+                        v.get("id").and_then(Value::as_i64).unwrap_or(0),
+                    )
+                })
+                .collect()
+        };
+        let (d, n) = (ids(disk_series), ids(nzb_series));
+        let mut out = EpisodeLists::new();
+        for (key, disk_id) in &d {
+            if let Some(nzb_id) = n.get(key) {
+                out.insert(
+                    key.clone(),
+                    (
+                        self.disk.list_episodes(*disk_id)?,
+                        self.nzb.list_episodes(*nzb_id)?,
+                    ),
+                );
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Run the dry-run cycle on an interval in a background thread. The thread
+/// stops when `stop` is set; a failed cycle is logged and the next one runs.
+pub fn spawn_dry_run(
+    syncer: PairSyncer,
+    interval: Duration,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match syncer.run_cycle() {
+                Ok(r) => log::info!(
+                    "sync dry-run cycle shared={} planned={}",
+                    r.shared,
+                    r.actions
+                ),
+                Err(e) => log::warn!("sync dry-run cycle failed: {e}"),
+            }
+            let mut waited = Duration::ZERO;
+            while waited < interval && !stop.load(Ordering::Relaxed) {
+                let step = Duration::from_millis(250).min(interval - waited);
+                std::thread::sleep(step);
+                waited += step;
+            }
+        }
+    })
+}
