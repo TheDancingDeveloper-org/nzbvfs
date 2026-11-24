@@ -1,6 +1,6 @@
 # Multi-candidate availability and the arr-role pivot
 
-Status: scoped, not started. Raised by the operator on 2026-11-24. Parent
+Status: scoped, stage 1 approved, not started. Raised by the operator on 2026-11-24. Parent
 work item: WI-4572. This doc extends `product-target-2026-11-24.md` and
 proposes an amendment to its decision D1.
 
@@ -44,14 +44,16 @@ Not planned: a live remux so sources could switch at keyframes (a transcoder
 behind a fixed-size file), and exposing candidates as Plex "versions" (Plex
 does not fall between versions by itself).
 
-## 3. Decision needed: D1
+## 3. Decision: D1 amended for stage 1
 
-D1 says nzbvfs has "no indexer search, metadata or quality logic of its own".
-This work needs at least search and quality filtering. Q1 (WI-4573):
+D1 said nzbvfs has "no indexer search, metadata or quality logic of its own".
+This work needs search and quality filtering.
 
-- A (recommended): amend D1 for stage 1 only. The arrs still own the library.
-- B: amend D1 fully; nzbvfs is to replace Sonarr/Radarr.
-- C: keep D1; most of this work is dropped.
+**Decided by the operator on 2026-11-24 (Q1, WI-4573): amend D1 for stage 1
+only.** Sonarr/Radarr stay and own the library. nzbvfs searches Prowlarr
+itself and filters by the arr's quality profile, read-only towards the arrs.
+Full replacement (stage 2) stays parked. Rejected: replacing the arrs now;
+keeping D1 unchanged (candidates only from what Sonarr grabs).
 
 ## 4. Stages
 
@@ -62,7 +64,7 @@ behind `candidates.enabled`, default off, off means absent (the D7 rule).
 The collector has its own ladder: off, dry-run, apply.
 
 **Stage 2, stream N.** Native add-a-show/movie, metadata and monitoring. One
-design item (N1) only, parked until stage 1's report (M9) or Q1 option B.
+design item (N1) only, parked until stage 1's report (M9).
 
 ## 5. Design points
 
