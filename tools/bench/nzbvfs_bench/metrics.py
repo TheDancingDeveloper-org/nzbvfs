@@ -19,7 +19,8 @@ from typing import Any
 HEALTH_PATH = "/health"
 METRICS_PATH = "/metrics"
 FETCH_TIMEOUT_S = 5.0
-DEFAULT_API = "http://192.168.1.75:8085"
+# No built-in address: set NZBVFS_BENCH_API or pass --api. Empty turns the scrape off.
+DEFAULT_API = ""
 USER_AGENT = "nzbvfs-bench"
 HIT_RATIO_WARN = 0.10
 

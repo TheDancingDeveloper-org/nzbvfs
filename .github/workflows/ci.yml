@@ -151,3 +151,37 @@ jobs:
           ruff format --check tools/bench
       - name: Pytest
         run: pytest tools/bench
+
+  # Non-required: reports licence problems without blocking a merge. Do not add it
+  # to the required checks. The private Appz4Fun git dependencies carry their own
+  # licence (docs/licensing.md); deny.toml clarifies them.
+  licenses:
+    name: licenses
+    runs-on: [self-hosted]
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Appz4Fun read credential for git dependencies
+        env:
+          APPZ4FUN_CI_READ_TOKEN: ${{ secrets.APPZ4FUN_CI_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPZ4FUN_CI_READ_TOKEN:-}" ]; then
+            echo "::error::APPZ4FUN_CI_READ_TOKEN is not set." >&2
+            exit 1
+          fi
+          cfg="$RUNNER_TEMP/appz4fun-git.gitconfig"
+          umask 077
+          printf '[url "https://x-access-token:%s@github.com/Appz4Fun/"]\n\tinsteadOf = https://github.com/Appz4Fun/\n' "$APPZ4FUN_CI_READ_TOKEN" > "$cfg"
+          echo "GIT_CONFIG_GLOBAL=$cfg" >> "$GITHUB_ENV"
+      - name: Toolchain from rust-toolchain.toml
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+      - name: Ensure cargo-deny
+        run: |
+          set -euo pipefail
+          if ! cargo deny --version 2>/dev/null | grep -Fx 'cargo-deny 0.18.3'; then
+            cargo install --locked cargo-deny --version 0.18.3 --force
+          fi
+      - name: cargo deny check licenses
+        run: cargo deny check licenses

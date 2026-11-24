@@ -53,7 +53,7 @@ def sample_report() -> dict[str, Any]:
         abort_reason=None,
         exit_code=1,
         config={"streams": 2},
-        environment={"node": "winrarhost", "fstype": None},
+        environment={"node": "bench-node", "fstype": None},
         results=[clean, stalled],
     )
 

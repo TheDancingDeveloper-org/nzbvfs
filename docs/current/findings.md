@@ -3,7 +3,7 @@
 Written 2026-11-23. Every number was measured on Node B against the real
 providers unless it says otherwise. Sources: the work-item comments (WI-4485,
 WI-4490, WI-4493, WI-4496, WI-4497, WI-4503, WI-4504, WI-4507),
-`docs/handover/2026-11-23/performance-history.md` and `nntp-and-proxy.md`, and
+`docs/internal/handover/2026-11-23/performance-history.md` and `nntp-and-proxy.md`, and
 `docs/perf.md`. Design context is in [design.md](design.md).
 
 Method rules we learned (details in [operations.md](operations.md)): alternate
@@ -151,7 +151,7 @@ stands back, so a storm of opens could starve buffers. Watch stall figures.
 Production `d1591b65` (fetch priority on), 2026-11-23 about 02:50Z. 12 viewers
 ramped over 120 s, a 50-file pool, 600 s, **seed 3**, per-file bitrates (size
 over 50 minutes; the opening demand is 19.4 MB/s, about half of capacity).
-Harness: `/mnt/4tnvme/nzbvfs-bench-realistic.sh` and `.py` on Node B (not in the
+Harness: The "realistic" household bench script, run on the host (not in the
 repository).
 
 | Event | n | p50 | p95 | max |
@@ -213,5 +213,5 @@ Usenet.
 - The realistic bench's stall figure.
 - Whether weighting servers by measured delivered rate would beat one flat tier.
 - How RustyGet or NZBGet share connections across many on-demand readers
-  (open question 1 in `docs/handover/2026-11-23/open-questions.md`).
+  (open question 1 in `docs/internal/handover/2026-11-23/open-questions.md`).
 - Cold-rewind seek behaviour (issue #55).
