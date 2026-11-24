@@ -25,6 +25,7 @@ mod repair_jobs;
 
 pub use catalog::{Catalog, CheckpointOutcome, ReleaseOrigin};
 pub use error::{CatalogError, Result};
+pub use health::LibraryRow;
 pub use migrate::SCHEMA_VERSION;
 pub use model::{DirEntry, EntryKind, Member, NewMember, RebindConflict, Stat, State};
 pub use repair_jobs::{RepairJob, RepairJobState};

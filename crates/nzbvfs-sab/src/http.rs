@@ -130,6 +130,8 @@ async fn write_response(stream: &mut TcpStream, response: &Response) -> io::Resu
     let reason = match response.status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
+        405 => "Method Not Allowed",
         404 => "Not Found",
         503 => "Service Unavailable",
         _ => "Unknown",

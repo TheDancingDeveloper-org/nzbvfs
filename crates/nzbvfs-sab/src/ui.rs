@@ -1,0 +1,330 @@
+//! The GUI status API (WI-4545, design `docs/design/gui-2026-11-24.md` §4).
+//!
+//! Read-only JSON under `/api/ui/`, plus three safe POSTs (re-check a title,
+//! pause and resume intake). By operator decision there is no login on these
+//! routes: they are not behind the SAB API key. Every POST passes a
+//! same-origin check instead, and nothing here returns a secret.
+
+use super::*;
+
+const PREFIX: &str = "/api/ui/";
+/// A pending job older than this is reported under "needs attention".
+const STUCK_AFTER_SECS: i64 = 3600;
+/// The most rows `limit` can ask for.
+const MAX_LIMIT: usize = 500;
+const DEFAULT_LIMIT: usize = 100;
+
+fn not_found() -> Response {
+    Response::json(404, &json!({"error": "not found"}))
+}
+
+fn bad(status: u16, message: &str) -> Response {
+    Response::json(status, &json!({"error": message}))
+}
+
+/// A browser sends `Origin` on every cross-origin POST and on same-origin
+/// ones from modern engines. When it is present its host must be ours.
+fn same_origin(request: &Request) -> bool {
+    let Some(origin) = request.header("origin") else {
+        return true;
+    };
+    let host = request.header("host").unwrap_or("");
+    let origin_host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    !host.is_empty() && origin_host.eq_ignore_ascii_case(host)
+}
+
+fn limit_of(request: &Request) -> usize {
+    match unsigned_param(request, "limit") {
+        0 => DEFAULT_LIMIT,
+        n => n.min(MAX_LIMIT),
+    }
+}
+
+/// The process name for a pid, where the daemon can see `/proc`.
+fn client_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+impl<S: ByteSource + 'static> SabService<S> {
+    /// Turn the sync routes on (default off: they answer 404).
+    pub fn with_sync_enabled(self, enabled: bool) -> Self {
+        let _ = self.inner.sync_enabled.set(enabled);
+        self
+    }
+
+    fn sync_enabled(&self) -> bool {
+        self.inner.sync_enabled.get().copied().unwrap_or(false)
+    }
+
+    pub(super) async fn ui(&self, request: &Request) -> Response {
+        let route = request.path.strip_prefix(PREFIX).unwrap_or("");
+        let route = route.trim_end_matches('/');
+        let post = request.method.eq_ignore_ascii_case("POST");
+        let get = request.method.eq_ignore_ascii_case("GET");
+        let parts: Vec<&str> = route.split('/').collect();
+        match (parts.as_slice(), get, post) {
+            (["status"], true, _) => self.ui_status().await,
+            (["streams"], true, _) => self.ui_streams(),
+            (["queue"], true, _) => self.ui_queue(request),
+            (["attention"], true, _) => Response::json(200, &Value::Array(self.attention())),
+            (["library"], true, _) => self.ui_library(request),
+            (["sync"], true, _) if self.sync_enabled() => {
+                Response::json(200, &json!({"enabled": true, "step": null}))
+            }
+            (["library", id, "recheck"], _, true) => {
+                if !same_origin(request) {
+                    return bad(403, "cross-origin request refused");
+                }
+                self.ui_recheck(id)
+            }
+            (["intake", action @ ("pause" | "resume")], _, true) => {
+                if !same_origin(request) {
+                    return bad(403, "cross-origin request refused");
+                }
+                self.inner
+                    .paused
+                    .store(*action == "pause", Ordering::Relaxed);
+                Response::json(200, &self.intake_object())
+            }
+            (["library", _, "recheck"] | ["intake", "pause" | "resume"], _, false) => {
+                bad(405, "use POST")
+            }
+            _ => not_found(),
+        }
+    }
+
+    fn pending_jobs(&self) -> usize {
+        self.groups()
+            .values()
+            .filter(|rows| rows.iter().any(|row| row.state == State::Pending))
+            .count()
+    }
+
+    fn intake_object(&self) -> Value {
+        let paused = self.inner.paused.load(Ordering::Relaxed);
+        json!({
+            "state": if paused { "paused" } else { "running" },
+            "active": self.inner.counters.intake_active.load(Ordering::Relaxed),
+            "pending": self.pending_jobs(),
+        })
+    }
+
+    async fn ui_status(&self) -> Response {
+        let mounted = self.mount_is_live().await;
+        let slots = nzbvfs_article::telemetry::global().provider_slots_snapshot();
+        let in_use: usize = slots.iter().map(|(_, _, used)| used).sum();
+        let max: usize = slots.iter().map(|(_, cap, _)| cap).sum();
+        let providers: Vec<Value> = slots
+            .iter()
+            .map(|(name, cap, used)| json!({"name": name, "connections_in_use": used, "connections_max": cap}))
+            .collect();
+        Response::json(
+            200,
+            &json!({
+                "mount": {
+                    "state": if mounted { "mounted" } else { "unmounted" },
+                    "path": self.inner.config.mount_path.display().to_string(),
+                },
+                "provider": {
+                    "state": self.inner.config.pool.state,
+                    "servers": self.inner.config.pool.servers,
+                    "connections_in_use": in_use,
+                    "connections_max": max,
+                    "last_error": null,
+                    "providers": providers,
+                },
+                "intake": self.intake_object(),
+                "sync": {"enabled": self.sync_enabled(), "step": null},
+                "attention_count": self.attention().len(),
+            }),
+        )
+    }
+
+    fn ui_streams(&self) -> Response {
+        let rows = nzbvfs_article::viewer::streams().snapshot(Instant::now());
+        let list: Vec<Value> = rows
+            .into_iter()
+            .map(|row| {
+                let name = client_name(row.meta.pid);
+                // Per-stream buffer level and connections are not tracked by
+                // the engine (the NNTP mux is shared); null says "unknown".
+                json!({
+                    "id": row.id,
+                    "title": row.meta.title,
+                    "path": row.meta.path,
+                    "client": {"pid": row.meta.pid, "uid": row.meta.uid, "name": name},
+                    "speed_bps": row.speed_bps,
+                    "bytes_served": row.served_total,
+                    "buffer_bytes": null,
+                    "buffer_target_bytes": null,
+                    "stalled": row.stalled,
+                    "retrying": false,
+                    "in_flight_reads": row.in_flight,
+                    "phase": if row.starting { "starting" } else { "playing" },
+                    "connections": null,
+                    "started_at": row.meta.started_at,
+                })
+            })
+            .collect();
+        Response::json(200, &Value::Array(list))
+    }
+
+    fn ui_queue(&self, request: &Request) -> Response {
+        let wanted = request.param("state").unwrap_or("");
+        if !matches!(wanted, "" | "queued" | "active" | "completed" | "failed") {
+            return bad(400, "state must be queued, active, completed or failed");
+        }
+        let paused = self.inner.paused.load(Ordering::Relaxed);
+        let running = self
+            .inner
+            .running
+            .lock()
+            .map(|set| set.clone())
+            .unwrap_or_default();
+        let mut jobs = Vec::new();
+        for (nzo_id, rows) in self.groups() {
+            let pending = rows.iter().any(|row| row.state == State::Pending);
+            let failed = rows.iter().all(|row| row.state == State::Failed);
+            let (state, stage, result) = if pending {
+                if running.contains(&nzo_id) {
+                    ("active", "checking", "")
+                } else if paused {
+                    ("queued", "paused", "")
+                } else {
+                    ("queued", "queued", "")
+                }
+            } else if failed {
+                ("failed", "done", "failed")
+            } else {
+                ("completed", "done", "completed")
+            };
+            if !wanted.is_empty() && wanted != state {
+                continue;
+            }
+            let (name, _) = self.release_of(&rows[0]);
+            let reason = rows.iter().find_map(|row| row.error.clone());
+            jobs.push(json!({
+                "id": nzo_id,
+                "name": name,
+                "category": rows[0].category.clone().unwrap_or_else(|| "*".into()),
+                "state": state,
+                "stage": stage,
+                "progress": if pending { Value::Null } else { json!(1.0) },
+                "result": if result.is_empty() { Value::Null } else { json!(result) },
+                "reason": if failed { json!(reason) } else { Value::Null },
+                "updated_at": rows.iter().map(|row| row.mtime).max().unwrap_or(0),
+            }));
+        }
+        // Newest first.
+        jobs.sort_by(|a, b| b["updated_at"].as_i64().cmp(&a["updated_at"].as_i64()));
+        let total = jobs.len();
+        let offset = unsigned_param(request, "offset");
+        let items: Vec<Value> = jobs
+            .into_iter()
+            .skip(offset)
+            .take(limit_of(request))
+            .collect();
+        Response::json(200, &json!({"items": items, "total": total}))
+    }
+
+    fn library_json(&self, row: &nzbvfs_catalog::LibraryRow) -> Value {
+        let health = row.health.as_ref();
+        let repair = row
+            .nzo_id
+            .as_deref()
+            .and_then(|nzo| self.inner.engine.repair_state(nzo))
+            .map(|state| format!("{state:?}").to_ascii_lowercase());
+        json!({
+            "id": row.id,
+            "path": row.path,
+            "size": row.size,
+            "health": health.map_or("unchecked", |h| h.state.as_str()),
+            "last_audit_at": health.and_then(|h| h.checked_at),
+            "repair_state": repair,
+        })
+    }
+
+    fn ui_library(&self, request: &Request) -> Response {
+        let health = request.param("health").filter(|value| !value.is_empty());
+        if let Some(value) = health
+            && HealthState::parse(value).is_none()
+        {
+            return bad(400, "unknown health state");
+        }
+        let limit = limit_of(request) as u32;
+        let offset = unsigned_param(request, "offset") as u32;
+        match self.inner.catalog.library_page(health, limit, offset) {
+            Ok((rows, total)) => {
+                let items: Vec<Value> = rows.iter().map(|row| self.library_json(row)).collect();
+                Response::json(200, &json!({"items": items, "total": total}))
+            }
+            Err(error) => bad(503, &error.to_string()),
+        }
+    }
+
+    fn ui_recheck(&self, id: &str) -> Response {
+        let Ok(id) = id.parse::<i64>() else {
+            return not_found();
+        };
+        let nzo = match self.inner.catalog.member_by_id(id) {
+            Ok(Some(member)) if member.state == State::Ready => member.sab_nzo_id,
+            Ok(_) => None,
+            Err(error) => return bad(503, &error.to_string()),
+        };
+        let Some(nzo) = nzo else {
+            return not_found();
+        };
+        self.inner.engine.request_recheck(&nzo);
+        Response::json(200, &json!({"queued": true}))
+    }
+
+    /// Unplayable or damaged titles, repairs in progress, and jobs stuck.
+    fn attention(&self) -> Vec<Value> {
+        let mut list = Vec::new();
+        for state in ["unplayable", "unrecoverable", "suspect", "degraded"] {
+            let Ok((rows, _)) = self.inner.catalog.library_page(Some(state), 200, 0) else {
+                continue;
+            };
+            for row in rows {
+                let health = row.health.as_ref();
+                list.push(json!({
+                    "kind": state,
+                    "title": row.path,
+                    "detail": health.and_then(|h| h.reason.clone()),
+                    "since": health.and_then(|h| h.first_bad_at.or(h.checked_at)),
+                    "link": format!("/library?id={}", row.id),
+                }));
+            }
+        }
+        let now = unix_now();
+        for (nzo_id, rows) in self.groups() {
+            if self.inner.engine.repair_state(&nzo_id) == Some(RepairState::Repairing) {
+                list.push(json!({
+                    "kind": "repairing",
+                    "title": self.release_of(&rows[0]).0,
+                    "detail": null,
+                    "since": null,
+                    "link": format!("/queue?id={nzo_id}"),
+                }));
+            }
+            let pending = rows.iter().any(|row| row.state == State::Pending);
+            let oldest = rows.iter().map(|row| row.mtime).min().unwrap_or(now);
+            if pending && now - oldest > STUCK_AFTER_SECS {
+                list.push(json!({
+                    "kind": "stuck",
+                    "title": self.release_of(&rows[0]).0,
+                    "detail": "pending longer than an hour",
+                    "since": oldest,
+                    "link": format!("/queue?id={nzo_id}"),
+                }));
+            }
+        }
+        list
+    }
+}
