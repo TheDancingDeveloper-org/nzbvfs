@@ -307,6 +307,27 @@ impl Catalog {
         Ok(())
     }
 
+    /// Fail back a published release (WI-4534): every `ready` row of `nzo_id`
+    /// becomes `failed` with `error`, so history reports it Failed and the
+    /// library stops serving it. Returns how many rows moved.
+    pub fn fail_ready_nzo(&self, nzo_id: &str, error: &str) -> Result<usize> {
+        if error.trim().is_empty() {
+            return Err(CatalogError::InvalidPath(
+                "a failed member needs an error".into(),
+            ));
+        }
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE members
+             SET state = 'failed', layout_json = NULL, error = ?2
+             WHERE sab_nzo_id = ?1 AND state = 'ready'",
+            params![nzo_id, error],
+        )?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Publish one whole release in a single transaction: rename the row that
     /// carries the NZB, give every member its final path, and move all of them
     /// to `ready` together.

@@ -740,6 +740,7 @@ async fn run() -> io::Result<()> {
                 pool_slots,
                 env::var("NZBVFS_INTAKE_CONCURRENCY").ok().as_deref(),
             ));
+            service.spawn_recheck_drain(std::time::Duration::from_secs(30));
             if let Some(cache) = cache {
                 service = service.with_cache_probe(Arc::new(move || {
                     let stats = cache.stats();

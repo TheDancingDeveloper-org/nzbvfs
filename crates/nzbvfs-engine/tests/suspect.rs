@@ -72,7 +72,9 @@ async fn a_missing_article_read_queues_one_recheck() {
 fn only_incomplete_release_failures_are_suspect() {
     use nzbvfs_engine::ReadError;
     use nzbvfs_engine::suspect::is_suspect_failure;
-    assert!(is_suspect_failure(&ReadError::Repair {
+    assert!(is_suspect_failure(&ReadError::RepairNotCovered));
+    // Matching is on the type, not the text: a lookalike message is not suspect.
+    assert!(!is_suspect_failure(&ReadError::Repair {
         detail: "the PAR2 set does not cover this volume".into()
     }));
     assert!(!is_suspect_failure(&ReadError::RepairPending {
@@ -81,4 +83,23 @@ fn only_incomplete_release_failures_are_suspect() {
     assert!(!is_suspect_failure(&ReadError::Article(
         ArticleError::Timeout
     )));
+}
+
+#[tokio::test]
+async fn seen_shrinks_when_a_recheck_finishes_and_a_later_failure_requeues() {
+    let engine = Engine::new(Arc::new(Gone), DEFAULT_MAX_OPEN);
+    let release = engine.reopen("rel", layout(), None).unwrap();
+    let member = release.member(0).unwrap();
+    let mut buf = vec![0u8; 100];
+    for _ in 0..5 {
+        assert!(member.read_at(0, &mut buf).await.is_err());
+    }
+    assert_eq!(engine.recheck_tracked(), 1, "many failures, one entry");
+    assert_eq!(engine.take_recheck_requests().len(), 1);
+    // Taken but not finished: still guarded.
+    assert_eq!(engine.recheck_tracked(), 1);
+    engine.finish_recheck("rel");
+    assert_eq!(engine.recheck_tracked(), 0, "seen shrinks after the pass");
+    assert!(member.read_at(0, &mut buf).await.is_err());
+    assert_eq!(engine.take_recheck_requests(), vec!["rel".to_string()]);
 }
