@@ -262,5 +262,11 @@ no `title_id`: nzbvfs does not publish one in its health API, so correlate
 arr-sync with nzbvfs on `release`.
 
 
+## Upgrade notes
+
+- Startup now refuses a relative or `/` `mount.path` (and a relative or `/`
+  `mount.complete_dir`). The error names the setting, not its value. Set an
+  absolute path other than `/`, for example `/mnt/nzbvfs`.
+
 Deployment-specific procedures (layout of host paths, start order, verification, rollback,
 troubleshooting and secrets handling) are kept in the maintainers' internal documentation.
