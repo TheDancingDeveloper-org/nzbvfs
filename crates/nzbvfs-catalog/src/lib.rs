@@ -22,6 +22,7 @@ mod migrate;
 mod model;
 mod path;
 mod repair_jobs;
+pub mod rules;
 mod settings;
 mod sync_state;
 

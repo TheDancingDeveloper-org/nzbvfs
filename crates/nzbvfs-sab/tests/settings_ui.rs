@@ -327,3 +327,102 @@ fn a_form_post_is_accepted() {
     let stored = catalog.settings_all().unwrap();
     assert!(stored.contains(&("sab.categories".into(), "tv,movies".into())));
 }
+
+fn refused(svc: &SabService<NoArticles>, catalog: &Catalog, key: &str, value: &str) {
+    let (status, body) = post(svc, json!({ key: value }));
+    assert_eq!(status, 400, "{key}={value}: {body}");
+    assert!(body.contains(key), "message names the key: {body}");
+    assert!(
+        catalog
+            .settings_all()
+            .unwrap()
+            .iter()
+            .all(|(k, _)| k != key),
+        "{key}={value} must not be stored"
+    );
+}
+
+#[test]
+fn invalid_paths_urls_listen_and_numbers_are_400_and_not_stored() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let svc = service(catalog.clone(), &[], Value::Null);
+    for key in ["mount.path", "mount.complete_dir"] {
+        for bad in ["relative/x", "/", "/a/../b"] {
+            refused(&svc, &catalog, key, bad);
+        }
+    }
+    for key in ["sync.disk_url", "sync.nzb_url"] {
+        for bad in [
+            "ftp://h",
+            "http://",
+            "http://u:p@h",
+            "http://h/?k=1",
+            "http://h/#f",
+        ] {
+            refused(&svc, &catalog, key, bad);
+        }
+    }
+    refused(&svc, &catalog, "sab.listen", "not-an-address");
+    for key in [
+        "provider.connections",
+        "intake.concurrency",
+        "sync.interval_secs",
+    ] {
+        refused(&svc, &catalog, key, "0");
+    }
+    refused(&svc, &catalog, "provider.connections", "1001");
+    // Good values still go through.
+    let (status, _) = post(
+        &svc,
+        json!({"mount.path": "/mnt/nzbvfs", "sab.listen": "127.0.0.1:8080",
+               "sync.disk_url": "https://sonarr.example:8989", "provider.connections": "20"}),
+    );
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn sync_enabled_needs_both_instances() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let svc = service(catalog.clone(), &[], Value::Null);
+    refused(&svc, &catalog, "sync.enabled", "true");
+    let (status, _) = post(
+        &svc,
+        json!({"sync.enabled": "true",
+               "sync.disk_url": "http://d:8989", "sync.disk_api_key": "k1",
+               "sync.nzb_url": "http://n:8989", "sync.nzb_api_key": "k2"}),
+    );
+    assert_eq!(status, 200);
+}
+
+#[test]
+fn an_invalid_stored_setting_is_skipped_at_startup() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    for (k, v) in [
+        ("mount.path", "/a/../b"),
+        ("sab.listen", "bogus"),
+        ("provider.connections", "0"),
+        ("sync.disk_url", "http://u:p@h"),
+        ("sync.enabled", "true"),
+        ("provider.host", "news.example"),
+    ] {
+        catalog.setting_set(k, v).unwrap();
+    }
+    let resolver = SettingsResolver::new(Value::Null).with_env(|_| None);
+    for key in [
+        "mount.path",
+        "sab.listen",
+        "provider.connections",
+        "sync.disk_url",
+        "sync.enabled",
+    ] {
+        assert_eq!(resolver.value(&catalog, key), None, "{key}");
+    }
+    assert_eq!(
+        resolver.value(&catalog, "provider.host").as_deref(),
+        Some("news.example")
+    );
+    // An environment value is never second-guessed here.
+    let env = SettingsResolver::new(Value::Null)
+        .with_env(|n| (n == "NZBVFS_LISTEN").then(|| "bogus".to_string()));
+    assert_eq!(env.value(&catalog, "sab.listen").as_deref(), Some("bogus"));
+}

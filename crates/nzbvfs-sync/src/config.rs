@@ -234,22 +234,7 @@ fn instance(
         (Some(_), None) => err(format!("{key_var} is required with {url_var}")),
         (None, Some(_)) => err(format!("{url_var} is required with {key_var}")),
         (Some(url), Some(api_key)) => {
-            let rest = url
-                .strip_prefix("http://")
-                .or_else(|| url.strip_prefix("https://"));
-            let Some(rest) = rest else {
-                return err(format!("{url_var} must be an http:// or https:// URL"));
-            };
-            let authority = rest.split('/').next().unwrap_or("");
-            if authority.is_empty() {
-                return err(format!("{url_var} has no host"));
-            }
-            if authority.contains('@') {
-                return err(format!("{url_var} must not embed credentials"));
-            }
-            if url.contains('?') || url.contains('#') {
-                return err(format!("{url_var} must not carry a query or fragment"));
-            }
+            nzbvfs_catalog::rules::check_url(&url_var, &url).map_err(ConfigError)?;
             Ok(Some(InstanceSettings {
                 base_url: url.trim_end_matches('/').to_string(),
                 api_key,
