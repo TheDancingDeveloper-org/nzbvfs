@@ -1,0 +1,276 @@
+//! Pure ownership planning, ported from `tools/arr-sync/arr_sync/ownership.py`.
+//!
+//! Ownership is per episode. A series on both Sonarr instances keeps its tags
+//! and is never deleted; each episode monitored on both sides is resolved to
+//! one owner: disk when it holds a file, otherwise nzb.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanningError(pub String);
+
+impl fmt::Display for PlanningError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for PlanningError {}
+
+/// Series key -> (disk episodes, nzb episodes).
+pub type EpisodeLists = BTreeMap<String, (Vec<Value>, Vec<Value>)>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedSeries {
+    pub key: String,
+    pub title: String,
+    pub disk_id: i64,
+    pub nzb_id: i64,
+    pub disk_episode_files: i64,
+    pub nzb_episode_files: i64,
+}
+
+/// A series owner-tag change on a series that exists on one side.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Action {
+    pub side: &'static str,
+    pub key: String,
+    pub title: String,
+    pub series: Value,
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
+}
+
+/// Unmonitor `side`'s copy of an episode monitored on both sides.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeAction {
+    pub side: &'static str,
+    pub owner: &'static str,
+    pub key: String,
+    pub title: String,
+    pub season: i64,
+    pub episode: i64,
+    pub resource: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Plan {
+    pub shared: Vec<SharedSeries>,
+    pub actions: Vec<Action>,
+    pub episode_actions: Vec<EpisodeAction>,
+}
+
+fn int(v: &Value, field: &str) -> i64 {
+    v.get(field).and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// Stable cross-instance identity: TVDB id, then slug, then local id.
+pub fn series_key(series: &Value) -> String {
+    let tvdb = int(series, "tvdbId");
+    if tvdb != 0 {
+        return format!("tvdb:{tvdb}");
+    }
+    if let Some(slug) = series
+        .get("titleSlug")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("slug:{slug}");
+    }
+    format!("id:{}", int(series, "id"))
+}
+
+pub fn episode_file_count(series: &Value) -> i64 {
+    let stats = series
+        .get("statistics")
+        .and_then(|s| s.get("episodeFileCount"));
+    for v in [stats, series.get("episodeFileCount")]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(n) = v.as_i64() {
+            return n;
+        }
+    }
+    0
+}
+
+fn text<'a>(v: &'a Value, field: &str) -> &'a str {
+    v.get(field).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Plan one cycle. `episodes` is needed only for series on both sides.
+/// `probes` holds nzb episode ids that are probes and never resolved.
+#[allow(clippy::too_many_arguments)] // mirrors the Python planner signature
+pub fn plan_cycle(
+    disk_series: &[Value],
+    nzb_series: &[Value],
+    disk_tags: &[Value],
+    nzb_tags: &[Value],
+    tag_disk: &str,
+    tag_nzb: &str,
+    episodes: &EpisodeLists,
+    probes: &BTreeSet<i64>,
+) -> Result<Plan, PlanningError> {
+    let disk_by_key = index_series(disk_series, "disk")?;
+    let nzb_by_key = index_series(nzb_series, "nzb")?;
+    let disk_tag_ids = tag_ids(disk_tags);
+    let nzb_tag_ids = tag_ids(nzb_tags);
+    let empty = (Vec::new(), Vec::new());
+
+    let keys: BTreeSet<&String> = disk_by_key.keys().chain(nzb_by_key.keys()).collect();
+    let mut plan = Plan::default();
+    for key in keys {
+        match (disk_by_key.get(key), nzb_by_key.get(key)) {
+            (Some(disk), Some(nzb)) => {
+                let title = if disk.get("title").is_some() {
+                    text(disk, "title")
+                } else {
+                    text(nzb, "title")
+                };
+                plan.shared.push(SharedSeries {
+                    key: key.clone(),
+                    title: title.to_string(),
+                    disk_id: int(disk, "id"),
+                    nzb_id: int(nzb, "id"),
+                    disk_episode_files: episode_file_count(disk),
+                    nzb_episode_files: episode_file_count(nzb),
+                });
+                let (de, ne) = episodes.get(key).unwrap_or(&empty);
+                plan.episode_actions
+                    .extend(plan_episodes(key, title, de, ne, probes)?);
+            }
+            (Some(disk), None) => {
+                plan.actions
+                    .extend(tag_actions("disk", disk, &disk_tag_ids, tag_disk, tag_nzb))
+            }
+            (None, Some(nzb)) => {
+                plan.actions
+                    .extend(tag_actions("nzb", nzb, &nzb_tag_ids, tag_nzb, tag_disk))
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(plan)
+}
+
+fn episode_number(e: &Value) -> (i64, i64) {
+    (int(e, "seasonNumber"), int(e, "episodeNumber"))
+}
+
+fn index_episodes(episodes: &[Value]) -> Result<BTreeMap<(i64, i64), &Value>, PlanningError> {
+    let mut out: BTreeMap<(i64, i64), &Value> = BTreeMap::new();
+    for e in episodes {
+        let n = episode_number(e);
+        if let Some(prev) = out.get(&n) {
+            return Err(PlanningError(format!(
+                "an instance lists S{:02}E{:02} twice (ids {} and {}); refusing to guess",
+                n.0,
+                n.1,
+                int(prev, "id"),
+                int(e, "id")
+            )));
+        }
+        out.insert(n, e);
+    }
+    Ok(out)
+}
+
+fn flag(v: &Value, field: &str) -> bool {
+    v.get(field).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn plan_episodes(
+    key: &str,
+    title: &str,
+    disk_episodes: &[Value],
+    nzb_episodes: &[Value],
+    probes: &BTreeSet<i64>,
+) -> Result<Vec<EpisodeAction>, PlanningError> {
+    let disk_by_number = index_episodes(disk_episodes)?;
+    let mut nzb_sorted: Vec<&Value> = nzb_episodes.iter().collect();
+    nzb_sorted.sort_by_key(|e| episode_number(e));
+    let mut actions = Vec::new();
+    for nzb in nzb_sorted {
+        let number = episode_number(nzb);
+        let Some(disk) = disk_by_number.get(&number) else {
+            continue;
+        };
+        if !(flag(disk, "monitored") && flag(nzb, "monitored")) {
+            continue;
+        }
+        if probes.contains(&int(nzb, "id")) {
+            continue;
+        }
+        let (side, owner, resource) = if flag(disk, "hasFile") {
+            ("nzb", "disk", nzb)
+        } else {
+            ("disk", "nzb", *disk)
+        };
+        actions.push(EpisodeAction {
+            side,
+            owner,
+            key: key.to_string(),
+            title: title.to_string(),
+            season: number.0,
+            episode: number.1,
+            resource: resource.clone(),
+        });
+    }
+    Ok(actions)
+}
+
+fn index_series<'a>(
+    series: &'a [Value],
+    side: &str,
+) -> Result<BTreeMap<String, &'a Value>, PlanningError> {
+    let mut out: BTreeMap<String, &Value> = BTreeMap::new();
+    for item in series {
+        let key = series_key(item);
+        if let Some(prev) = out.get(&key) {
+            return Err(PlanningError(format!(
+                "{side} instance lists {key} twice (ids {} and {}); refusing to guess",
+                int(prev, "id"),
+                int(item, "id")
+            )));
+        }
+        out.insert(key, item);
+    }
+    Ok(out)
+}
+
+pub fn tag_ids(tags: &[Value]) -> BTreeMap<String, i64> {
+    tags.iter()
+        .map(|t| (text(t, "label").to_string(), int(t, "id")))
+        .collect()
+}
+
+fn tag_actions(
+    side: &'static str,
+    series: &Value,
+    ids: &BTreeMap<String, i64>,
+    owner_label: &str,
+    other_label: &str,
+) -> Option<Action> {
+    let current: BTreeSet<i64> = series
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+    let has = |label: &str| ids.get(label).is_some_and(|id| current.contains(id));
+    let add = (!has(owner_label)).then(|| owner_label.to_string());
+    let remove = has(other_label).then(|| other_label.to_string());
+    if add.is_none() && remove.is_none() {
+        return None;
+    }
+    Some(Action {
+        side,
+        key: series_key(series),
+        title: text(series, "title").to_string(),
+        series: series.clone(),
+        add_tags: add.into_iter().collect(),
+        remove_tags: remove.into_iter().collect(),
+    })
+}
