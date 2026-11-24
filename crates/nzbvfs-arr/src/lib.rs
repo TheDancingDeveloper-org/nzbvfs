@@ -5,9 +5,11 @@
 //! legacy ("disk") instance unless the caller opens its gate; the gate is
 //! closed by default and lives in one place, [`SonarrV3::send`].
 
+mod radarr;
 mod transport;
 mod version;
 
+pub use radarr::{RadarrApi, RadarrV3, RadarrVersion, detect_radarr_version, parse_radarr_version};
 use transport::{Request, Transport, UreqTransport};
 pub use version::{ArrVersion, detect_pair, detect_version, parse_version};
 

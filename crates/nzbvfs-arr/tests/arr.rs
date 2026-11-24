@@ -211,3 +211,52 @@ fn skipped_write_is_distinct_not_fake_id() {
     assert_eq!(c.search_episodes(&[1]).unwrap().applied(), None);
     assert!(seen.lock().unwrap().is_empty());
 }
+
+// T9: Radarr client
+#[test]
+fn t9_radarr_version_check() {
+    assert_eq!(parse_radarr_version("5.14.0.9383").unwrap().major, 5);
+    assert_eq!(parse_radarr_version("4.7.5").unwrap().major, 4);
+    assert!(parse_radarr_version("3.2.2").is_err());
+    assert!(parse_radarr_version("7.0.0").is_err());
+    assert!(parse_radarr_version("x").is_err());
+    let (url, _) = mock(vec![(
+        "GET /api/v3/system/status",
+        200,
+        json!({"appName": "Radarr", "version": "5.14.0"}).to_string(),
+    )]);
+    assert_eq!(
+        detect_radarr_version(&inst(&url, Side::Disk))
+            .unwrap()
+            .major,
+        5
+    );
+}
+
+#[test]
+fn t9_radarr_closed_gate_blocks_every_write() {
+    let (url, seen) = mock(vec![("GET /api/v3/movie", 200, "[]".into())]);
+    let c = RadarrV3::new(inst(&url, Side::Disk));
+    assert!(!c.writes_allowed());
+    let movie = json!({"id": 3, "monitored": true});
+    assert!(c.update_movie(&movie).unwrap().is_skipped());
+    assert!(c.set_movie_monitored(&movie, false).unwrap().is_skipped());
+    assert!(c.delete_movie_file(9).unwrap().is_skipped());
+    assert!(c.search_movies(&[3]).unwrap().is_skipped());
+    assert_eq!(c.skipped_writes(), 4);
+    assert!(c.list_movies().unwrap().is_empty());
+    let s = seen.lock().unwrap();
+    assert_eq!(*s, vec![("GET".to_string(), "/api/v3/movie".to_string())]);
+}
+
+#[test]
+fn t9_radarr_nzb_writes_full_resource() {
+    let (url, seen) = mock(vec![("PUT /api/v3/movie/3", 200, "{\"id\":3}".into())]);
+    let c = RadarrV3::new(inst(&url, Side::Nzb));
+    assert!(
+        !c.set_movie_monitored(&json!({"id": 3}), false)
+            .unwrap()
+            .is_skipped()
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
