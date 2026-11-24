@@ -12,6 +12,7 @@ members = [
     "crates/nzbvfs-fuse",
     "crates/nzbvfs-http",
     "crates/nzbvfs-sab",
+    "crates/nzbvfs-arr",
     "crates/nzbvfs",
     "crates/nzbvfs-fixture",
 ]
@@ -54,6 +55,7 @@ nzbvfs-catalog = { path = "crates/nzbvfs-catalog" }
 nzbvfs-fuse = { path = "crates/nzbvfs-fuse" }
 nzbvfs-http = { path = "crates/nzbvfs-http" }
 nzbvfs-sab = { path = "crates/nzbvfs-sab" }
+nzbvfs-arr = { path = "crates/nzbvfs-arr" }
 nzbvfs-fixture = { path = "crates/nzbvfs-fixture" }
 
 [patch.crates-io]
