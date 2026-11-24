@@ -87,6 +87,116 @@ impl<S: ByteSource + 'static> SabService<S> {
         self
     }
 
+    /// Where environment and config-file values come from (default: the
+    /// process environment and no config file).
+    pub fn with_settings(self, resolver: crate::settings::SettingsResolver) -> Self {
+        let _ = self.inner.settings.set(resolver);
+        self
+    }
+
+    fn resolver(&self) -> crate::settings::SettingsResolver {
+        self.inner
+            .settings
+            .get()
+            .cloned()
+            .unwrap_or_else(|| crate::settings::SettingsResolver::new(Value::Null))
+    }
+
+    /// Every setting with its source and lock state. A secret's value is
+    /// never included, only whether it is set.
+    pub(super) fn settings_list(&self) -> Vec<Value> {
+        let resolver = self.resolver();
+        let stored = self.inner.catalog.settings_all().unwrap_or_default();
+        crate::settings::SETTINGS
+            .iter()
+            .map(|def| {
+                let (source, value) = resolver.effective(def, &stored);
+                json!({
+                    "key": def.key,
+                    "group": def.group,
+                    "label": def.label,
+                    "value": if def.secret { Value::Null } else { json!(value) },
+                    "secret": def.secret,
+                    "set": value.is_some(),
+                    "source": source.as_str(),
+                    "locked": source.locked(),
+                })
+            })
+            .collect()
+    }
+
+    /// `POST /api/ui/settings`: a JSON object or a form of `key=value`.
+    /// Checks every key first, so a refused write changes nothing. A blank
+    /// secret keeps what is stored; `null` (JSON) or a blank other value
+    /// resets a key to its default.
+    fn ui_settings_write(&self, request: &Request) -> Response {
+        use crate::settings::{find, validate};
+        let pairs: Vec<(String, Option<String>)> =
+            match serde_json::from_slice::<Value>(&request.body) {
+                Ok(Value::Object(map)) => map
+                    .into_iter()
+                    .map(|(k, v)| match v {
+                        Value::Null => (k, None),
+                        Value::String(s) => (k, Some(s)),
+                        other => (k, Some(other.to_string())),
+                    })
+                    .collect(),
+                Ok(_) => return bad(400, "expected a JSON object of settings"),
+                Err(_) => String::from_utf8_lossy(&request.body)
+                    .split('&')
+                    .filter(|pair| !pair.is_empty())
+                    .map(|pair| match pair.split_once('=') {
+                        Some((k, v)) => (
+                            crate::http::percent_decode(k),
+                            Some(crate::http::percent_decode(v)),
+                        ),
+                        None => (crate::http::percent_decode(pair), Some(String::new())),
+                    })
+                    .collect(),
+            };
+        let resolver = self.resolver();
+        let mut changes: Vec<(&'static str, Option<String>)> = Vec::new();
+        for (key, value) in pairs {
+            let Some(def) = find(&key) else {
+                return bad(400, "unknown setting");
+            };
+            if let Some((source, _)) = resolver.locked(def) {
+                return bad(
+                    409,
+                    &format!(
+                        "{} is set by the {} and cannot be changed here",
+                        def.key,
+                        source.as_str()
+                    ),
+                );
+            }
+            match value {
+                None => changes.push((def.key, None)),
+                Some(text) if text.trim().is_empty() => {
+                    if !def.secret {
+                        changes.push((def.key, None));
+                    }
+                }
+                Some(text) => match validate(def, &text) {
+                    Ok(clean) => changes.push((def.key, Some(clean))),
+                    Err(message) => return bad(400, &message),
+                },
+            }
+        }
+        for (key, value) in &changes {
+            let done = match value {
+                Some(v) => self.inner.catalog.setting_set(key, v),
+                None => self.inner.catalog.setting_delete(key),
+            };
+            if let Err(error) = done {
+                log::warn!("nzbvfs: ui settings write failed: {error}");
+                return bad(503, "settings unavailable");
+            }
+        }
+        let updated: Vec<&str> = changes.iter().map(|(k, _)| *k).collect();
+        Response::json(200, &json!({"updated": updated, "restart_required": true}))
+    }
+
     fn sync_enabled(&self) -> bool {
         self.inner.sync_enabled.get().copied().unwrap_or(false)
     }
@@ -160,6 +270,13 @@ impl<S: ByteSource + 'static> SabService<S> {
             (["library"], true, _) => self.ui_library(request),
             (["sync"], true, _) if self.sync_enabled() => {
                 Response::json(200, &json!({"enabled": true, "step": null}))
+            }
+            (["settings"], true, _) => Response::json(200, &Value::Array(self.settings_list())),
+            (["settings"], _, true) => {
+                if let Some(refused) = self.ui_guard(request) {
+                    return refused;
+                }
+                self.ui_settings_write(request)
             }
             (["session"], _, true) => self.ui_session(request),
             (["library", id, "recheck"], _, true) => {

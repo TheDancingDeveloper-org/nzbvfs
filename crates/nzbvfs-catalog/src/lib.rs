@@ -22,6 +22,7 @@ mod migrate;
 mod model;
 mod path;
 mod repair_jobs;
+mod settings;
 mod sync_state;
 
 pub use catalog::{Catalog, CheckpointOutcome, ReleaseOrigin};
