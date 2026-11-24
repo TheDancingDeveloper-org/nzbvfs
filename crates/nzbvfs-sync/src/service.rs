@@ -16,7 +16,7 @@ use crate::health::CatalogHealth;
 use crate::metrics::Metrics;
 use crate::probe::{ProbeCycle, ProbeSettings};
 use crate::syncer::{PairSyncer, ProbePreview, spawn_dry_run_with};
-use crate::view::{OwnerRow, SharedSnapshot, SyncSnapshot};
+use crate::view::{EpisodeOwner, SharedSnapshot, SyncSnapshot};
 
 #[derive(Debug)]
 pub enum StartError {
@@ -140,7 +140,7 @@ fn plan_publisher(
         let owners = plan
             .episode_actions
             .iter()
-            .map(|e| OwnerRow {
+            .map(|e| EpisodeOwner {
                 series: e.title.clone(),
                 season: e.season.max(0) as u32,
                 episode: e.episode.max(0) as u32,

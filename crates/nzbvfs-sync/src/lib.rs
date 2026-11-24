@@ -45,4 +45,4 @@ pub use swap::{DriveError, DriveOutcome, StepExecutor, SwapId, drive_swap};
 pub use syncer::{
     CycleResult, PairSyncer, ProbePreview, ReadApi, SyncError, spawn_dry_run, spawn_dry_run_with,
 };
-pub use view::{OwnerRow, SharedSnapshot, SyncSnapshot};
+pub use view::{EpisodeOwner, SharedSnapshot, SyncSnapshot};
