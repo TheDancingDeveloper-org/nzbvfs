@@ -11,7 +11,7 @@ mod version;
 
 pub use radarr::{RadarrApi, RadarrV3, RadarrVersion, detect_radarr_version, parse_radarr_version};
 use transport::{Request, Transport, UreqTransport};
-pub use version::{ArrVersion, detect_pair, detect_version, parse_version};
+pub use version::{ArrVersion, detect_pair, detect_version, parse_version, read_version_string};
 
 use std::time::Duration;
 

@@ -435,6 +435,7 @@ async fn run() -> io::Result<()> {
         Arc::new(nzbvfs_sync::Metrics::new()),
     )
     .map_err(|error| io::Error::other(error.to_string()))?;
+    let sync_snapshot = _sync.as_ref().map(|h| h.snapshot.clone());
 
     // The filesystem serves the mount root as `/`, so a stored path must not
     // carry the host prefix. Repair a catalogue written before rows became
@@ -787,6 +788,30 @@ async fn run() -> io::Result<()> {
                 .map(|s| s.connections() as usize)
                 .sum::<usize>();
             service = service.with_settings(resolver.clone());
+            if let Some(shared) = sync_snapshot.clone() {
+                service = service.with_sync_view(Arc::new(move || {
+                    let snap = shared
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .unwrap_or_default();
+                    nzbvfs_sab::SyncSnapshot {
+                        arrs: snap.arrs,
+                        step: snap.step,
+                        owners: snap
+                            .owners
+                            .into_iter()
+                            .map(|o| nzbvfs_sab::EpisodeOwner {
+                                series: o.series,
+                                season: o.season,
+                                episode: o.episode,
+                                owner: o.owner,
+                                reason: o.reason,
+                            })
+                            .collect(),
+                    }
+                }));
+            }
             service = service.with_intake_concurrency(intake_concurrency(
                 pool_slots,
                 setting("intake.concurrency").as_deref(),

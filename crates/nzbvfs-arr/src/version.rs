@@ -36,6 +36,12 @@ pub fn detect_version(instance: &Instance) -> Result<ArrVersion, ArrError> {
     detect_with(&transport, instance)
 }
 
+/// The raw version string from `GET /api/v3/system/status` (a read).
+pub fn read_version_string(instance: &Instance) -> Result<String, ArrError> {
+    let transport = UreqTransport::new(Duration::from_secs(10));
+    raw_version(&transport, instance)
+}
+
 fn detect_with<T: Transport>(transport: &T, instance: &Instance) -> Result<ArrVersion, ArrError> {
     let raw = raw_version(transport, instance)?;
     parse_version(&raw).map_err(|e| ArrError::Version(format!("{}: {e}", instance.name)))

@@ -15,7 +15,8 @@ use crate::diskswap::{SwapCycle, SwapSettings};
 use crate::health::CatalogHealth;
 use crate::metrics::Metrics;
 use crate::probe::{ProbeCycle, ProbeSettings};
-use crate::syncer::{PairSyncer, ProbePreview, spawn_dry_run};
+use crate::syncer::{PairSyncer, ProbePreview, spawn_dry_run_with};
+use crate::view::{OwnerRow, SharedSnapshot, SyncSnapshot};
 
 #[derive(Debug)]
 pub enum StartError {
@@ -41,6 +42,8 @@ pub struct SyncHandle {
     pub swap_thread: Option<JoinHandle<()>>,
     /// The disk-to-Usenet task, only when the ladder allows it.
     pub probe_thread: Option<JoinHandle<()>>,
+    /// What the last planner run saw. Read-only for the page; no API keys.
+    pub snapshot: SharedSnapshot,
 }
 
 /// `Ok(None)` when the master flag is off. When on, creates the sync tables
@@ -85,10 +88,17 @@ pub fn start(
     } else {
         None
     };
-    let thread = spawn_dry_run(
+    // The step is known from the settings before the first run finishes.
+    let snapshot = SharedSnapshot::new(std::sync::RwLock::new(Some(SyncSnapshot {
+        step: step_name(settings.ladder.level()).into(),
+        ..Default::default()
+    })));
+    let on_plan = plan_publisher(settings, snapshot.clone());
+    let thread = spawn_dry_run_with(
         pair_syncer(settings, catalog, metrics),
         settings.interval,
         stop.clone(),
+        on_plan,
     );
     let swap_thread = swap_cycle.map(|c| spawn_swap(c, settings.interval, stop.clone()));
     let probe_thread = probe_cycle.map(|c| spawn_probe(c, settings.interval, stop.clone()));
@@ -97,7 +107,59 @@ pub fn start(
         thread,
         swap_thread,
         probe_thread,
+        snapshot,
     }))
+}
+
+fn step_name(level: u8) -> &'static str {
+    match level {
+        1 => "dry-run",
+        2 => "apply",
+        3 => "allow disk writes",
+        _ => "swap enabled",
+    }
+}
+
+/// Publish the arr versions, the ladder step and the owners after each run.
+/// The versions are read (GET) from the instances; no key reaches the snapshot.
+fn plan_publisher(
+    s: &SyncSettings,
+    snapshot: SharedSnapshot,
+) -> Box<dyn FnMut(&crate::plan::Plan) + Send> {
+    let disk = Instance::new("sonarr-disk", &s.disk.base_url, &s.disk.api_key, Side::Disk);
+    let nzb = Instance::new("sonarr-nzb", &s.nzb.base_url, &s.nzb.api_key, Side::Nzb);
+    let step = step_name(s.ladder.level());
+    Box::new(move |plan| {
+        let arrs = [&disk, &nzb]
+            .iter()
+            .map(|i| {
+                let v = nzbvfs_arr::read_version_string(i).unwrap_or_else(|_| "unknown".into());
+                (i.name.clone(), v)
+            })
+            .collect();
+        let owners = plan
+            .episode_actions
+            .iter()
+            .map(|e| OwnerRow {
+                series: e.title.clone(),
+                season: e.season.max(0) as u32,
+                episode: e.episode.max(0) as u32,
+                owner: e.owner.to_string(),
+                reason: if e.owner == "disk" {
+                    "disk holds a file".into()
+                } else {
+                    "no file on disk".into()
+                },
+            })
+            .collect();
+        if let Ok(mut g) = snapshot.write() {
+            *g = Some(SyncSnapshot {
+                arrs,
+                step: step.into(),
+                owners,
+            });
+        }
+    })
 }
 
 /// The swap task. Its disk client opens the write gate only because
