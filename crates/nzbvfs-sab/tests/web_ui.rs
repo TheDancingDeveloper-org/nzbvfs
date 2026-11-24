@@ -4,7 +4,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nzbvfs_catalog::{Catalog, NewMember};
-use nzbvfs_engine::{ArticleError, ByteSource, Decoded, Engine, MessageId, SizeHint};
+use nzbvfs_engine::audit::{AuditStore, Health, HealthState};
+use nzbvfs_engine::{
+    ArticleError, ByteSource, Chunk, Container, Decoded, Engine, Layout, MemberLayout, MessageId,
+    SegmentRef, SizeHint, VolumeLayout,
+};
 use nzbvfs_sab::{Category, Handler, PoolHealth, Request, SabConfig, SabService, esc};
 
 struct NoArticles;
@@ -12,6 +16,34 @@ struct NoArticles;
 impl ByteSource for NoArticles {
     async fn fetch(&self, _id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
         Err(ArticleError::Missing { tried: Vec::new() })
+    }
+}
+
+fn layout() -> Layout {
+    Layout {
+        version: 1,
+        container: Container::Plain,
+        members: vec![MemberLayout {
+            name: "a.mkv".into(),
+            size: 1_000,
+            chunks: vec![Chunk {
+                volume: 0,
+                data_start: 0,
+                len: 1_000,
+                iv: None,
+            }],
+        }],
+        volumes: vec![VolumeLayout {
+            name: "a.mkv".into(),
+            length: 1_000,
+            segments: vec![SegmentRef {
+                message_id: "<x@nzbvfs.invalid>".into(),
+                number: 1,
+                encoded_bytes: 1_000,
+            }],
+        }],
+        parity: None,
+        crypt: None,
     }
 }
 
@@ -137,4 +169,67 @@ fn bad_filter_values_do_not_reach_links() {
     let svc = service(Catalog::open_in_memory().unwrap());
     let (_, _, body) = get(&svc, "/ui/queue", &[("state", "\"><script>x</script>")]);
     assert!(!body.contains("<script>x"));
+}
+
+fn seeded_health(state: HealthState, name: &str, nzo: &str) -> Catalog {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let id = catalog
+        .insert(
+            &NewMember::new(format!("/lib/{name}"), b"nzb".to_vec(), 0, 10, 1)
+                .with_release_name(name)
+                .with_sab_nzo_id(nzo),
+        )
+        .unwrap();
+    catalog.mark_ready(id, &layout(), 1).unwrap();
+    catalog
+        .save(
+            id,
+            &Health {
+                state,
+                checked_at: Some(1_700_000_000),
+                reason: Some(EVIL.into()),
+                ..Health::unchecked()
+            },
+        )
+        .unwrap();
+    catalog
+}
+
+#[test]
+fn attention_chip_links_to_a_list_with_reasons() {
+    let svc = service(seeded_health(HealthState::Suspect, "Show.S01", "nzo_s"));
+    let (_, _, strip) = get(&svc, "/ui/p/strip", &[]);
+    assert!(strip.contains("href=\"/ui/attention\""), "{strip}");
+    let (s, _, page) = get(&svc, "/ui/attention", &[]);
+    assert_eq!(s, 200);
+    assert!(page.contains("/ui/p/attention"));
+    let (_, _, panel) = get(&svc, "/ui/p/attention", &[]);
+    assert!(panel.contains("suggests damage"), "{panel}");
+    assert!(panel.contains("/recheck"), "{panel}");
+    assert!(!panel.contains("<script>"), "{panel}");
+}
+
+#[test]
+fn suspect_badge_is_explained_and_legend_present() {
+    let svc = service(seeded_health(HealthState::Suspect, "Show.S01", "nzo_s"));
+    let (_, _, panel) = get(&svc, "/ui/p/library", &[]);
+    assert!(
+        panel.contains("title=\"A read failed in a way that suggests damage"),
+        "{panel}"
+    );
+    assert!(panel.contains("Last re-check: 2023-11-14"), "{panel}");
+    assert!(panel.contains("class=\"legend\""));
+}
+
+#[test]
+fn library_filters_return_the_right_rows() {
+    let svc = service(seeded_health(
+        HealthState::Degraded,
+        "Only.Degraded",
+        "nzo_d",
+    ));
+    let (_, _, hit) = get(&svc, "/ui/p/library", &[("health", "degraded")]);
+    assert!(hit.contains("Only.Degraded"));
+    let (_, _, miss) = get(&svc, "/ui/p/library", &[("health", "suspect")]);
+    assert!(!miss.contains("Only.Degraded"));
 }
