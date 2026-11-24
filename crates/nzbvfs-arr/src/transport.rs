@@ -13,7 +13,7 @@ pub(crate) struct Response {
 }
 
 /// Injectable HTTP seam. The API key travels only in a header.
-pub(crate) trait Transport {
+pub(crate) trait Transport: Send + Sync {
     fn send(&self, req: &Request) -> Result<Response, String>;
 }
 

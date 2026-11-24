@@ -2488,6 +2488,7 @@ dependencies = [
  "nzbvfs-fuse",
  "nzbvfs-http",
  "nzbvfs-sab",
+ "nzbvfs-sync",
  "serde",
  "serde_json",
  "tokio",
@@ -2662,6 +2663,7 @@ version = "0.1.0"
 dependencies = [
  "log",
  "nzbvfs-arr",
+ "nzbvfs-catalog",
  "serde_json",
 ]
 
