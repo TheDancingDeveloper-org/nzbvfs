@@ -205,6 +205,27 @@ const INTAKE_PROGRESS_EVERY: Duration = Duration::from_secs(30);
 /// before it tries again, and how many times it does.
 const REPAIR_BUSY_WAIT: Duration = Duration::from_secs(60 * 60);
 const REPAIR_BUSY_ROUNDS: u32 = 3;
+/// The hourly repair block budget refills over this window; a repair it
+/// refused is retried after it.
+const REPAIR_BUDGET_WINDOW: Duration = Duration::from_secs(60 * 60);
+/// Budget retries one task makes before it leaves the job queued for the next
+/// resume.
+const REPAIR_BUDGET_ROUNDS: u32 = 3;
+/// Test override of `REPAIR_BUDGET_WINDOW`, in milliseconds; 0 means the real one.
+static BUDGET_WINDOW_MS_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+
+fn budget_window() -> Duration {
+    match BUDGET_WINDOW_MS_OVERRIDE.load(Ordering::Relaxed) {
+        0 => REPAIR_BUDGET_WINDOW,
+        ms => Duration::from_millis(ms),
+    }
+}
+
+/// Test hook: shorten the wait before a budget-refused repair is retried.
+#[doc(hidden)]
+pub fn set_repair_budget_window_ms(ms: u64) {
+    BUDGET_WINDOW_MS_OVERRIDE.store(ms, Ordering::Relaxed);
+}
 
 /// How many resumed jobs run at once after a restart.
 pub const RESUME_CONCURRENCY: usize = 12;
@@ -1254,6 +1275,21 @@ impl<S: ByteSource + 'static> SabService<S> {
             return false;
         };
         let Some(handle) = release.queue_repair(volume, segment) else {
+            // Say why nothing runs, so the member is not left Degraded with
+            // no record.
+            if let Err(error) =
+                self.inner
+                    .catalog
+                    .queue_repair_job(nzo_id, volume, segment, unix_now())
+            {
+                log::warn!("nzbvfs: repair job {nzo_id} not recorded: {error}");
+            }
+            self.finish_repair(
+                nzo_id,
+                RepairJobState::Failed,
+                Some("not_covered"),
+                "no repair session for the volume".into(),
+            );
             return false;
         };
         if let Err(error) = self
@@ -1270,7 +1306,7 @@ impl<S: ByteSource + 'static> SabService<S> {
         tokio::spawn(async move {
             let _claim = claim;
             service
-                .drive_repair(&nzo_id, &release, volume, segment, handle)
+                .drive_repair(&nzo_id, &release, volume, segment, handle, (0, 0))
                 .await;
         });
         true
@@ -1286,9 +1322,10 @@ impl<S: ByteSource + 'static> SabService<S> {
         volume: usize,
         segment: usize,
         handle: tokio::task::JoinHandle<Result<nzbvfs_engine::RepairOutcome, RepairFailure>>,
+        spent: (u32, u32),
     ) {
         let mut result = handle.await;
-        let mut busy_rounds = 0u32;
+        let (mut busy_rounds, mut budget_rounds) = spent;
         loop {
             match result {
                 Ok(Ok(done)) => {
@@ -1300,7 +1337,46 @@ impl<S: ByteSource + 'static> SabService<S> {
                     );
                     return;
                 }
-                Ok(Err(RepairFailure::Busy)) if busy_rounds < REPAIR_BUSY_ROUNDS => {
+                // Busy for good: another repair keeps the release. That is
+                // not a failure of this job; leave it queued for the next
+                // resume.
+                Ok(Err(RepairFailure::Busy)) if busy_rounds >= REPAIR_BUSY_ROUNDS => {
+                    self.finish_repair(
+                        nzo_id,
+                        RepairJobState::Queued,
+                        Some("busy"),
+                        "repair still queued: another repair kept the release busy".into(),
+                    );
+                    return;
+                }
+                // The hourly block budget is temporary: keep the job queued,
+                // wait out the window, and try again.
+                Ok(Err(RepairFailure::Budget)) => {
+                    self.finish_repair(
+                        nzo_id,
+                        RepairJobState::Queued,
+                        Some("budget"),
+                        "repair deferred: the hourly repair budget is spent; will retry".into(),
+                    );
+                    if budget_rounds >= REPAIR_BUDGET_ROUNDS {
+                        return;
+                    }
+                    budget_rounds += 1;
+                    tokio::time::sleep(budget_window()).await;
+                    result = match release.queue_repair(volume, segment) {
+                        Some(handle) => handle.await,
+                        None => {
+                            self.finish_repair(
+                                nzo_id,
+                                RepairJobState::Failed,
+                                Some("not_covered"),
+                                "no repair session for the volume".into(),
+                            );
+                            return;
+                        }
+                    };
+                }
+                Ok(Err(RepairFailure::Busy)) => {
                     busy_rounds += 1;
                     self.record_repair_note(
                         nzo_id,
@@ -1372,6 +1448,21 @@ impl<S: ByteSource + 'static> SabService<S> {
         segment: usize,
         first: RepairFailure,
     ) -> Result<(), String> {
+        self.drive_repair_after_spent(nzo_id, volume, segment, first, (0, 0))
+            .await
+    }
+
+    /// As `drive_repair_after`, with the busy and budget retry rounds already
+    /// spent, to reach the "give up and stay queued" paths without waiting.
+    #[doc(hidden)]
+    pub async fn drive_repair_after_spent(
+        &self,
+        nzo_id: &str,
+        volume: usize,
+        segment: usize,
+        first: RepairFailure,
+        spent: (u32, u32),
+    ) -> Result<(), String> {
         let rows = self
             .inner
             .catalog
@@ -1391,7 +1482,7 @@ impl<S: ByteSource + 'static> SabService<S> {
             .queue_repair_job(nzo_id, volume, segment, unix_now())
             .map_err(|error| error.to_string())?;
         let handle = tokio::spawn(async move { Err(first) });
-        self.drive_repair(nzo_id, &release, volume, segment, handle)
+        self.drive_repair(nzo_id, &release, volume, segment, handle, spent)
             .await;
         Ok(())
     }

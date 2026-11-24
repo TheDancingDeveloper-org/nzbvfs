@@ -103,7 +103,7 @@ pub fn assess(
     layout: &Layout,
     counts: &Counts,
     missing_by_volume: &BTreeMap<usize, Damage>,
-    adjacent_run: bool,
+    target_run: u64,
     stream: &StreamSettings,
 ) -> Verdict {
     let unknown_over = counts.unknown * 100 > counts.articles() * UNKNOWN_LIMIT_PERCENT;
@@ -133,7 +133,10 @@ pub fn assess(
         .unwrap_or(0);
 
     let block = par.block_size.max(1);
-    let mut damage = Damage::default();
+    let mut damage = Damage {
+        target_run,
+        ..Damage::default()
+    };
     for (&volume, volume_damage) in missing_by_volume {
         if !covered(layout, volume) {
             return fail("the PAR2 set does not cover the damaged volume", 0);
@@ -151,21 +154,20 @@ pub fn assess(
         layout.volumes.iter().map(|v| v.length),
         stream.in_memory_cap,
     ) {
-        // A streamed repair writes back one missing article at a time, from
-        // its neighbours' extents: a run of adjacent missing articles has no
-        // extents to write back.
-        if adjacent_run {
-            return fail(
-                "adjacent articles are missing, which repair cannot rebuild",
-                0,
-            );
-        }
         let largest = par
             .volumes
             .iter()
             .map(|v| v.segments.iter().map(|s| s.encoded_bytes).sum::<u64>())
             .max()
             .unwrap_or(0);
+        // `plan_repair` also refuses a run of adjacent missing articles around
+        // the repair target, which has no neighbour extents to write back.
+        if !damage.target_run_solvable() {
+            return fail(
+                "adjacent articles are missing around the repair target, which repair cannot rebuild",
+                0,
+            );
+        }
         if stream
             .plan_repair(block, damage, par.usable_recovery, largest)
             .is_none()
@@ -297,8 +299,9 @@ fn tally(work: &[&Work], answers: &[Presence], layout: &Layout, stream: &StreamS
     let mut first_missing = None;
     let block = layout.parity.as_ref().map_or(1, |par| par.block_size);
     let mut missing_by_volume: BTreeMap<usize, Damage> = BTreeMap::new();
-    let mut last_missing: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut adjacent_run = false;
+    // The run of missing articles that holds `first_missing`, the repair target.
+    let mut target_run = 0u64;
+    let mut target_tail: Option<(usize, usize)> = None;
     for ((id, volume, encoded), answer) in work.iter().map(|w| &**w).zip(answers) {
         match volume {
             Some(_) => counts.data_total += 1,
@@ -316,13 +319,16 @@ fn tally(work: &[&Work], answers: &[Presence], layout: &Layout, stream: &StreamS
                         .position(|segment| segment.message_id == id.as_str());
                     if first_missing.is_none() {
                         first_missing = at.map(|segment| (*volume, segment));
-                    }
-                    if let Some(at) = at
-                        && last_missing
-                            .insert(*volume, at)
-                            .is_some_and(|prev| prev + 1 == at)
+                        if let Some(at) = at {
+                            target_run = 1;
+                            target_tail = Some((*volume, at));
+                        }
+                    } else if let (Some(at), Some((tv, tp))) = (at, target_tail)
+                        && tv == *volume
+                        && tp + 1 == at
                     {
-                        adjacent_run = true;
+                        target_run += 1;
+                        target_tail = Some((tv, at));
                     }
                     let entry = missing_by_volume.entry(*volume).or_default();
                     // Per article, as `repair_streamed` measures it.
@@ -332,7 +338,7 @@ fn tally(work: &[&Work], answers: &[Presence], layout: &Layout, stream: &StreamS
             },
         }
     }
-    let verdict = assess(layout, &counts, &missing_by_volume, adjacent_run, stream);
+    let verdict = assess(layout, &counts, &missing_by_volume, target_run, stream);
     Report {
         counts,
         verdict,

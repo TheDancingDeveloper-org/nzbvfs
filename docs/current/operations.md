@@ -177,6 +177,16 @@ The cache and read-ahead counters (`nzbvfs_cache_*`, `nzbvfs_prefetch_*`,
 `ARR_SYNC_METRICS_PORT` (8089 in the image): swap outcomes, resolved episodes,
 `arr_sync_disk_writes_skipped_total`, `arr_sync_swap_refused_total`.
 
+Repair settings: `NZBVFS_REPAIR_MEMORY_MIB` (256) bounds a streamed repair's
+memory and `NZBVFS_REPAIR_FETCH_WINDOW` (16) its concurrent fetches; see
+design section 6. Background repairs are recorded in the catalogue's
+`repair_jobs` table: `queued` jobs (including those deferred as `busy` or
+`budget`) are re-driven on restart, `failed` ones carry a kind. To see them:
+`SELECT nzo_id, state, failure, detail, attempts FROM repair_jobs WHERE state != 'repaired';`.
+A sampled-clean release passes intake whatever its size; a damaged one that
+the sample misses is caught by the full check, or at play time by the
+bounded repair.
+
 What to watch: `nzbvfs_audit_coverage` (should reach 1.0), `nzbvfs_audit_tripped`
 (0), `nzbvfs_catalogue_wal_bytes` (bounded), `nzbvfs_repair_too_large_total`,
 `nzbvfs_sab_failures_total` (failed intakes are expected for incomplete

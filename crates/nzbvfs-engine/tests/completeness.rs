@@ -451,3 +451,36 @@ async fn an_unread_volume_counts_toward_the_in_memory_cap() {
         report.verdict
     );
 }
+
+/// WI-4531: only the run around the repair target must be a single article.
+/// A run elsewhere is something repair can solve, so intake stays Degraded.
+#[tokio::test]
+async fn an_adjacent_run_away_from_the_target_is_repairable() {
+    let l = layout(600, MIB, Some(300));
+    // d21 is the first missing article (the target); d30..=d31 is a run
+    // elsewhere.
+    let gone = vec![
+        "<d21@t>".to_string(),
+        "<d30@t>".to_string(),
+        "<d31@t>".to_string(),
+    ];
+    let report = check_intake(&missing_ids(&gone), &l, 8, None).await;
+    assert!(
+        matches!(report.verdict, Verdict::Degraded { .. }),
+        "{:?}",
+        report.verdict
+    );
+}
+
+/// The shared rule, on `plan_repair` itself.
+#[test]
+fn plan_repair_refuses_a_run_around_the_target() {
+    let settings = StreamSettings::default();
+    let mut damage = Damage::default();
+    damage.add(MIB, 2, 2 * MIB);
+    assert!(settings.plan_repair(MIB, damage, 300, 3000).is_some());
+    damage.target_run = 2;
+    assert!(settings.plan_repair(MIB, damage, 300, 3000).is_none());
+    damage.target_run = 1;
+    assert!(settings.plan_repair(MIB, damage, 300, 3000).is_some());
+}

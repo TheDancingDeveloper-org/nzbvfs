@@ -20,5 +20,7 @@ mod http;
 mod multipart;
 mod xml;
 
-pub use api::{CacheHealth, Category, PoolHealth, SabConfig, SabService, VERSION};
+pub use api::{
+    CacheHealth, Category, PoolHealth, SabConfig, SabService, VERSION, set_repair_budget_window_ms,
+};
 pub use http::{Handler, Request, Response};

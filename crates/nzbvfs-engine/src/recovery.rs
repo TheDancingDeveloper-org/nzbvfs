@@ -93,9 +93,19 @@ pub struct Damage {
     /// Encoded bytes of the damaged articles, which bound the buffers the
     /// repair holds for them.
     pub bytes: u64,
+    /// How many articles long the run of missing articles holding the repair
+    /// target is (0 when not known). A streamed repair writes back one
+    /// article from its neighbours' extents, so a longer run has none.
+    pub target_run: u64,
 }
 
 impl Damage {
+    /// Whether the run around the repair target is one a streamed repair can
+    /// write back. The rule intake and `repair_streamed` share.
+    pub fn target_run_solvable(&self) -> bool {
+        self.target_run <= 1
+    }
+
     /// Add `articles` missing articles of `encoded` bytes in total. Each spans
     /// its bytes in blocks, plus one for a block straddling its edge.
     pub fn add(&mut self, block_size: u64, articles: u64, encoded: u64) {
@@ -123,6 +133,9 @@ impl StreamSettings {
         usable_recovery: usize,
         largest_recovery_volume: u64,
     ) -> Option<usize> {
+        if !damage.target_run_solvable() {
+            return None;
+        }
         let block = block_size.max(1);
         let window = self.fetch_window.max(1);
         let overhead = 2 * window + 2 + STREAM_SOLVE_GROUP;
@@ -575,11 +588,8 @@ impl<S: ByteSource> RepairSession<S> {
         self.status.get()
     }
 
-    /// Repair the article at `seg_index` of the volume called `volume`.
-    ///
-    /// Runs to completion; the caller bounds it with `deadline()`. On success
-    /// the article is written through the sink as well, so a read that timed
-    /// out is served from the cache when the task lands.
+    /// Repair in the background: wait for one of the process-wide background
+    /// slots, then run `repair` at the Background fetch class.
     pub async fn repair_background(
         self: Arc<Self>,
         volume: String,
@@ -598,6 +608,10 @@ impl<S: ByteSource> RepairSession<S> {
     }
 
     /// Repair the article at `seg_index` of the volume called `volume`.
+    ///
+    /// Runs to completion; the caller bounds it with `deadline()`. On success
+    /// the article is written through the sink as well, so a read that timed
+    /// out is served from the cache when the task lands.
     pub async fn repair(
         self: Arc<Self>,
         volume: String,
@@ -1291,7 +1305,13 @@ impl<S: ByteSource> RepairSession<S> {
                             len: to - from,
                             data: Vec::new(),
                         });
-                    } else if is_target {
+                    } else if is_target
+                        && !(Damage {
+                            target_run: (last - first + 1) as u64,
+                            ..Damage::default()
+                        })
+                        .target_run_solvable()
+                    {
                         return Err(RepairFailure::Repair(
                             "the articles around the target are missing too".into(),
                         ));

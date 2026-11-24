@@ -1852,7 +1852,7 @@ async fn a_restart_redrives_a_legacy_queued_member_once() {
     }
     assert_eq!(harness.service.resume_repairs(4), 1);
     // Racing second call: the first's task still holds the release.
-    assert!(harness.service.resume_repairs(4) <= 1);
+    assert_eq!(harness.service.resume_repairs(4), 0);
 }
 
 /// A background repair that finds the release busy is not a failure: it waits
@@ -1874,4 +1874,50 @@ async fn a_busy_background_repair_is_not_recorded_as_failed_busy() {
     if job.state == nzbvfs_catalog::RepairJobState::Failed {
         assert!(job.failure.is_some(), "a failure carries its kind: {job:?}");
     }
+}
+
+/// WI-4531: a repair that stays busy past its rounds is not a failure; the job
+/// stays queued so the next resume re-drives it.
+#[tokio::test]
+async fn a_repair_busy_past_its_rounds_stays_queued() {
+    let (harness, nzo_id) = degraded_release_awaiting_repair().await;
+    harness
+        .service
+        .drive_repair_after_spent(&nzo_id, 0, 0, nzbvfs_engine::RepairFailure::Busy, (3, 0))
+        .await
+        .unwrap();
+    let job = harness.catalog.repair_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(job.state, nzbvfs_catalog::RepairJobState::Queued, "{job:?}");
+    assert_eq!(job.failure.as_deref(), Some("busy"));
+    assert_eq!(harness.catalog.pending_repair_jobs().unwrap().len(), 1);
+}
+
+/// WI-4531: the hourly budget is temporary. With retries spent the job stays
+/// queued, recorded as a budget deferral, not a final failure.
+#[tokio::test]
+async fn a_budget_refusal_is_recorded_as_retry_later() {
+    let (harness, nzo_id) = degraded_release_awaiting_repair().await;
+    harness
+        .service
+        .drive_repair_after_spent(&nzo_id, 0, 0, nzbvfs_engine::RepairFailure::Budget, (0, 3))
+        .await
+        .unwrap();
+    let job = harness.catalog.repair_job(&nzo_id).unwrap().unwrap();
+    assert_eq!(job.state, nzbvfs_catalog::RepairJobState::Queued, "{job:?}");
+    assert_eq!(job.failure.as_deref(), Some("budget"));
+}
+
+/// WI-4531: after the budget window the repair is re-driven and decides.
+#[tokio::test]
+async fn a_budget_refused_repair_is_retried_after_the_window() {
+    nzbvfs_sab::set_repair_budget_window_ms(50);
+    let (harness, nzo_id) = degraded_release_awaiting_repair().await;
+    harness
+        .service
+        .drive_repair_after(&nzo_id, 0, 0, nzbvfs_engine::RepairFailure::Budget)
+        .await
+        .unwrap();
+    let job = wait_for_job(&harness.catalog, &nzo_id).await;
+    assert_ne!(job.failure.as_deref(), Some("budget"), "{job:?}");
+    assert!(job.attempts >= 1);
 }
