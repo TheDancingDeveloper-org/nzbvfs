@@ -103,6 +103,8 @@ fn syncer(disk: Fake, nzb: Fake, probes: &[i64]) -> (PairSyncer, Arc<Metrics>) {
             tag_disk: "owner:disk".into(),
             tag_nzb: "owner:nzb".into(),
             probes: probes.iter().copied().collect(),
+            catalog: None,
+            probe_preview: None,
         },
         metrics,
     )

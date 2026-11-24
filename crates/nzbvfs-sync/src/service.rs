@@ -15,7 +15,7 @@ use crate::diskswap::{SwapCycle, SwapSettings};
 use crate::health::CatalogHealth;
 use crate::metrics::Metrics;
 use crate::probe::{ProbeCycle, ProbeSettings};
-use crate::syncer::{PairSyncer, spawn_dry_run};
+use crate::syncer::{PairSyncer, ProbePreview, spawn_dry_run};
 
 #[derive(Debug)]
 pub enum StartError {
@@ -86,7 +86,7 @@ pub fn start(
         None
     };
     let thread = spawn_dry_run(
-        pair_syncer(settings, metrics),
+        pair_syncer(settings, catalog, metrics),
         settings.interval,
         stop.clone(),
     );
@@ -231,7 +231,7 @@ fn spawn_swap(cycle: SwapCycle, interval: Duration, stop: Arc<AtomicBool>) -> Jo
     })
 }
 
-fn pair_syncer(s: &SyncSettings, metrics: Arc<Metrics>) -> PairSyncer {
+fn pair_syncer(s: &SyncSettings, catalog: &Catalog, metrics: Arc<Metrics>) -> PairSyncer {
     let disk = Instance::new("sonarr-disk", &s.disk.base_url, &s.disk.api_key, Side::Disk);
     let nzb = Instance::new("sonarr-nzb", &s.nzb.base_url, &s.nzb.api_key, Side::Nzb);
     PairSyncer {
@@ -242,5 +242,12 @@ fn pair_syncer(s: &SyncSettings, metrics: Arc<Metrics>) -> PairSyncer {
         tag_disk: s.tag_disk.clone(),
         tag_nzb: s.tag_nzb.clone(),
         probes: Default::default(),
+        catalog: Some(catalog.clone()),
+        // Sync on with dry-run on: the probe reads and logs, never writes. A
+        // live probe task (all gates on) does the real work instead.
+        probe_preview: (s.ladder.dry_run && !s.swap_to_nzb_active()).then(|| ProbePreview {
+            probes_per_day: s.probes_per_day,
+            nzb_root_folder: s.nzb_root_folder.clone(),
+        }),
     }
 }

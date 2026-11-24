@@ -36,4 +36,4 @@ pub use probe::{
 };
 pub use service::{StartError, SyncHandle, start};
 pub use swap::{DriveError, DriveOutcome, StepExecutor, SwapId, drive_swap};
-pub use syncer::{CycleResult, PairSyncer, ReadApi, SyncError, spawn_dry_run};
+pub use syncer::{CycleResult, PairSyncer, ProbePreview, ReadApi, SyncError, spawn_dry_run};
