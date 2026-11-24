@@ -15,6 +15,7 @@ mod service;
 mod swap;
 mod syncer;
 mod time;
+mod view;
 
 pub use config::{
     ConfigError, InstanceSettings, Ladder, SyncConfig, SyncSettings, WRITES_IMPLEMENTED,
@@ -41,4 +42,7 @@ pub use probe::{
 };
 pub use service::{StartError, SyncHandle, start};
 pub use swap::{DriveError, DriveOutcome, StepExecutor, SwapId, drive_swap};
-pub use syncer::{CycleResult, PairSyncer, ProbePreview, ReadApi, SyncError, spawn_dry_run};
+pub use syncer::{
+    CycleResult, PairSyncer, ProbePreview, ReadApi, SyncError, spawn_dry_run, spawn_dry_run_with,
+};
+pub use view::{OwnerRow, SharedSnapshot, SyncSnapshot};

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::diskswap::SwapError;
 use crate::metrics::Metrics;
-use crate::plan::{EpisodeLists, PlanningError, plan_cycle, series_key};
+use crate::plan::{EpisodeLists, Plan, PlanningError, plan_cycle, series_key};
 use crate::probe::{open_probe_episode_ids, preview_probes};
 
 /// The GET-only slice of the Arr client. No write method exists here, so the
@@ -113,6 +113,11 @@ fn join_or_dash(v: &[String]) -> String {
 
 impl PairSyncer {
     pub fn run_cycle(&self) -> Result<CycleResult, SyncError> {
+        self.run_cycle_plan().map(|(r, _)| r)
+    }
+
+    /// One cycle, also returning the plan it made (for the Sync page).
+    pub fn run_cycle_plan(&self) -> Result<(CycleResult, Plan), SyncError> {
         let disk_series = self.disk.list_series()?;
         let nzb_series = self.nzb.list_series()?;
         let disk_tags = self.disk.list_tags()?;
@@ -187,12 +192,13 @@ impl PairSyncer {
                 log::warn!("dry-run probe preview failed: {e}");
             }
         }
-        Ok(CycleResult {
+        let result = CycleResult {
             shared: plan.shared.len(),
             actions: plan.actions.len() + plan.episode_actions.len(),
             tagged: 0,
             episodes_resolved: 0,
-        })
+        };
+        Ok((result, plan))
     }
 
     /// Episodes for series on both sides. Reads only.
@@ -235,14 +241,27 @@ pub fn spawn_dry_run(
     interval: Duration,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
+    spawn_dry_run_with(syncer, interval, stop, Box::new(|_| {}))
+}
+
+/// As [`spawn_dry_run`], calling `on_plan` after each successful cycle.
+pub fn spawn_dry_run_with(
+    syncer: PairSyncer,
+    interval: Duration,
+    stop: Arc<AtomicBool>,
+    mut on_plan: Box<dyn FnMut(&Plan) + Send>,
+) -> JoinHandle<()> {
     std::thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
-            match syncer.run_cycle() {
-                Ok(r) => log::info!(
-                    "sync dry-run cycle shared={} planned={}",
-                    r.shared,
-                    r.actions
-                ),
+            match syncer.run_cycle_plan() {
+                Ok((r, plan)) => {
+                    log::info!(
+                        "sync dry-run cycle shared={} planned={}",
+                        r.shared,
+                        r.actions
+                    );
+                    on_plan(&plan);
+                }
                 Err(e) => log::warn!("sync dry-run cycle failed: {e}"),
             }
             let mut waited = Duration::ZERO;
