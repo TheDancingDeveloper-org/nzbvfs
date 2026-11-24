@@ -9,6 +9,7 @@ mod diskswap;
 mod health;
 mod metrics;
 mod plan;
+mod probe;
 mod service;
 mod swap;
 mod syncer;
@@ -21,11 +22,17 @@ pub use diskswap::{
     DIR_FAIL_BACK, DIR_TO_DISK, LOCK_SECS, REGRAB_WINDOW_SECS, SwapCycle, SwapError, SwapResult,
     SwapSettings,
 };
-pub use health::{CatalogHealth, HealthError, HealthSource, Member, Snapshot};
+pub use health::{
+    CatalogHealth, HealthError, HealthSource, Member, PROBE_MIN_CLEAN_FULL_AUDITS,
+    PROBE_MIN_CLEAN_SPAN_SECS, Snapshot,
+};
 pub use metrics::{Metrics, PREFIX};
 pub use plan::{
     Action, EpisodeAction, EpisodeLists, Plan, PlanningError, SharedSeries, episode_file_count,
     plan_cycle, series_key, tag_ids,
+};
+pub use probe::{
+    DIR_TO_NZB, PROBE_COUNT, PROBE_WINDOW_SECS, ProbeCycle, ProbeResult, ProbeSettings,
 };
 pub use service::{StartError, SyncHandle, start};
 pub use swap::{DriveError, DriveOutcome, StepExecutor, SwapId, drive_swap};

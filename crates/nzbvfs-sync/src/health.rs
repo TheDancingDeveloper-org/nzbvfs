@@ -38,9 +38,31 @@ pub struct Member {
     pub release: Option<String>,
     /// The auditor marks a degraded title as beyond repair.
     pub beyond_repair: bool,
+    /// When the last full audit ran (unix seconds).
+    pub full_checked_at: Option<i64>,
+    /// Consecutive clean full audits.
+    pub clean_full_audits: u32,
+    /// When the first of those clean audits ran.
+    pub first_clean_at: Option<i64>,
 }
 
+/// Probe gate 3 (WI-4541): healthy on this many full audits...
+pub const PROBE_MIN_CLEAN_FULL_AUDITS: u32 = 3;
+/// ...spanning at least this long.
+pub const PROBE_MIN_CLEAN_SPAN_SECS: i64 = 21 * 86_400;
+
 impl Member {
+    /// Healthy on enough full audits that span the probe window.
+    pub fn clean_for_probe(&self) -> bool {
+        if self.state != STATE_HEALTHY || self.clean_full_audits < PROBE_MIN_CLEAN_FULL_AUDITS {
+            return false;
+        }
+        match (self.first_clean_at, self.full_checked_at) {
+            (Some(first), Some(last)) => last - first >= PROBE_MIN_CLEAN_SPAN_SECS,
+            _ => false,
+        }
+    }
+
     /// The auditor gave up on this title.
     pub fn unrecoverable(&self) -> bool {
         self.state == STATE_UNRECOVERABLE || (self.state == STATE_DEGRADED && self.beyond_repair)
@@ -122,6 +144,19 @@ impl Snapshot {
                     checked_at,
                     release,
                     beyond_repair: m.get("beyond_repair").and_then(Value::as_bool) == Some(true),
+                    full_checked_at: m
+                        .get("full_checked_at")
+                        .and_then(Value::as_str)
+                        .and_then(crate::time::parse_iso),
+                    clean_full_audits: m
+                        .get("clean_full_audits")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(0),
+                    first_clean_at: m
+                        .get("first_clean_at")
+                        .and_then(Value::as_str)
+                        .and_then(crate::time::parse_iso),
                 },
             );
         }
@@ -173,6 +208,9 @@ impl HealthSource for CatalogHealth {
                     checked_at: health.checked_at,
                     release: Some(release).filter(|r| !r.is_empty()),
                     beyond_repair: false,
+                    full_checked_at: health.full_checked_at,
+                    clean_full_audits: health.clean_full_audits,
+                    first_clean_at: health.first_clean_at,
                 },
             );
         }
