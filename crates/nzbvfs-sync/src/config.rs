@@ -66,9 +66,28 @@ pub struct SyncSettings {
     pub interval: Duration,
     pub tag_disk: String,
     pub tag_nzb: String,
+    /// Disk swaps (and fail backs) started per UTC day, per direction.
+    pub max_swaps_per_day: u32,
+    pub disk_root_folder: Option<String>,
+    pub disk_quality_profile_id: Option<i64>,
+    /// Failed grabs after which an episode fails back to disk; 0 turns it off.
+    pub fallback_failures: u32,
+    /// Hours without a new release after a failure; 0 turns it off.
+    pub fallback_no_release_hours: u32,
+    /// Where the library is mounted, the path form Sonarr knows. Needed when
+    /// swap to disk is on.
+    pub mount_path: Option<String>,
 }
 
 impl SyncSettings {
+    /// Whether the swap-to-disk task runs: the ladder is at "apply" and
+    /// "allow disk writes" and the swap-to-disk step is on. Anything less and
+    /// no write reaches the disk instance.
+    pub fn swap_to_disk_active(&self) -> bool {
+        let l = &self.ladder;
+        l.apply && !l.dry_run && l.allow_disk_writes && l.swap_to_disk
+    }
+
     /// Whether this build lets the task write to an arr. Always false for
     /// now, whatever the ladder says.
     pub fn writes_enabled(&self) -> bool {
@@ -173,7 +192,37 @@ impl SyncConfig {
             _ => DEFAULT_INTERVAL,
         };
 
+        let count = |name: &str, default: u32| -> Result<u32, ConfigError> {
+            match get(name).map(|v| v.trim().to_string()) {
+                Some(v) if !v.is_empty() => v
+                    .parse::<u32>()
+                    .or_else(|_| err(format!("{name} must be a whole number, zero or more"))),
+                _ => Ok(default),
+            }
+        };
+        let max_swaps_per_day = count("NZBVFS_SYNC_MAX_SWAPS_PER_DAY", 20)?;
+        let fallback_failures = count("NZBVFS_SYNC_FALLBACK_FAILURES", 2)?;
+        let fallback_no_release_hours = count("NZBVFS_SYNC_FALLBACK_NO_RELEASE_HOURS", 24)?;
+        let disk_quality_profile_id =
+            match get("NZBVFS_SYNC_DISK_QUALITY_PROFILE_ID").map(|v| v.trim().to_string()) {
+                Some(v) if !v.is_empty() => Some(v.parse::<i64>().or_else(|_| {
+                    err("NZBVFS_SYNC_DISK_QUALITY_PROFILE_ID must be a whole number")
+                })?),
+                _ => None,
+            };
+        let opt = |name: &str| {
+            get(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+
         Ok(SyncConfig::On(Box::new(SyncSettings {
+            max_swaps_per_day,
+            disk_root_folder: opt("NZBVFS_SYNC_DISK_ROOT_FOLDER"),
+            disk_quality_profile_id,
+            fallback_failures,
+            fallback_no_release_hours,
+            mount_path: opt("NZBVFS_SYNC_MOUNT_PATH"),
             ladder: Ladder {
                 dry_run,
                 apply,

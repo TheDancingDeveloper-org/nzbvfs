@@ -145,6 +145,12 @@ pub trait SonarrApi {
     fn delete_episode_file(&self, file_id: i64) -> Result<Written<()>, ArrError>;
     fn search_episodes(&self, episode_ids: &[i64]) -> Result<Written<Value>, ArrError>;
     fn mark_grab_failed(&self, history_id: i64) -> Result<Written<()>, ArrError>;
+    /// Newest-first history records for one episode, grabs and failures alike.
+    fn list_episode_history(&self, episode_id: i64) -> Result<Vec<Value>, ArrError>;
+    /// The Add Series search, by term (`tvdb:<id>`).
+    fn lookup_series(&self, term: &str) -> Result<Vec<Value>, ArrError>;
+    fn list_root_folders(&self) -> Result<Vec<Value>, ArrError>;
+    fn list_quality_profiles(&self) -> Result<Vec<Value>, ArrError>;
 }
 
 /// `/api/v3` backend (Sonarr v4 and v5).
@@ -353,4 +359,38 @@ impl SonarrApi for SonarrV3 {
     fn mark_grab_failed(&self, history_id: i64) -> Result<Written<()>, ArrError> {
         self.write_unit("POST", &format!("/history/failed/{history_id}"), "")
     }
+    fn list_episode_history(&self, episode_id: i64) -> Result<Vec<Value>, ArrError> {
+        let query =
+            format!("episodeId={episode_id}&pageSize=250&sortKey=date&sortDirection=descending");
+        match self.send("GET", "/history", &query, None)? {
+            Some(Value::Array(items)) => Ok(items),
+            Some(Value::Object(mut page)) => match page.remove("records") {
+                Some(Value::Array(items)) => Ok(items),
+                _ => Err(self.shape("/history", "history records")),
+            },
+            _ => Err(self.shape("/history", "history records")),
+        }
+    }
+    fn lookup_series(&self, term: &str) -> Result<Vec<Value>, ArrError> {
+        self.list("/series/lookup", &format!("term={}", encode_query(term)))
+    }
+    fn list_root_folders(&self) -> Result<Vec<Value>, ArrError> {
+        self.list("/rootfolder", "")
+    }
+    fn list_quality_profiles(&self) -> Result<Vec<Value>, ArrError> {
+        self.list("/qualityprofile", "")
+    }
+}
+
+/// Percent-encode a query value (everything but unreserved characters).
+fn encode_query(v: &str) -> String {
+    let mut out = String::new();
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }

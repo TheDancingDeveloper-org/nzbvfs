@@ -7,7 +7,10 @@ use rusqlite::{OptionalExtension, params};
 use crate::catalog::Catalog;
 use crate::error::Result;
 
-const SYNC_MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("../migrations/sync/0001_swaps.sql"))];
+const SYNC_MIGRATIONS: &[(u32, &str)] = &[
+    (1, include_str!("../migrations/sync/0001_swaps.sql")),
+    (2, include_str!("../migrations/sync/0002_swap_context.sql")),
+];
 
 /// Where a swap stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +183,121 @@ impl Catalog {
             )
             .optional()?;
         Ok(record)
+    }
+
+    /// Begin a swap for an episode with no active swap, replacing a finished
+    /// one. Returns false (and changes nothing) when a swap is still active.
+    pub fn restart_swap(
+        &self,
+        series_key: &str,
+        season: u32,
+        episode: u32,
+        direction: &str,
+        ctx: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "INSERT INTO sync_swaps
+             (series_key, season, episode, direction, step, state, started_at, updated_at, ctx)
+             VALUES (?1, ?2, ?3, ?4, '', 'active', ?5, ?5, ?6)
+             ON CONFLICT (series_key, season, episode) DO UPDATE SET
+               direction = excluded.direction, step = '', state = 'active',
+               last_error = NULL, started_at = excluded.started_at,
+               updated_at = excluded.updated_at, ctx = excluded.ctx
+             WHERE sync_swaps.state <> 'active'",
+            params![series_key, season, episode, direction, now, ctx],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// The swap's saved context (a JSON object as text; `{}` when none).
+    pub fn swap_ctx(&self, series_key: &str, season: u32, episode: u32) -> Result<String> {
+        let connection = self.lock()?;
+        let ctx = connection
+            .query_row(
+                "SELECT ctx FROM sync_swaps WHERE series_key = ?1 AND season = ?2 AND episode = ?3",
+                params![series_key, season, episode],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(ctx.unwrap_or_else(|| "{}".into()))
+    }
+
+    pub fn set_swap_ctx(
+        &self,
+        series_key: &str,
+        season: u32,
+        episode: u32,
+        ctx: &str,
+        now: i64,
+    ) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "UPDATE sync_swaps SET ctx = ?4, updated_at = ?5
+             WHERE series_key = ?1 AND season = ?2 AND episode = ?3",
+            params![series_key, season, episode, ctx, now],
+        )?;
+        Ok(())
+    }
+
+    /// Lock an episode against a new swap until `until` (unix seconds).
+    pub fn lock_episode(
+        &self,
+        series_key: &str,
+        season: u32,
+        episode: u32,
+        until: i64,
+    ) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT OR REPLACE INTO sync_locks (series_key, season, episode, locked_until)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![series_key, season, episode, until],
+        )?;
+        Ok(())
+    }
+
+    pub fn episode_locked(
+        &self,
+        series_key: &str,
+        season: u32,
+        episode: u32,
+        now: i64,
+    ) -> Result<bool> {
+        let connection = self.lock()?;
+        let until = connection
+            .query_row(
+                "SELECT locked_until FROM sync_locks
+                 WHERE series_key = ?1 AND season = ?2 AND episode = ?3",
+                params![series_key, season, episode],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(until.is_some_and(|u| u > now))
+    }
+
+    /// Swaps of `direction` started on the UTC day containing `now`.
+    pub fn swap_starts_today(&self, direction: &str, now: i64) -> Result<u32> {
+        let connection = self.lock()?;
+        let count = connection
+            .query_row(
+                "SELECT count FROM sync_swap_starts WHERE day = ?1 AND direction = ?2",
+                params![now.div_euclid(86_400), direction],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(u32::try_from(count.unwrap_or(0)).unwrap_or(u32::MAX))
+    }
+
+    pub fn count_swap_start(&self, direction: &str, now: i64) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO sync_swap_starts (day, direction, count) VALUES (?1, ?2, 1)
+             ON CONFLICT (day, direction) DO UPDATE SET count = count + 1",
+            params![now.div_euclid(86_400), direction],
+        )?;
+        Ok(())
     }
 
     /// Swaps that are not finished, oldest first.
