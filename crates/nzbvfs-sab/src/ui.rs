@@ -183,6 +183,18 @@ impl<S: ByteSource + 'static> SabService<S> {
                 },
             }
         }
+        let stored = self.inner.catalog.settings_all().unwrap_or_default();
+        let effective = |key: &str| -> Option<String> {
+            if let Some((_, v)) = changes.iter().find(|(k, _)| *k == key) {
+                return v.clone();
+            }
+            find(key).and_then(|d| resolver.effective(d, &stored).1)
+        };
+        if changes.iter().any(|(k, _)| k.starts_with("sync."))
+            && let Err(message) = crate::settings::cross_check(&effective)
+        {
+            return bad(400, &message);
+        }
         for (key, value) in &changes {
             let done = match value {
                 Some(v) => self.inner.catalog.setting_set(key, v),

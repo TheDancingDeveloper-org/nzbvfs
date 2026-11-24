@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use nzbvfs_catalog::Catalog;
+use nzbvfs_catalog::rules::{check_listen, check_path, check_url};
 use serde_json::Value;
 
 /// How a value is validated on write.
@@ -339,10 +340,67 @@ impl SettingsResolver {
     }
 
     /// The effective value for start-up code: environment, config, database.
+    /// A database value that fails the write rules (it was stored by an
+    /// older build or edited by hand) is logged and ignored, so the service
+    /// still starts and the GUI can fix it. Environment and config values are
+    /// returned as given: an error there still fails start-up.
     pub fn value(&self, catalog: &Catalog, key: &str) -> Option<String> {
         let def = find(key)?;
         let stored = catalog.settings_all().unwrap_or_default();
-        self.effective(def, &stored).1
+        self.checked(def, &stored)
+    }
+
+    fn checked(&self, def: &SettingDef, stored: &[(String, String)]) -> Option<String> {
+        let (source, value) = self.effective(def, stored);
+        let value = value?;
+        if source != Source::Database {
+            return Some(value);
+        }
+        let result = validate(def, &value).and_then(|clean| {
+            if def.key == "sync.enabled" && clean == "true" {
+                cross_check(&|k| find(k).and_then(|d| self.checked_no_cross(d, stored)))?;
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => Some(value),
+            Err(message) => {
+                log::warn!("nzbvfs: ignoring stored setting: {message}");
+                None
+            }
+        }
+    }
+
+    fn checked_no_cross(&self, def: &SettingDef, stored: &[(String, String)]) -> Option<String> {
+        let (source, value) = self.effective(def, stored);
+        let value = value?;
+        if source == Source::Database && validate(def, &value).is_err() {
+            return None;
+        }
+        Some(value)
+    }
+}
+
+/// Sync on needs both arr instances (URL and key each). `get` returns the
+/// effective value of a setting key.
+pub fn cross_check(get: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    let on = get("sync.enabled").is_some_and(|v| matches!(v.trim(), "true" | "1" | "on" | "yes"));
+    if !on {
+        return Ok(());
+    }
+    let set = |k: &str| get(k).is_some_and(|v| !v.trim().is_empty());
+    if [
+        "sync.disk_url",
+        "sync.disk_api_key",
+        "sync.nzb_url",
+        "sync.nzb_api_key",
+    ]
+    .iter()
+    .all(|k| set(k))
+    {
+        Ok(())
+    } else {
+        Err("sync.enabled: set both Sonarr instances (URL and API key each) first".into())
     }
 }
 
@@ -353,15 +411,35 @@ pub fn validate(def: &SettingDef, raw: &str) -> Result<String, String> {
         return Err(format!("{}: not a valid value", def.key));
     }
     match def.kind {
-        Kind::Text => Ok(value.to_string()),
+        Kind::Text => {
+            match def.key {
+                "mount.path" | "mount.complete_dir" => check_path(def.key, value)?,
+                "sync.disk_url" | "sync.nzb_url" => check_url(def.key, value)?,
+                "sab.listen" => check_listen(def.key, value)?,
+                _ => {}
+            }
+            Ok(value.to_string())
+        }
         Kind::Flag => match value.to_ascii_lowercase().as_str() {
             "1" | "true" | "on" | "yes" => Ok("true".into()),
             "0" | "false" | "off" | "no" => Ok("false".into()),
             _ => Err(format!("{}: must be on or off", def.key)),
         },
-        Kind::Number(max) => match value.parse::<u64>() {
-            Ok(n) if n <= max => Ok(n.to_string()),
-            _ => Err(format!("{}: must be a whole number up to {max}", def.key)),
-        },
+        Kind::Number(max) => {
+            let min = u64::from(matches!(
+                def.key,
+                "provider.port"
+                    | "provider.connections"
+                    | "intake.concurrency"
+                    | "sync.interval_secs"
+            ));
+            match value.parse::<u64>() {
+                Ok(n) if (min..=max).contains(&n) => Ok(n.to_string()),
+                _ => Err(format!(
+                    "{}: must be a whole number from {min} to {max}",
+                    def.key
+                )),
+            }
+        }
     }
 }
