@@ -8,8 +8,10 @@
 mod transport;
 mod version;
 
-pub use transport::{Request, Response, Transport, UreqTransport};
+use transport::{Request, Transport, UreqTransport};
 pub use version::{ArrVersion, detect_pair, detect_version, parse_version};
+
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use std::fmt;
@@ -73,8 +75,44 @@ pub enum Side {
 pub struct Instance {
     pub name: String,
     pub base_url: String,
-    pub api_key: String,
+    pub(crate) api_key: String,
     pub side: Side,
+}
+
+impl Instance {
+    pub fn new(
+        name: impl Into<String>,
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        side: Side,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            side,
+        }
+    }
+}
+
+/// Result of a mutating call: applied with the arr's reply, or skipped by the
+/// closed disk gate (nothing was sent).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Written<T> {
+    Applied(T),
+    Skipped,
+}
+
+impl<T> Written<T> {
+    pub fn is_skipped(&self) -> bool {
+        matches!(self, Self::Skipped)
+    }
+    pub fn applied(self) -> Option<T> {
+        match self {
+            Self::Applied(v) => Some(v),
+            Self::Skipped => None,
+        }
+    }
 }
 
 impl fmt::Debug for Instance {
@@ -93,34 +131,38 @@ impl fmt::Debug for Instance {
 pub trait SonarrApi {
     fn list_series(&self) -> Result<Vec<Value>, ArrError>;
     fn list_tags(&self) -> Result<Vec<Value>, ArrError>;
-    fn create_tag(&self, label: &str) -> Result<Value, ArrError>;
-    fn update_series(&self, series: &Value) -> Result<Value, ArrError>;
-    fn delete_series(&self, series_id: i64, delete_files: bool) -> Result<(), ArrError>;
-    fn add_series(&self, series: &Value) -> Result<Value, ArrError>;
+    fn create_tag(&self, label: &str) -> Result<Written<Value>, ArrError>;
+    fn update_series(&self, series: &Value) -> Result<Written<Value>, ArrError>;
+    fn delete_series(&self, series_id: i64, delete_files: bool) -> Result<Written<()>, ArrError>;
+    fn add_series(&self, series: &Value) -> Result<Written<Value>, ArrError>;
     fn list_episodes(&self, series_id: i64) -> Result<Vec<Value>, ArrError>;
     fn list_episode_files(&self, series_id: i64) -> Result<Vec<Value>, ArrError>;
-    fn set_episode_monitored(&self, episode: &Value, monitored: bool) -> Result<Value, ArrError>;
-    fn delete_episode_file(&self, file_id: i64) -> Result<(), ArrError>;
-    fn search_episodes(&self, episode_ids: &[i64]) -> Result<Value, ArrError>;
-    fn mark_grab_failed(&self, history_id: i64) -> Result<(), ArrError>;
+    fn set_episode_monitored(
+        &self,
+        episode: &Value,
+        monitored: bool,
+    ) -> Result<Written<Value>, ArrError>;
+    fn delete_episode_file(&self, file_id: i64) -> Result<Written<()>, ArrError>;
+    fn search_episodes(&self, episode_ids: &[i64]) -> Result<Written<Value>, ArrError>;
+    fn mark_grab_failed(&self, history_id: i64) -> Result<Written<()>, ArrError>;
 }
 
 /// `/api/v3` backend (Sonarr v4 and v5).
-pub struct SonarrV3<T: Transport> {
+pub struct SonarrV3 {
     instance: Instance,
-    transport: T,
+    transport: Box<dyn Transport>,
     allow_writes: bool,
     skipped: AtomicU64,
     skipped_log: Mutex<Vec<(String, String)>>,
 }
 
-impl<T: Transport> SonarrV3<T> {
+impl SonarrV3 {
     /// Writes are blocked on a disk instance and allowed on an nzb instance.
-    pub fn new(instance: Instance, transport: T) -> Self {
+    pub fn new(instance: Instance) -> Self {
         let allow_writes = instance.side == Side::Nzb;
         Self {
             instance,
-            transport,
+            transport: Box::new(UreqTransport::new(Duration::from_secs(30))),
             allow_writes,
             skipped: AtomicU64::new(0),
             skipped_log: Mutex::new(Vec::new()),
@@ -158,7 +200,7 @@ impl<T: Transport> SonarrV3<T> {
         path: &str,
         query: &str,
         body: Option<&Value>,
-    ) -> Result<Value, ArrError> {
+    ) -> Result<Option<Value>, ArrError> {
         if method != "GET" && !self.allow_writes {
             self.skipped.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut log) = self.skipped_log.lock() {
@@ -168,11 +210,7 @@ impl<T: Transport> SonarrV3<T> {
                 "{}: skipped write (gate closed): {method} {path}",
                 self.instance.name
             );
-            let mut reply = body.cloned().unwrap_or_else(|| json!({}));
-            if let Some(obj) = reply.as_object_mut() {
-                obj.entry("id").or_insert(json!(0));
-            }
-            return Ok(reply);
+            return Ok(None);
         }
         let mut url = format!(
             "{}{API_PATH}{path}",
@@ -199,28 +237,44 @@ impl<T: Transport> SonarrV3<T> {
             });
         }
         if resp.status == 204 || resp.body.is_empty() {
-            return Ok(Value::Null);
+            return Ok(Some(Value::Null));
         }
-        serde_json::from_slice(&resp.body).map_err(|_| ArrError::Shape {
-            instance: self.instance.name.clone(),
-            path: path.to_string(),
-            expected: "valid JSON",
-        })
+        serde_json::from_slice(&resp.body)
+            .map(Some)
+            .map_err(|_| ArrError::Shape {
+                instance: self.instance.name.clone(),
+                path: path.to_string(),
+                expected: "valid JSON",
+            })
     }
 
     fn list(&self, path: &str, query: &str) -> Result<Vec<Value>, ArrError> {
         match self.send("GET", path, query, None)? {
-            Value::Array(items) => Ok(items),
+            Some(Value::Array(items)) => Ok(items),
             _ => Err(self.shape(path, "a JSON array")),
         }
     }
 
-    fn object(&self, path: &str, value: Value) -> Result<Value, ArrError> {
-        if value.is_object() {
-            Ok(value)
-        } else {
-            Err(self.shape(path, "a JSON object"))
+    /// A write that must answer with a JSON object.
+    fn write_object(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Written<Value>, ArrError> {
+        match self.send(method, path, "", body)? {
+            None => Ok(Written::Skipped),
+            Some(v) if v.is_object() => Ok(Written::Applied(v)),
+            Some(_) => Err(self.shape(path, "a JSON object")),
         }
+    }
+
+    /// A write whose reply body is ignored.
+    fn write_unit(&self, method: &str, path: &str, query: &str) -> Result<Written<()>, ArrError> {
+        Ok(match self.send(method, path, query, None)? {
+            None => Written::Skipped,
+            Some(_) => Written::Applied(()),
+        })
     }
 
     fn shape(&self, path: &str, expected: &'static str) -> ArrError {
@@ -240,29 +294,26 @@ fn id_of(v: &Value) -> Result<i64, ArrError> {
     })
 }
 
-impl<T: Transport> SonarrApi for SonarrV3<T> {
+impl SonarrApi for SonarrV3 {
     fn list_series(&self) -> Result<Vec<Value>, ArrError> {
         self.list("/series", "")
     }
     fn list_tags(&self) -> Result<Vec<Value>, ArrError> {
         self.list("/tag", "")
     }
-    fn create_tag(&self, label: &str) -> Result<Value, ArrError> {
-        let v = self.send("POST", "/tag", "", Some(&json!({ "label": label })))?;
-        self.object("/tag", v)
+    fn create_tag(&self, label: &str) -> Result<Written<Value>, ArrError> {
+        self.write_object("POST", "/tag", Some(&json!({ "label": label })))
     }
-    fn update_series(&self, series: &Value) -> Result<Value, ArrError> {
+    fn update_series(&self, series: &Value) -> Result<Written<Value>, ArrError> {
         let path = format!("/series/{}", id_of(series)?);
-        let v = self.send("PUT", &path, "", Some(series))?;
-        self.object(&path, v)
+        self.write_object("PUT", &path, Some(series))
     }
-    fn delete_series(&self, series_id: i64, delete_files: bool) -> Result<(), ArrError> {
+    fn delete_series(&self, series_id: i64, delete_files: bool) -> Result<Written<()>, ArrError> {
         let q = format!("deleteFiles={delete_files}");
-        self.send("DELETE", &format!("/series/{series_id}"), &q, None)
-            .map(|_| ())
+        self.write_unit("DELETE", &format!("/series/{series_id}"), &q)
     }
     /// Unmonitored, no search; the caller monitors the one episode it needs.
-    fn add_series(&self, series: &Value) -> Result<Value, ArrError> {
+    fn add_series(&self, series: &Value) -> Result<Written<Value>, ArrError> {
         let mut body = series.clone();
         let obj = body
             .as_object_mut()
@@ -272,8 +323,7 @@ impl<T: Transport> SonarrApi for SonarrV3<T> {
             "addOptions".into(),
             json!({"monitor": "none", "searchForMissingEpisodes": false, "searchForCutoffUnmetEpisodes": false}),
         );
-        let v = self.send("POST", "/series", "", Some(&body))?;
-        self.object("/series", v)
+        self.write_object("POST", "/series", Some(&body))
     }
     fn list_episodes(&self, series_id: i64) -> Result<Vec<Value>, ArrError> {
         self.list("/episode", &format!("seriesId={series_id}"))
@@ -281,26 +331,26 @@ impl<T: Transport> SonarrApi for SonarrV3<T> {
     fn list_episode_files(&self, series_id: i64) -> Result<Vec<Value>, ArrError> {
         self.list("/episodefile", &format!("seriesId={series_id}"))
     }
-    fn set_episode_monitored(&self, episode: &Value, monitored: bool) -> Result<Value, ArrError> {
+    fn set_episode_monitored(
+        &self,
+        episode: &Value,
+        monitored: bool,
+    ) -> Result<Written<Value>, ArrError> {
         let path = format!("/episode/{}", id_of(episode)?);
         let mut body = episode.clone();
         if let Some(obj) = body.as_object_mut() {
             obj.insert("monitored".into(), json!(monitored));
         }
-        let v = self.send("PUT", &path, "", Some(&body))?;
-        self.object(&path, v)
+        self.write_object("PUT", &path, Some(&body))
     }
-    fn delete_episode_file(&self, file_id: i64) -> Result<(), ArrError> {
-        self.send("DELETE", &format!("/episodefile/{file_id}"), "", None)
-            .map(|_| ())
+    fn delete_episode_file(&self, file_id: i64) -> Result<Written<()>, ArrError> {
+        self.write_unit("DELETE", &format!("/episodefile/{file_id}"), "")
     }
-    fn search_episodes(&self, episode_ids: &[i64]) -> Result<Value, ArrError> {
+    fn search_episodes(&self, episode_ids: &[i64]) -> Result<Written<Value>, ArrError> {
         let body = json!({"name": "EpisodeSearch", "episodeIds": episode_ids});
-        let v = self.send("POST", "/command", "", Some(&body))?;
-        self.object("/command", v)
+        self.write_object("POST", "/command", Some(&body))
     }
-    fn mark_grab_failed(&self, history_id: i64) -> Result<(), ArrError> {
-        self.send("POST", &format!("/history/failed/{history_id}"), "", None)
-            .map(|_| ())
+    fn mark_grab_failed(&self, history_id: i64) -> Result<Written<()>, ArrError> {
+        self.write_unit("POST", &format!("/history/failed/{history_id}"), "")
     }
 }

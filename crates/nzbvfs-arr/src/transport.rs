@@ -1,28 +1,28 @@
 use std::time::Duration;
 
-pub struct Request {
-    pub method: String,
-    pub url: String,
-    pub api_key: String,
-    pub body: Option<Vec<u8>>,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) url: String,
+    pub(crate) api_key: String,
+    pub(crate) body: Option<Vec<u8>>,
 }
 
-pub struct Response {
-    pub status: u16,
-    pub body: Vec<u8>,
+pub(crate) struct Response {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
 }
 
 /// Injectable HTTP seam. The API key travels only in a header.
-pub trait Transport {
+pub(crate) trait Transport {
     fn send(&self, req: &Request) -> Result<Response, String>;
 }
 
-pub struct UreqTransport {
+pub(crate) struct UreqTransport {
     agent: ureq::Agent,
 }
 
 impl UreqTransport {
-    pub fn new(timeout: Duration) -> Self {
+    pub(crate) fn new(timeout: Duration) -> Self {
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(timeout))

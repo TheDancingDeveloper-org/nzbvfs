@@ -1,5 +1,6 @@
-use crate::{API_PATH, ArrError, Instance, Request, Transport};
+use crate::{API_PATH, ArrError, Instance, Request, Transport, UreqTransport};
 use serde_json::Value;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrVersion {
@@ -30,10 +31,12 @@ pub fn parse_version(raw: &str) -> Result<ArrVersion, ArrError> {
 }
 
 /// Read `GET /api/v3/system/status` (a read, so it is never gated).
-pub fn detect_version<T: Transport>(
-    transport: &T,
-    instance: &Instance,
-) -> Result<ArrVersion, ArrError> {
+pub fn detect_version(instance: &Instance) -> Result<ArrVersion, ArrError> {
+    let transport = UreqTransport::new(Duration::from_secs(30));
+    detect_with(&transport, instance)
+}
+
+fn detect_with<T: Transport>(transport: &T, instance: &Instance) -> Result<ArrVersion, ArrError> {
     let req = Request {
         method: "GET".into(),
         url: format!(
@@ -59,13 +62,6 @@ pub fn detect_version<T: Transport>(
 }
 
 /// Both instances must be supported; a mixed v4/v5 pair is allowed.
-pub fn detect_pair<T: Transport>(
-    transport: &T,
-    disk: &Instance,
-    nzb: &Instance,
-) -> Result<(ArrVersion, ArrVersion), ArrError> {
-    Ok((
-        detect_version(transport, disk)?,
-        detect_version(transport, nzb)?,
-    ))
+pub fn detect_pair(disk: &Instance, nzb: &Instance) -> Result<(ArrVersion, ArrVersion), ArrError> {
+    Ok((detect_version(disk)?, detect_version(nzb)?))
 }
