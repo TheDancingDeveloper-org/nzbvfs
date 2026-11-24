@@ -15,12 +15,13 @@ const STYLE: &[u8] = include_bytes!("../ui/style.css");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-const PAGES: [(&str, &str); 7] = [
+const PAGES: [(&str, &str); 8] = [
     ("setup", "Setup"),
     ("queue", "Queue and history"),
     ("attention", "Attention"),
     ("streams", "Streams"),
     ("library", "Library"),
+    ("sync", "Sync"),
     ("providers", "Providers"),
     ("settings", "Settings"),
 ];
@@ -270,6 +271,9 @@ impl<S: ByteSource + 'static> SabService<S> {
         if let Some(name) = page.strip_prefix("p/") {
             return Some(self.panel(name, request).await);
         }
+        if page == "sync" && !self.sync_enabled_pub() {
+            return Some(Response::json(404, &json!({"error": "not found"})));
+        }
         if PAGES.iter().any(|(slug, _)| *slug == page) {
             return Some(self.shell(page, request));
         }
@@ -281,8 +285,10 @@ impl<S: ByteSource + 'static> SabService<S> {
             .iter()
             .find(|(s, _)| *s == page)
             .map_or("", |(_, t)| *t);
+        let sync_on = self.sync_enabled_pub();
         let nav: String = PAGES
             .iter()
+            .filter(|(slug, _)| *slug != "sync" || sync_on)
             .map(|(slug, label)| {
                 let class = if *slug == page {
                     " class=\"active\""
@@ -355,7 +361,11 @@ impl<S: ByteSource + 'static> SabService<S> {
     }
 
     async fn panel(&self, name: &str, request: &Request) -> Response {
+        if name == "sync" && !self.sync_enabled_pub() {
+            return Response::json(404, &json!({"error": "not found"}));
+        }
         let fragment = match name {
+            "sync" => self.sync_panel(),
             "strip" => self.strip().await,
             "queue" => self.queue_panel(request),
             "attention" => self.attention_panel(),
@@ -587,6 +597,72 @@ A value set by environment variable or config file wins and is locked.</p>",
             &["Kind", "Title", "Why", "Since", "Action"],
             rows,
             "Nothing needs attention.",
+        )
+    }
+
+    /// The Sync page: read-only. Settings live on the Settings page.
+    fn sync_panel(&self) -> String {
+        let d = self.sync_json();
+        let list = |k: &str| d[k].as_array().cloned().unwrap_or_default();
+        let arrs = table(
+            &["Arr", "Version"],
+            list("arrs")
+                .iter()
+                .map(|a| {
+                    format!(
+                        "<tr><td>{}</td><td>{}</td></tr>",
+                        esc(&text(&a["name"])),
+                        esc(&text(&a["version"]))
+                    )
+                })
+                .collect(),
+            "No arr versions known yet.",
+        );
+        let owners = table(
+            &["Series", "Episode", "Owner", "Reason"],
+            list("owners")
+                .iter()
+                .map(|o| {
+                    format!(
+                        "<tr><td class=\"wrap\">{}</td><td>S{:02}E{:02}</td><td>{}</td><td class=\"wrap\">{}</td></tr>",
+                        esc(&text(&o["series"])),
+                        o["season"].as_u64().unwrap_or(0),
+                        o["episode"].as_u64().unwrap_or(0),
+                        esc(&text(&o["owner"])),
+                        esc(&text(&o["reason"])),
+                    )
+                })
+                .collect(),
+            "No episode owners recorded.",
+        );
+        let swaps = table(
+            &["Series", "Episode", "Direction", "Last step", "Last error", "Updated"],
+            list("swaps")
+                .iter()
+                .map(|w| {
+                    format!(
+                        "<tr><td class=\"wrap\">{}</td><td>S{:02}E{:02}</td><td>{}</td><td>{}</td><td class=\"wrap\">{}</td><td>{}</td></tr>",
+                        esc(&text(&w["series"])),
+                        w["season"].as_u64().unwrap_or(0),
+                        w["episode"].as_u64().unwrap_or(0),
+                        esc(&text(&w["direction"])),
+                        esc(&text(&w["step"])),
+                        esc(&text(&w["last_error"])),
+                        esc(&w["updated_at"].as_i64().map(when).unwrap_or_default()),
+                    )
+                })
+                .collect(),
+            "No swaps in progress.",
+        );
+        let step = if d["step"].is_null() {
+            "unknown".to_string()
+        } else {
+            text(&d["step"])
+        };
+        format!(
+            "<p>Ladder step: <strong>{}</strong> <span class=\"dim\">(read-only; change it on the Settings page)</span></p>\
+<h2>Arr versions</h2>{arrs}<h2>Episode owners</h2>{owners}<h2>Swaps in progress</h2>{swaps}",
+            esc(&step)
         )
     }
 

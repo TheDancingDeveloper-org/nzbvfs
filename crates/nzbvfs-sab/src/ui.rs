@@ -80,7 +80,59 @@ fn client_name(pid: u32) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
+/// What the Sync page shows beyond the catalogue's swap rows. There is no
+/// field for an arr API key: the page cannot show one.
+#[derive(Clone, Debug, Default)]
+pub struct SyncSnapshot {
+    /// `(arr name, version)`.
+    pub arrs: Vec<(String, String)>,
+    /// The current ladder step, for example "dry-run" or "swap to disk".
+    pub step: String,
+    pub owners: Vec<EpisodeOwner>,
+}
+
+/// Which side holds an episode and why.
+#[derive(Clone, Debug, Default)]
+pub struct EpisodeOwner {
+    pub series: String,
+    pub season: u32,
+    pub episode: u32,
+    pub owner: String,
+    pub reason: String,
+}
+
+pub type SyncViewFn = std::sync::Arc<dyn Fn() -> SyncSnapshot + Send + Sync>;
+
 impl<S: ByteSource + 'static> SabService<S> {
+    /// Where the Sync page reads arr versions, the ladder step and owners
+    /// (read-only; default: nothing known).
+    pub fn with_sync_view(self, view: SyncViewFn) -> Self {
+        let _ = self.inner.sync_view.set(view);
+        self
+    }
+
+    pub(super) fn sync_enabled_pub(&self) -> bool {
+        self.sync_enabled()
+    }
+
+    /// The Sync page's data. Read-only: it touches no arr and no catalogue row.
+    pub(super) fn sync_json(&self) -> Value {
+        let snap = self.inner.sync_view.get().map(|f| f()).unwrap_or_default();
+        let swaps = self.inner.catalog.active_swaps().unwrap_or_default();
+        json!({
+            "enabled": true,
+            "step": if snap.step.is_empty() { Value::Null } else { json!(snap.step) },
+            "arrs": snap.arrs.iter().map(|(n, v)| json!({"name": n, "version": v})).collect::<Vec<_>>(),
+            "owners": snap.owners.iter().map(|o| json!({
+                "series": o.series, "season": o.season, "episode": o.episode,
+                "owner": o.owner, "reason": o.reason})).collect::<Vec<_>>(),
+            "swaps": swaps.iter().map(|w| json!({
+                "series": w.series_key, "season": w.season, "episode": w.episode,
+                "direction": w.direction, "step": w.step, "last_error": w.last_error,
+                "started_at": w.started_at, "updated_at": w.updated_at})).collect::<Vec<_>>(),
+        })
+    }
+
     /// Turn the sync routes on (default off: they answer 404).
     pub fn with_sync_enabled(self, enabled: bool) -> Self {
         let _ = self.inner.sync_enabled.set(enabled);
@@ -280,9 +332,7 @@ impl<S: ByteSource + 'static> SabService<S> {
             (["queue"], true, _) => self.ui_queue(request),
             (["attention"], true, _) => Response::json(200, &Value::Array(self.attention())),
             (["library"], true, _) => self.ui_library(request),
-            (["sync"], true, _) if self.sync_enabled() => {
-                Response::json(200, &json!({"enabled": true, "step": null}))
-            }
+            (["sync"], true, _) if self.sync_enabled() => Response::json(200, &self.sync_json()),
             (["settings"], true, _) => Response::json(200, &Value::Array(self.settings_list())),
             (["settings"], _, true) => {
                 if let Some(refused) = self.ui_guard(request) {
@@ -564,7 +614,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                     "providers": providers,
                 },
                 "intake": self.intake_object(),
-                "sync": {"enabled": self.sync_enabled(), "step": null},
+                "sync": {"enabled": self.sync_enabled(), "step": if self.sync_enabled() { self.sync_json()["step"].clone() } else { Value::Null }},
                 "attention_count": self.attention().len(),
             }),
         )

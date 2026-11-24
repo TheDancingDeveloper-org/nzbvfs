@@ -22,8 +22,8 @@ pub mod settings;
 mod xml;
 
 pub use api::{
-    CacheHealth, Category, PoolHealth, SabConfig, SabService, VERSION, set_recheck_panic_for,
-    set_repair_budget_window_ms, web::esc,
+    CacheHealth, Category, EpisodeOwner, PoolHealth, SabConfig, SabService, SyncSnapshot,
+    SyncViewFn, VERSION, set_recheck_panic_for, set_repair_budget_window_ms, web::esc,
 };
 pub use http::{Handler, Request, Response};
 pub use settings::SettingsResolver;
