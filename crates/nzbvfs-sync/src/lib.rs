@@ -8,6 +8,7 @@ mod config;
 mod diskswap;
 mod health;
 mod metrics;
+mod movies;
 mod plan;
 mod probe;
 mod service;
@@ -27,6 +28,10 @@ pub use health::{
     PROBE_MIN_CLEAN_SPAN_SECS, Snapshot,
 };
 pub use metrics::{Metrics, PREFIX};
+pub use movies::{
+    MovieAction, MoviePlan, MovieReadApi, MovieSyncError, movie_key, plan_movie_dry_run,
+    plan_movies,
+};
 pub use plan::{
     Action, EpisodeAction, EpisodeLists, Plan, PlanningError, SharedSeries, episode_file_count,
     plan_cycle, series_key, tag_ids,

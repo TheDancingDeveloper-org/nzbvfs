@@ -37,6 +37,15 @@ pub fn detect_version(instance: &Instance) -> Result<ArrVersion, ArrError> {
 }
 
 fn detect_with<T: Transport>(transport: &T, instance: &Instance) -> Result<ArrVersion, ArrError> {
+    let raw = raw_version(transport, instance)?;
+    parse_version(&raw).map_err(|e| ArrError::Version(format!("{}: {e}", instance.name)))
+}
+
+/// `GET /api/v3/system/status` and the `version` string (never gated).
+pub(crate) fn raw_version<T: Transport>(
+    transport: &T,
+    instance: &Instance,
+) -> Result<String, ArrError> {
     let req = Request {
         method: "GET".into(),
         url: format!(
@@ -58,7 +67,7 @@ fn detect_with<T: Transport>(transport: &T, instance: &Instance) -> Result<ArrVe
     let raw = v.get("version").and_then(Value::as_str).ok_or_else(|| {
         ArrError::Version(format!("{}: system status has no version", instance.name))
     })?;
-    parse_version(raw).map_err(|e| ArrError::Version(format!("{}: {e}", instance.name)))
+    Ok(raw.to_string())
 }
 
 /// Both instances must be supported; a mixed v4/v5 pair is allowed.
