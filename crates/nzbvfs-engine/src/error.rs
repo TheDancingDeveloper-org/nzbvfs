@@ -69,6 +69,10 @@ pub enum ReadError {
     RepairPending { id: String },
     /// Repair ran and could not produce the article.
     Repair { detail: String },
+    /// Repair could not run because no PAR2 file in the set describes the
+    /// volume. A typed variant so callers need not match on message text
+    /// (WI-4534).
+    RepairNotCovered,
 }
 
 impl fmt::Display for ReadError {
@@ -84,6 +88,11 @@ impl fmt::Display for ReadError {
                 write!(f, "article {id} is being repaired; retry the read")
             }
             ReadError::Repair { detail } => write!(f, "repair failed: {detail}"),
+            ReadError::RepairNotCovered => write!(
+                f,
+                "repair failed: {}",
+                crate::recovery::RepairFailure::NotCovered
+            ),
         }
     }
 }

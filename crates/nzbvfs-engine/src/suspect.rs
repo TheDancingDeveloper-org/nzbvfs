@@ -14,14 +14,15 @@ use crate::source::ArticleError;
 pub fn is_suspect_failure(error: &ReadError) -> bool {
     match error {
         ReadError::Article(ArticleError::Missing { tried }) => !tried.is_empty(),
-        ReadError::Repair { detail } => detail.contains("does not cover this volume"),
+        ReadError::RepairNotCovered => true,
         _ => false,
     }
 }
 
 #[derive(Default)]
 struct State {
-    /// Every release ever queued: the once-per-release guard.
+    /// Releases queued whose re-check is not finished or forgotten: the
+    /// once-per-release guard.
     seen: HashSet<String>,
     pending: VecDeque<String>,
 }
@@ -41,6 +42,21 @@ impl RecheckQueue {
         }
         state.pending.push_back(release_id.to_string());
         true
+    }
+
+    /// Drop `release_id` from the once-per-release guard and the pending
+    /// list, so the set stays bounded by the releases awaiting a re-check.
+    /// Called when its re-check completes, or it is replaced or deleted.
+    pub fn forget(&self, release_id: &str) {
+        if let Ok(mut state) = self.0.lock() {
+            state.seen.remove(release_id);
+            state.pending.retain(|id| id != release_id);
+        }
+    }
+
+    /// How many releases the once-per-release guard holds.
+    pub fn tracked(&self) -> usize {
+        self.0.lock().map(|state| state.seen.len()).unwrap_or(0)
     }
 
     /// Take every queued release id.

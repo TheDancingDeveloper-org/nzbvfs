@@ -342,6 +342,8 @@ impl<S: ByteSource> Engine<S> {
             release: release_name,
         });
         let (layout, members) = open::build(self.source.clone(), nzb, context).await?;
+        // A fresh import replaces any earlier release under this id.
+        self.recheck.forget(release_id);
         self.attach_probe_sync(release_id, &members);
         let release = Arc::new(Release {
             id: release_id.to_string(),
@@ -437,6 +439,18 @@ impl<S: ByteSource> Engine<S> {
     /// to re-check in full (WI-4533).
     pub fn take_recheck_requests(&self) -> Vec<String> {
         self.recheck.take()
+    }
+
+    /// A re-check of `release_id` finished, or the release was replaced or
+    /// deleted: forget it so the suspect queue stays bounded and a later
+    /// failure may queue it again (WI-4534).
+    pub fn finish_recheck(&self, release_id: &str) {
+        self.recheck.forget(release_id);
+    }
+
+    /// Releases the suspect queue still tracks (queued or being re-checked).
+    pub fn recheck_tracked(&self) -> usize {
+        self.recheck.tracked()
     }
 
     fn attach_probe_sync(&self, release_id: &str, members: &[Arc<Member<S>>]) {

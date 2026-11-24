@@ -324,6 +324,11 @@ impl<S: ByteSource + 'static> SabService<S> {
         }
     }
 
+    /// The engine this service opens releases with.
+    pub fn engine(&self) -> &Arc<Engine<S>> {
+        &self.inner.engine
+    }
+
     /// How many STATs the intake completeness check keeps in flight. Set it
     /// from the connection budget; the default is deliberately small.
     pub fn with_intake_concurrency(self, concurrency: usize) -> Self {
@@ -821,6 +826,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                         .catalog
                         .delete_nzo(nzo_id)
                         .map_err(|error| error.to_string())?;
+                    self.inner.engine.finish_recheck(nzo_id);
                 }
             } else {
                 // A completed job's members are the files Plex reads. SAB's
@@ -1077,6 +1083,82 @@ impl<S: ByteSource + 'static> SabService<S> {
             }
             Err(error) => self.finish_failed(row_id, &error.to_string()),
         }
+    }
+
+    /// Drain the engine's suspect-release queue (WI-4534): each release a
+    /// read proved bad gets one full, unsampled completeness pass at the
+    /// Intake class (never Urgent, so playback is not starved, WI-4529).
+    /// Policy as WI-4506: an unrecoverable release is failed back so Sonarr
+    /// retries another NZB; a recoverable one is recorded degraded. Returns
+    /// the number of releases re-checked.
+    pub async fn drain_rechecks(&self) -> usize {
+        let ids = self.inner.engine.take_recheck_requests();
+        let mut done = 0;
+        for nzo_id in ids {
+            self.recheck_release(&nzo_id).await;
+            // Finished (or impossible): forget it so `seen` stays bounded.
+            self.inner.engine.finish_recheck(&nzo_id);
+            done += 1;
+        }
+        done
+    }
+
+    async fn recheck_release(&self, nzo_id: &str) {
+        let Ok(rows) = self.inner.catalog.members_for_nzo(nzo_id) else {
+            return;
+        };
+        let Some(layout) = rows
+            .iter()
+            .filter(|row| row.state == State::Ready)
+            .find_map(|row| row.layout_json.as_deref())
+            .and_then(|json| serde_json::from_str::<nzbvfs_engine::Layout>(json).ok())
+        else {
+            // Replaced, deleted or never published: nothing to re-check.
+            return;
+        };
+        let concurrency = self.inner.intake_concurrency.get().copied().unwrap_or(4);
+        let report = completeness::check_release_intake(
+            self.inner.engine.source().as_ref(),
+            &layout,
+            concurrency,
+            None,
+        )
+        .await;
+        log::info!(
+            "nzbvfs: suspect re-check nzo={nzo_id} articles={} missing={} verdict={:?}",
+            report.counts.articles(),
+            report.counts.data_missing,
+            report.verdict
+        );
+        match &report.verdict {
+            Verdict::Unrecoverable { message } => {
+                match self.inner.catalog.fail_ready_nzo(nzo_id, message) {
+                    Ok(_) => {
+                        self.inner.counters.failures.fetch_add(1, Ordering::Relaxed);
+                        self.bump_history();
+                    }
+                    Err(error) => {
+                        log::warn!("nzbvfs: suspect re-check nzo={nzo_id} not failed: {error}");
+                    }
+                }
+            }
+            _ => self.record_intake_health(nzo_id, &report),
+        }
+    }
+
+    /// Run [`SabService::drain_rechecks`] every `period` until the task is
+    /// dropped. One pass at a time, so re-checks never pile up.
+    pub fn spawn_recheck_drain(&self, period: Duration) -> tokio::task::JoinHandle<()> {
+        let service = self.clone();
+        let period = period.max(Duration::from_secs(1));
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(period);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                service.drain_rechecks().await;
+            }
+        })
     }
 
     /// Re-drive every job still pending in the catalogue (GitHub #54): a job

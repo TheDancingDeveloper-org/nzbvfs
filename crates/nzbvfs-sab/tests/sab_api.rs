@@ -1921,3 +1921,52 @@ async fn a_budget_refused_repair_is_retried_after_the_window() {
     assert_ne!(job.failure.as_deref(), Some("budget"), "{job:?}");
     assert!(job.attempts >= 1);
 }
+
+/// WI-4534: a release a read proved bad is re-checked once, in full, by the
+/// intake lane; an uncoverable one is failed back, and `seen` shrinks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_suspect_release_gets_one_full_pass_and_is_failed_back() {
+    let fixture = fixture_release(false).await;
+    let nzb = fixture.nzb.clone();
+    let missing: std::collections::HashSet<String> =
+        ["<fixture@nzbvfs.invalid>".to_string()].into();
+    let harness = start_service_stat(
+        fixture,
+        Arc::new(tokio::sync::Semaphore::new(1 << 20)),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+        COMPLETE_DIR,
+        None,
+        Some(missing),
+        Default::default(),
+    )
+    .await;
+    insert_job(&harness, "suspect1", "tv", 1_000, &nzb, true);
+    let size = nzbvfs_nzb::Nzb::parse_bytes(&nzb).unwrap().total_bytes();
+    let engine = harness.service.engine();
+    let release = engine
+        .reopen("suspect1", completed_layout(size), None)
+        .unwrap();
+    let member = release.member(0).unwrap();
+    let mut buf = vec![0u8; 64];
+    for _ in 0..6 {
+        assert!(member.read_at(0, &mut buf).await.is_err());
+    }
+    assert_eq!(engine.recheck_tracked(), 1);
+
+    assert_eq!(harness.service.drain_rechecks().await, 1, "one pass");
+    assert_eq!(harness.service.drain_rechecks().await, 0, "no second pass");
+    assert_eq!(engine.recheck_tracked(), 0, "seen shrank");
+    let rows = harness.catalog.members_for_nzo("suspect1").unwrap();
+    assert!(
+        rows.iter().all(|row| row.state == State::Failed),
+        "{rows:?}"
+    );
+    assert!(
+        rows[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("articles missing")
+    );
+}
