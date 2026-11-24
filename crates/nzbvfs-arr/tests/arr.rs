@@ -63,12 +63,7 @@ fn fixture(name: &str) -> String {
 }
 
 fn inst(url: &str, side: Side) -> Instance {
-    Instance {
-        name: "t".into(),
-        base_url: url.into(),
-        api_key: "k".into(),
-        side,
-    }
+    Instance::new("t", url, "k", side)
 }
 
 fn status(v: &str) -> String {
@@ -88,7 +83,7 @@ fn t1_parses_v4_payloads() {
             fixture("episodefiles_disk.json"),
         ),
     ]);
-    let c = SonarrV3::new(inst(&url, Side::Nzb), UreqTransport::default());
+    let c = SonarrV3::new(inst(&url, Side::Nzb));
     let series = c.list_series().unwrap();
     assert_eq!(series.len(), 4);
     assert_eq!(series[0]["title"], "Breaking Bad");
@@ -109,7 +104,7 @@ fn t1_writes_send_full_resources() {
         ("DELETE /api/v3/episodefile/5", 200, "{}".into()),
         ("POST /api/v3/history/failed/7", 200, "{}".into()),
     ]);
-    let c = SonarrV3::new(inst(&url, Side::Nzb), UreqTransport::default());
+    let c = SonarrV3::new(inst(&url, Side::Nzb));
     c.set_episode_monitored(&json!({"id": 101, "monitored": false}), true)
         .unwrap();
     c.search_episodes(&[101]).unwrap();
@@ -133,30 +128,29 @@ fn t2_version_detection() {
         status("3.0.10.1567"),
     )]);
     let (none, _) = mock(vec![("GET /api/v3/system/status", 200, "{}".into())]);
-    let t = UreqTransport::default();
     assert_eq!(
-        detect_version(&t, &inst(&v4, Side::Disk)).unwrap(),
+        detect_version(&inst(&v4, Side::Disk)).unwrap(),
         ArrVersion::V4
     );
     assert_eq!(
-        detect_version(&t, &inst(&v5, Side::Nzb)).unwrap(),
+        detect_version(&inst(&v5, Side::Nzb)).unwrap(),
         ArrVersion::V5
     );
     // A mixed pair is allowed.
     assert_eq!(
-        detect_pair(&t, &inst(&v4, Side::Disk), &inst(&v5, Side::Nzb)).unwrap(),
+        detect_pair(&inst(&v4, Side::Disk), &inst(&v5, Side::Nzb)).unwrap(),
         (ArrVersion::V4, ArrVersion::V5)
     );
-    let e = detect_version(&t, &inst(&old, Side::Disk))
+    let e = detect_version(&inst(&old, Side::Disk))
         .unwrap_err()
         .to_string();
     assert!(e.contains("older than v4"), "{e}");
-    let e = detect_version(&t, &inst(&none, Side::Disk))
+    let e = detect_version(&inst(&none, Side::Disk))
         .unwrap_err()
         .to_string();
     assert!(e.contains("no version"), "{e}");
     // Too old on either side fails the pair.
-    assert!(detect_pair(&t, &inst(&v4, Side::Disk), &inst(&old, Side::Nzb)).is_err());
+    assert!(detect_pair(&inst(&v4, Side::Disk), &inst(&old, Side::Nzb)).is_err());
     assert!(parse_version("garbage").is_err());
     assert!(parse_version("6.0.0.1").is_err());
 }
@@ -165,7 +159,7 @@ fn t2_version_detection() {
 #[test]
 fn t3_closed_gate_blocks_every_write() {
     let (url, seen) = mock(vec![("GET /api/v3/series", 200, "[]".into())]);
-    let c = SonarrV3::new(inst(&url, Side::Disk), UreqTransport::default());
+    let c = SonarrV3::new(inst(&url, Side::Disk));
     assert!(!c.writes_allowed(), "disk gate must default closed");
     let ep = json!({"id": 1});
     c.create_tag("x").unwrap();
@@ -177,6 +171,8 @@ fn t3_closed_gate_blocks_every_write() {
     c.search_episodes(&[1]).unwrap();
     c.mark_grab_failed(1).unwrap();
     assert_eq!(c.skipped_writes(), 8);
+    assert!(c.create_tag("x").unwrap().is_skipped());
+    assert!(c.delete_episode_file(1).unwrap().is_skipped());
     assert!(
         seen.lock().unwrap().is_empty(),
         "no request may reach the disk instance"
@@ -189,7 +185,7 @@ fn t3_closed_gate_blocks_every_write() {
 #[test]
 fn t3_gate_opens_only_when_asked() {
     let (url, seen) = mock(vec![("DELETE /api/v3/episodefile/1", 200, "{}".into())]);
-    let c = SonarrV3::new(inst(&url, Side::Disk), UreqTransport::default()).with_allow_writes(true);
+    let c = SonarrV3::new(inst(&url, Side::Disk)).with_allow_writes(true);
     c.delete_episode_file(1).unwrap();
     assert_eq!(c.skipped_writes(), 0);
     assert_eq!(seen.lock().unwrap().len(), 1);
@@ -198,11 +194,20 @@ fn t3_gate_opens_only_when_asked() {
 #[test]
 fn api_error_and_key_redaction() {
     let (url, _) = mock(vec![]);
-    let c = SonarrV3::new(inst(&url, Side::Nzb), UreqTransport::default());
+    let c = SonarrV3::new(inst(&url, Side::Nzb));
     assert!(matches!(
         c.list_series(),
         Err(ArrError::Api { status: 404, .. })
     ));
     assert!(!format!("{:?}", inst(&url, Side::Nzb)).contains("\"k\""));
     let _: Value = json!(null);
+}
+
+#[test]
+fn skipped_write_is_distinct_not_fake_id() {
+    let (url, seen) = mock(vec![]);
+    let c = SonarrV3::new(inst(&url, Side::Disk));
+    assert_eq!(c.create_tag("x").unwrap(), Written::Skipped);
+    assert_eq!(c.search_episodes(&[1]).unwrap().applied(), None);
+    assert!(seen.lock().unwrap().is_empty());
 }
