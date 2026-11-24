@@ -8,13 +8,15 @@ allow = [
     "BSL-1.0",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
+    # The workspace crates are GPL-3.0-only (workspace licence in Cargo.toml).
+    # cargo-deny 0.18.3 refuses "GPL-3.0-only" in `allow` (it wants
+    # the bare GNU form), and the bare, deprecated "GPL-3.0" is what matches
+    # GPL-3.0-only. No dependency needs bare GPL-3.0 itself.
     "GPL-3.0",
     "ISC",
     "MIT",
     "MIT-0",
     "MPL-2.0",
-    # zipfast, zipview, zip-container (Appz4Fun): maintainer-approved (WI-4551).
-    "RPL-1.5",
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "Unlicense",
@@ -42,14 +44,33 @@ allow-git = [
     "https://github.com/xbmc4lyfe/newznab-tmux",
 ]
 
-# nntmux-yenc (xbmc4lyfe/newznab-tmux) declares no `license` field in its
-# Cargo.toml. The repository root carries the GPL-3.0 text, but the crate does
-# not say so, and the licensor has not confirmed it (WI-4551, blocker 3). This is
-# an explicit, temporary exception: it passes the private build and blocks ONLY
-# the public release, which stays NO-GO until the owner supplies a licence and
-# this clarification is replaced by the crate's real expression. WI-4568.
+# RPL-1.5 is maintainer-approved (WI-4551) for these Appz4Fun crates only; it is
+# deliberately not in the global allow list.
+[[licenses.exceptions]]
+crate = "zipfast"
+allow = ["RPL-1.5"]
+
+[[licenses.exceptions]]
+crate = "zipview"
+allow = ["RPL-1.5"]
+
+[[licenses.exceptions]]
+crate = "zip-container"
+allow = ["RPL-1.5"]
+
+# nntmux-yenc (xbmc4lyfe/newznab-tmux) declares no `license` field and the
+# licensor has not confirmed one (WI-4551, blocker 3). Explicit, temporary
+# exception: it passes the private build and blocks ONLY the public release
+# (WI-4551 stays NO-GO) until the owner supplies a licence; then remove this
+# exception and clarify. WI-4568.
+[[licenses.exceptions]]
+crate = "nntmux-yenc"
+allow = ["LicenseRef-nntmux-yenc-unconfirmed"]
+
+# The hash is the crate's real LICENSE (GPL-3.0 text at the newznab-tmux root,
+# rev 8dade08); if the dependency pin changes the file, the clarify stops
+# applying and this must be re-checked.
 [[licenses.clarify]]
 crate = "nntmux-yenc"
 expression = "LicenseRef-nntmux-yenc-unconfirmed"
-license-files = [{ path = "../../../LICENSE", hash = 0x00000000 }]
-
+license-files = [{ path = "../../../LICENSE", hash = 0x72c96c14 }]
