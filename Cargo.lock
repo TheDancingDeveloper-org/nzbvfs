@@ -2494,6 +2494,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nzbvfs-arr"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "nzbvfs-article"
 version = "0.1.0"
 dependencies = [
