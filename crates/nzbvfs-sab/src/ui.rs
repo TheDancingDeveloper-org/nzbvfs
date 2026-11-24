@@ -291,6 +291,20 @@ impl<S: ByteSource + 'static> SabService<S> {
                 self.ui_settings_write(request)
             }
             (["session"], _, true) => self.ui_session(request),
+            (["setup", "check"], true, _) => self.ui_setup_check().await,
+            (["setup", "provider-test"], _, true) => {
+                if let Some(refused) = self.ui_guard(request) {
+                    return refused;
+                }
+                self.ui_provider_test(request).await
+            }
+            (["setup", "reveal"], _, true) => {
+                if let Some(refused) = self.ui_guard(request) {
+                    return refused;
+                }
+                self.ui_reveal(request)
+            }
+            (["setup", "provider-test" | "reveal"], _, false) => bad(405, "use POST"),
             (["library", id, "recheck"], _, true) => {
                 if let Some(refused) = self.ui_guard(request) {
                     return refused;
@@ -309,6 +323,188 @@ impl<S: ByteSource + 'static> SabService<S> {
             }
             _ => not_found(),
         }
+    }
+
+    /// Remember that a client presented the right key (the Setup page's
+    /// "connected" confirmation). Only the time and a cleaned `User-Agent`.
+    pub(super) fn note_arr_call(&self, request: &Request) {
+        let client: String = request
+            .header("user-agent")
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(60)
+            .collect();
+        if let Ok(mut seen) = self.inner.arr_seen.lock() {
+            *seen = Some((unix_now(), client));
+        }
+    }
+
+    /// Override the provider-test deadline (default 10 s).
+    pub fn with_provider_test_timeout(self, timeout: Duration) -> Self {
+        let _ = self.inner.provider_test_timeout.set(timeout);
+        self
+    }
+
+    /// The provider as the settings describe it, each value through the
+    /// settings validators. The error names a key, never a value.
+    fn provider_config(&self) -> Result<(String, u16, String, String, Option<bool>), String> {
+        use crate::settings::{find, validate};
+        let resolver = self.resolver();
+        let stored = self.inner.catalog.settings_all().unwrap_or_default();
+        let get = |key: &str| -> Result<Option<String>, String> {
+            let Some(def) = find(key) else {
+                return Ok(None);
+            };
+            match resolver.effective(def, &stored).1 {
+                Some(raw) if !raw.trim().is_empty() => validate(def, &raw).map(Some),
+                _ => Ok(None),
+            }
+        };
+        let host = get("provider.host")?.ok_or("provider.host is not set")?;
+        let ssl = get("provider.ssl")?.map(|v| v == "true");
+        let port = match get("provider.port")? {
+            Some(port) => port
+                .parse::<u16>()
+                .map_err(|_| "provider.port: not a port")?,
+            None if ssl == Some(false) => 119,
+            None => 563,
+        };
+        Ok((
+            host,
+            port,
+            get("provider.username")?.unwrap_or_default(),
+            get("provider.password")?.unwrap_or_default(),
+            ssl,
+        ))
+    }
+
+    /// `POST /api/ui/setup/provider-test`: connect and log in to the
+    /// configured provider. Rate-limited (one per 5 s) and bounded by a
+    /// deadline; the answer is fixed wording, never the server's text or a
+    /// credential.
+    async fn ui_provider_test(&self, request: &Request) -> Response {
+        const MIN_GAP: Duration = Duration::from_secs(5);
+        {
+            let mut started = self
+                .inner
+                .provider_test_started
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = *started
+                && last.elapsed() < MIN_GAP
+            {
+                let mut response = bad(429, "provider test is rate-limited; wait a few seconds");
+                response.headers.push(("Retry-After".into(), "5".into()));
+                return response;
+            }
+            *started = Some(Instant::now());
+        }
+        let (host, port, user, pass, ssl) = match self.provider_config() {
+            Ok(config) => config,
+            Err(message) => return bad(400, &message),
+        };
+        let deadline = self
+            .inner
+            .provider_test_timeout
+            .get()
+            .copied()
+            .unwrap_or(Duration::from_secs(10));
+        let job = tokio::task::spawn_blocking(move || {
+            nzbvfs_article::check_provider(&host, port, &user, &pass, ssl)
+        });
+        let (ok, code, message) = match tokio::time::timeout(deadline, job).await {
+            Ok(Ok(Ok(()))) => (true, "ok", "connected and signed in".to_string()),
+            Ok(Ok(Err(error))) => {
+                let code = match error {
+                    nzbvfs_article::ProviderCheckError::Auth => "auth",
+                    nzbvfs_article::ProviderCheckError::Connect => "connect",
+                    nzbvfs_article::ProviderCheckError::Protocol => "protocol",
+                    nzbvfs_article::ProviderCheckError::Timeout => "timeout",
+                };
+                (false, code, error.message().to_string())
+            }
+            Ok(Err(_)) => (false, "protocol", "the check failed".to_string()),
+            Err(_) => (
+                false,
+                "timeout",
+                nzbvfs_article::ProviderCheckError::Timeout
+                    .message()
+                    .to_string(),
+            ),
+        };
+        if let Ok(mut last) = self.inner.provider_test_result.lock() {
+            *last = Some((unix_now(), ok, message.clone()));
+        }
+        if request.header("hx-request").is_some() {
+            return self.provider_test_html(ok, &message);
+        }
+        Response::json(200, &json!({"ok": ok, "code": code, "message": message}))
+    }
+
+    /// `POST /api/ui/setup/reveal`: the SAB URL and API key for Sonarr and
+    /// Radarr. Needs the key, so it is the only place the key is returned.
+    fn ui_reveal(&self, request: &Request) -> Response {
+        let url = self.sab_url(request);
+        let key = &self.inner.config.api_key;
+        if request.header("hx-request").is_some() {
+            return self.reveal_html(&url, key);
+        }
+        let mut response = Response::json(200, &json!({"sab_url": url, "api_key": key}));
+        response
+            .headers
+            .push(("Cache-Control".into(), "no-store".into()));
+        response
+    }
+
+    /// The URL a client on the same network reaches this service at, from
+    /// the `Host` header the browser used.
+    fn sab_url(&self, request: &Request) -> String {
+        let host: String = request
+            .header("host")
+            .unwrap_or("localhost")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+            .collect();
+        format!("http://{host}")
+    }
+
+    /// `GET /api/ui/setup/check`: mount, provider test and whether an *arr
+    /// has connected. Open read; no secret.
+    pub(super) async fn ui_setup_check(&self) -> Response {
+        let mounted = self.mount_is_live().await;
+        let tested = self
+            .inner
+            .provider_test_result
+            .lock()
+            .ok()
+            .and_then(|last| last.clone());
+        let seen = self
+            .inner
+            .arr_seen
+            .lock()
+            .ok()
+            .and_then(|seen| seen.clone());
+        Response::json(
+            200,
+            &json!({
+                "mount": {
+                    "state": if mounted { "mounted" } else { "unmounted" },
+                    "path": self.inner.config.mount_path.display().to_string(),
+                },
+                "provider": {
+                    "configured": self.provider_config().is_ok(),
+                    "tested_at": tested.as_ref().map(|t| t.0),
+                    "ok": tested.as_ref().map(|t| t.1),
+                    "message": tested.as_ref().map(|t| t.2.clone()),
+                },
+                "arr": {
+                    "connected": seen.is_some(),
+                    "last_seen": seen.as_ref().map(|s| s.0),
+                    "client": seen.as_ref().map(|s| s.1.clone()),
+                },
+            }),
+        )
     }
 
     fn pending_jobs(&self) -> usize {

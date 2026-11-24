@@ -311,6 +311,13 @@ struct Inner<S: ByteSource> {
     intake_concurrency: OnceLock<usize>,
     open_retry_base: OnceLock<Duration>,
     mount_probe_timeout: OnceLock<Duration>,
+    /// The Setup page's provider test: deadline, last start, last result.
+    provider_test_timeout: OnceLock<Duration>,
+    provider_test_started: Mutex<Option<Instant>>,
+    provider_test_result: Mutex<Option<(i64, bool, String)>>,
+    /// The last call that carried the right API key: when, and the client's
+    /// `User-Agent` (cleaned). The Setup page's "connected" confirmation.
+    arr_seen: Mutex<Option<(i64, String)>>,
     /// nzo ids whose intake task is alive (see [`RunningClaim`]).
     running: Arc<Mutex<HashSet<String>>>,
     /// nzo ids whose background repair task is alive, so a repair is never
@@ -350,6 +357,10 @@ impl<S: ByteSource + 'static> SabService<S> {
                 intake_concurrency: OnceLock::new(),
                 open_retry_base: OnceLock::new(),
                 mount_probe_timeout: OnceLock::new(),
+                provider_test_timeout: OnceLock::new(),
+                provider_test_started: Mutex::new(None),
+                provider_test_result: Mutex::new(None),
+                arr_seen: Mutex::new(None),
                 running: Arc::new(Mutex::new(HashSet::new())),
                 repairing: Arc::new(Mutex::new(HashSet::new())),
             }),
@@ -438,7 +449,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                 Some(key) if !constant_eq(key, &self.inner.config.api_key) => {
                     return sab_error(xml_output, MSG_APIKEY_INCORRECT);
                 }
-                Some(_) => {}
+                Some(_) => self.note_arr_call(request),
             }
         }
         match self.call(mode, request).await {

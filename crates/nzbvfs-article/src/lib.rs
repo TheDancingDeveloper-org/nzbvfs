@@ -14,6 +14,7 @@ mod metrics;
 mod miss;
 mod nzb_nntp;
 pub mod priority;
+mod provider_check;
 mod repair;
 mod retry;
 pub mod telemetry;
@@ -30,6 +31,7 @@ pub use nzb_nntp::{
 };
 pub use nzbvfs_nzb::MessageId;
 pub use priority::{FetchClass, PriorityArticleSource, PriorityStats, TraceSummary};
+pub use provider_check::{ProviderCheckError, check_provider};
 pub use repair::{
     RepairBudget, RepairCounters, RepairError, RepairMetrics, RepairSink, repair_blocks,
 };
