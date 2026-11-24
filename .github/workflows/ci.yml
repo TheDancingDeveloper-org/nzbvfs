@@ -154,7 +154,8 @@ jobs:
 
   # Non-required: reports licence problems without blocking a merge. Do not add it
   # to the required checks. The private Appz4Fun git dependencies carry their own
-  # licence (docs/licensing.md); deny.toml clarifies them.
+  # licence (docs/licensing.md); deny.toml allows them and carries an explicit
+  # exception for nntmux-yenc, which declares none (WI-4568).
   licenses:
     name: licenses
     runs-on: [self-hosted]
