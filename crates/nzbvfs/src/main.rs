@@ -383,6 +383,17 @@ async fn run() -> io::Result<()> {
         ))
     })?;
 
+    // Sync is off unless NZBVFS_SYNC is on, and off means absent: no task, no
+    // arr connection, no sync table. A bad sync setting is a start-up error.
+    let sync_config =
+        nzbvfs_sync::SyncConfig::from_env().map_err(|error| invalid(error.to_string()))?;
+    let _sync = nzbvfs_sync::start(
+        &sync_config,
+        &catalogue,
+        Arc::new(nzbvfs_sync::Metrics::new()),
+    )
+    .map_err(|error| io::Error::other(error.to_string()))?;
+
     // The filesystem serves the mount root as `/`, so a stored path must not
     // carry the host prefix. Repair a catalogue written before rows became
     // relative; this is a no-op on one that is already relative.

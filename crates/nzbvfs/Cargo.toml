@@ -19,6 +19,7 @@ nzbvfs-engine.workspace = true
 nzbvfs-fuse.workspace = true
 nzbvfs-http.workspace = true
 nzbvfs-sab.workspace = true
+nzbvfs-sync.workspace = true
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
