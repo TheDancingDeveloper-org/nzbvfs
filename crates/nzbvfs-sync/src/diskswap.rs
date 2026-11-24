@@ -869,13 +869,13 @@ impl SwapCycle {
 
 /// A disk write that the arr client's gate skipped is an error: this module
 /// only runs a disk step when it believes the gate is open.
-fn applied<T>(written: Written<T>) -> Result<T, SwapError> {
+pub(crate) fn applied<T>(written: Written<T>) -> Result<T, SwapError> {
     written
         .applied()
         .ok_or_else(|| SwapError::Other("write skipped: the arr client's gate is closed".into()))
 }
 
-fn fields(key: &str, season: u32, episode: u32, release: Option<&str>) -> String {
+pub(crate) fn fields(key: &str, season: u32, episode: u32, release: Option<&str>) -> String {
     let mut out = format!("key={key} S{season:02}E{episode:02}");
     if let Some(r) = release {
         out.push_str(&format!(
@@ -888,7 +888,7 @@ fn fields(key: &str, season: u32, episode: u32, release: Option<&str>) -> String
 
 /// The release name from a library path: its folder below the series, else
 /// the file stem.
-fn release_of(path: &str) -> Option<String> {
+pub(crate) fn release_of(path: &str) -> Option<String> {
     let stem = path
         .rsplit('/')
         .next()?
@@ -897,15 +897,15 @@ fn release_of(path: &str) -> Option<String> {
     Some(stem.to_string()).filter(|s| !s.is_empty())
 }
 
-fn id_of(v: &Value) -> i64 {
+pub(crate) fn id_of(v: &Value) -> i64 {
     v.get("id").and_then(Value::as_i64).unwrap_or(0)
 }
 
-fn geti(ctx: &Map<String, Value>, name: &str) -> i64 {
+pub(crate) fn geti(ctx: &Map<String, Value>, name: &str) -> i64 {
     ctx.get(name).and_then(Value::as_i64).unwrap_or(0)
 }
 
-fn season_episode(episode: &Value) -> Result<(u32, u32), SwapError> {
+pub(crate) fn season_episode(episode: &Value) -> Result<(u32, u32), SwapError> {
     let get = |k: &str| {
         episode
             .get(k)
@@ -920,7 +920,7 @@ fn season_episode(episode: &Value) -> Result<(u32, u32), SwapError> {
     }
 }
 
-fn find_by_id(episodes: &[Value], id: i64) -> Option<&Value> {
+pub(crate) fn find_by_id(episodes: &[Value], id: i64) -> Option<&Value> {
     episodes.iter().find(|e| id_of(e) == id)
 }
 

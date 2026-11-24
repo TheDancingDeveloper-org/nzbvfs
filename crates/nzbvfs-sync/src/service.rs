@@ -14,6 +14,7 @@ use crate::config::{SyncConfig, SyncSettings};
 use crate::diskswap::{SwapCycle, SwapSettings};
 use crate::health::CatalogHealth;
 use crate::metrics::Metrics;
+use crate::probe::{ProbeCycle, ProbeSettings};
 use crate::syncer::{PairSyncer, spawn_dry_run};
 
 #[derive(Debug)]
@@ -38,6 +39,8 @@ pub struct SyncHandle {
     pub thread: JoinHandle<()>,
     /// The swap-to-disk task, only when the ladder allows it.
     pub swap_thread: Option<JoinHandle<()>>,
+    /// The disk-to-Usenet task, only when the ladder allows it.
+    pub probe_thread: Option<JoinHandle<()>>,
 }
 
 /// `Ok(None)` when the master flag is off. When on, creates the sync tables
@@ -51,7 +54,11 @@ pub fn start(
         return Ok(None);
     };
     catalog.enable_sync_schema().map_err(StartError::Catalog)?;
-    if settings.ladder.apply && !settings.writes_enabled() && !settings.swap_to_disk_active() {
+    if settings.ladder.apply
+        && !settings.writes_enabled()
+        && !settings.swap_to_disk_active()
+        && !settings.swap_to_nzb_active()
+    {
         log::warn!(
             "sync ladder level {} requested; this build is dry-run only and writes nothing",
             settings.ladder.level()
@@ -68,16 +75,28 @@ pub fn start(
     } else {
         None
     };
+    let probe_cycle = if settings.swap_to_nzb_active() {
+        Some(probe_cycle(
+            settings,
+            catalog,
+            metrics.clone(),
+            stop.clone(),
+        )?)
+    } else {
+        None
+    };
     let thread = spawn_dry_run(
         pair_syncer(settings, metrics),
         settings.interval,
         stop.clone(),
     );
     let swap_thread = swap_cycle.map(|c| spawn_swap(c, settings.interval, stop.clone()));
+    let probe_thread = probe_cycle.map(|c| spawn_probe(c, settings.interval, stop.clone()));
     Ok(Some(SyncHandle {
         stop,
         thread,
         swap_thread,
+        probe_thread,
     }))
 }
 
@@ -117,6 +136,74 @@ fn swap_cycle(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs() as i64)
         }),
+    })
+}
+
+/// The disk-to-Usenet task. Its disk client opens the write gate only because
+/// [`SyncSettings::swap_to_nzb_active`] is true: the ladder is at "allow disk
+/// writes" and the swap-to-Usenet step is on.
+fn probe_cycle(
+    s: &SyncSettings,
+    catalog: &Catalog,
+    metrics: Arc<Metrics>,
+    stop: Arc<AtomicBool>,
+) -> Result<ProbeCycle, StartError> {
+    let mount = s.mount_path.clone().ok_or_else(|| {
+        StartError::Config("NZBVFS_SYNC_MOUNT_PATH is required with swap to Usenet".into())
+    })?;
+    if s.nzb_root_folder.is_none() {
+        return Err(StartError::Config(
+            "NZBVFS_SYNC_NZB_ROOT_FOLDER is required with swap to Usenet".into(),
+        ));
+    }
+    let disk = Instance::new("sonarr-disk", &s.disk.base_url, &s.disk.api_key, Side::Disk);
+    let nzb = Instance::new("sonarr-nzb", &s.nzb.base_url, &s.nzb.api_key, Side::Nzb);
+    Ok(ProbeCycle {
+        disk: Box::new(SonarrV3::new(disk).with_allow_writes(true)),
+        nzb: Box::new(SonarrV3::new(nzb)),
+        health: Box::new(CatalogHealth::new(catalog.clone(), mount)),
+        catalog: catalog.clone(),
+        metrics,
+        settings: ProbeSettings {
+            apply: true,
+            allow_disk_writes: true,
+            swap_to_usenet: true,
+            max_swaps_per_day: s.max_swaps_per_day,
+            probes_per_day: s.probes_per_day,
+            nzb_root_folder: s.nzb_root_folder.clone(),
+            nzb_quality_profile_id: s.nzb_quality_profile_id,
+            require_recycle_bin: s.require_recycle_bin,
+        },
+        enabled: Box::new(move || !stop.load(Ordering::Relaxed)),
+        now: Box::new(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64)
+        }),
+    })
+}
+
+fn spawn_probe(cycle: ProbeCycle, interval: Duration, stop: Arc<AtomicBool>) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match cycle.run_cycle() {
+                Ok(r) => log::info!(
+                    "sync probe cycle started={} completed={} dropped={} refused={} tripped={}",
+                    r.started,
+                    r.completed,
+                    r.dropped,
+                    r.refused,
+                    r.tripped
+                ),
+                Err(e) => log::warn!("sync probe cycle failed: {e}"),
+            }
+            let mut waited = Duration::ZERO;
+            while waited < interval && !stop.load(Ordering::Relaxed) {
+                let step = Duration::from_millis(250).min(interval - waited);
+                std::thread::sleep(step);
+                waited += step;
+            }
+        }
     })
 }
 

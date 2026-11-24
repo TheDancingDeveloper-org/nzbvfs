@@ -151,6 +151,9 @@ pub trait SonarrApi {
     fn lookup_series(&self, term: &str) -> Result<Vec<Value>, ArrError>;
     fn list_root_folders(&self) -> Result<Vec<Value>, ArrError>;
     fn list_quality_profiles(&self) -> Result<Vec<Value>, ArrError>;
+    /// True when media management names a recycle bin, so a delete is
+    /// recoverable. A read.
+    fn recycle_bin_configured(&self) -> Result<bool, ArrError>;
 }
 
 /// `/api/v3` backend (Sonarr v4 and v5).
@@ -379,6 +382,15 @@ impl SonarrApi for SonarrV3 {
     }
     fn list_quality_profiles(&self) -> Result<Vec<Value>, ArrError> {
         self.list("/qualityprofile", "")
+    }
+    fn recycle_bin_configured(&self) -> Result<bool, ArrError> {
+        match self.send("GET", "/config/mediamanagement", "", None)? {
+            Some(Value::Object(config)) => Ok(config
+                .get("recycleBin")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !p.trim().is_empty())),
+            _ => Err(self.shape("/config/mediamanagement", "a JSON object")),
+        }
     }
 }
 

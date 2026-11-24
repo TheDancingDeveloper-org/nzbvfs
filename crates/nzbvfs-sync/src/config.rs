@@ -77,9 +77,24 @@ pub struct SyncSettings {
     /// Where the library is mounted, the path form Sonarr knows. Needed when
     /// swap to disk is on.
     pub mount_path: Option<String>,
+    /// Disk-to-Usenet probes started per UTC day.
+    pub probes_per_day: u32,
+    /// Where sonarr-nzb puts a series the probe adds. Needed when swap to
+    /// Usenet is on.
+    pub nzb_root_folder: Option<String>,
+    pub nzb_quality_profile_id: Option<i64>,
+    /// Refuse the disk delete when sonarr-disk has no recycle bin.
+    pub require_recycle_bin: bool,
 }
 
 impl SyncSettings {
+    /// Whether the disk-to-Usenet task runs: the ladder is at "apply" and
+    /// "allow disk writes" and the swap-to-Usenet step is on.
+    pub fn swap_to_nzb_active(&self) -> bool {
+        let l = &self.ladder;
+        l.apply && !l.dry_run && l.allow_disk_writes && l.swap_to_nzb
+    }
+
     /// Whether the swap-to-disk task runs: the ladder is at "apply" and
     /// "allow disk writes" and the swap-to-disk step is on. Anything less and
     /// no write reaches the disk instance.
@@ -215,6 +230,16 @@ impl SyncConfig {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let probes_per_day = count("NZBVFS_SYNC_PROBES_PER_DAY", 3)?;
+        let require_recycle_bin = flag(&get, "NZBVFS_SYNC_REQUIRE_RECYCLE_BIN", true)?;
+        let nzb_quality_profile_id =
+            match get("NZBVFS_SYNC_NZB_QUALITY_PROFILE_ID").map(|v| v.trim().to_string()) {
+                Some(v) if !v.is_empty() => Some(v.parse::<i64>().or_else(|_| {
+                    err("NZBVFS_SYNC_NZB_QUALITY_PROFILE_ID must be a whole number")
+                })?),
+                _ => None,
+            };
+        let nzb_root_folder = opt("NZBVFS_SYNC_NZB_ROOT_FOLDER");
 
         Ok(SyncConfig::On(Box::new(SyncSettings {
             max_swaps_per_day,
@@ -223,6 +248,10 @@ impl SyncConfig {
             fallback_failures,
             fallback_no_release_hours,
             mount_path: opt("NZBVFS_SYNC_MOUNT_PATH"),
+            probes_per_day,
+            nzb_root_folder,
+            nzb_quality_profile_id,
+            require_recycle_bin,
             ladder: Ladder {
                 dry_run,
                 apply,
