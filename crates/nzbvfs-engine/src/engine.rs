@@ -38,6 +38,7 @@ pub struct Engine<S: ByteSource> {
     probe: Option<Arc<ProbeStore>>,
     probe_limit: Arc<Semaphore>,
     probe_jobs: Mutex<Vec<JoinHandle<()>>>,
+    recheck: Arc<crate::suspect::RecheckQueue>,
     cache: Mutex<Cache<S>>,
 }
 
@@ -134,6 +135,7 @@ impl<S: ByteSource> Engine<S> {
             probe: None,
             probe_limit: Arc::new(Semaphore::new(DEFAULT_PROBE_CONCURRENCY)),
             probe_jobs: Mutex::new(Vec::new()),
+            recheck: Arc::default(),
             cache: Mutex::new(Cache::new(max_open)),
         }
     }
@@ -150,6 +152,7 @@ impl<S: ByteSource> Engine<S> {
             probe: None,
             probe_limit: Arc::new(Semaphore::new(DEFAULT_PROBE_CONCURRENCY)),
             probe_jobs: Mutex::new(Vec::new()),
+            recheck: Arc::default(),
             cache: Mutex::new(Cache::new(max_open)),
         }
     }
@@ -430,7 +433,16 @@ impl<S: ByteSource> Engine<S> {
         Ok(release)
     }
 
+    /// Releases a read proved incomplete, each queued once, for the caller
+    /// to re-check in full (WI-4533).
+    pub fn take_recheck_requests(&self) -> Vec<String> {
+        self.recheck.take()
+    }
+
     fn attach_probe_sync(&self, release_id: &str, members: &[Arc<Member<S>>]) {
+        for member in members {
+            member.attach_recheck(self.recheck.clone(), release_id.to_string());
+        }
         if let Some(store) = &self.probe {
             for (index, member) in members.iter().enumerate() {
                 let key = probe::member_key(release_id, index, member.name(), member.size());

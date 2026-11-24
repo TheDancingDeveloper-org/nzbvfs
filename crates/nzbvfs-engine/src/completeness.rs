@@ -67,6 +67,8 @@ pub struct Report {
     /// The first data article found missing, as (volume index, segment
     /// index): where a background repair starts.
     pub first_missing: Option<(usize, usize)>,
+    /// Why the verdict is a reject, when it is one.
+    pub reject: Option<RejectReason>,
 }
 
 fn base_name(name: &str) -> &str {
@@ -96,6 +98,58 @@ fn covered(layout: &Layout, volume: usize) -> bool {
         .any(|file| base_name(&file.name) == base_name(&target.name) || file.size == target.length)
 }
 
+/// Why intake rejected a release, the label on the reject counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectReason {
+    /// Articles are missing and the release has no PAR2 set.
+    NoPar2,
+    /// A damaged volume is outside the PAR2 set's coverage.
+    NotCovered,
+    /// More damaged blocks than the set's surviving recovery blocks.
+    InsufficientBlocks,
+    /// A run of adjacent missing articles around the repair target.
+    AdjacentMissing,
+    /// Damage beyond the streamed repair budget.
+    OverBudget,
+}
+
+impl RejectReason {
+    pub const ALL: [RejectReason; 5] = [
+        RejectReason::NoPar2,
+        RejectReason::NotCovered,
+        RejectReason::InsufficientBlocks,
+        RejectReason::AdjacentMissing,
+        RejectReason::OverBudget,
+    ];
+
+    /// The stable metric label.
+    pub fn label(self) -> &'static str {
+        match self {
+            RejectReason::NoPar2 => "no_par2",
+            RejectReason::NotCovered => "not_covered",
+            RejectReason::InsufficientBlocks => "insufficient_blocks",
+            RejectReason::AdjacentMissing => "adjacent_missing",
+            RejectReason::OverBudget => "over_budget",
+        }
+    }
+}
+
+static REJECTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Lifetime intake rejects in this process by reason, for `/metrics`.
+pub fn rejects_by_reason() -> Vec<(&'static str, u64)> {
+    RejectReason::ALL
+        .iter()
+        .map(|r| (r.label(), REJECTS[*r as usize].load(Ordering::Relaxed)))
+        .collect()
+}
+
+fn count_reject(reason: Option<RejectReason>) {
+    if let Some(reason) = reason {
+        REJECTS[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Decide the verdict. `missing_by_volume` maps a volume index to
 /// the damage (blocks and encoded bytes, summed per article) of its articles
 /// every server lacks.
@@ -106,20 +160,37 @@ pub fn assess(
     target_run: u64,
     stream: &StreamSettings,
 ) -> Verdict {
+    assess_reason(layout, counts, missing_by_volume, target_run, stream).0
+}
+
+/// [`assess`] plus the reason when the verdict is a reject.
+pub fn assess_reason(
+    layout: &Layout,
+    counts: &Counts,
+    missing_by_volume: &BTreeMap<usize, Damage>,
+    target_run: u64,
+    stream: &StreamSettings,
+) -> (Verdict, Option<RejectReason>) {
     let unknown_over = counts.unknown * 100 > counts.articles() * UNKNOWN_LIMIT_PERCENT;
     if counts.data_missing == 0 {
-        return if unknown_over {
+        let verdict = if unknown_over {
             Verdict::Inconclusive
         } else {
             Verdict::Complete
         };
+        return (verdict, None);
     }
     let missing = counts.data_missing;
-    let fail = |why: &str, recoverable: u64| Verdict::Unrecoverable {
-        message: format!("{missing} articles missing, {recoverable} recoverable ({why})"),
+    let fail = |reason: RejectReason, why: &str, recoverable: u64| {
+        (
+            Verdict::Unrecoverable {
+                message: format!("{missing} articles missing, {recoverable} recoverable ({why})"),
+            },
+            Some(reason),
+        )
     };
     let Some(par) = &layout.parity else {
-        return fail("no PAR2 set", 0);
+        return fail(RejectReason::NoPar2, "no PAR2 set", 0);
     };
 
     // Recovery blocks still on the server: the set's usable blocks, scaled by
@@ -139,13 +210,21 @@ pub fn assess(
     };
     for (&volume, volume_damage) in missing_by_volume {
         if !covered(layout, volume) {
-            return fail("the PAR2 set does not cover the damaged volume", 0);
+            return fail(
+                RejectReason::NotCovered,
+                "the PAR2 set does not cover the damaged volume",
+                0,
+            );
         }
         damage.blocks = damage.blocks.saturating_add(volume_damage.blocks);
         damage.bytes = damage.bytes.saturating_add(volume_damage.bytes);
     }
     if damage.blocks > capacity {
-        return fail("more damage than recovery blocks", capacity);
+        return fail(
+            RejectReason::InsufficientBlocks,
+            "more damage than recovery blocks",
+            capacity,
+        );
     }
     // A set over the in-memory cap is repaired by streaming, whose memory
     // is bounded by `StreamSettings`. `plan_repair` is the one rule, applied
@@ -164,6 +243,7 @@ pub fn assess(
         // the repair target, which has no neighbour extents to write back.
         if !damage.target_run_solvable() {
             return fail(
+                RejectReason::AdjacentMissing,
                 "adjacent articles are missing around the repair target, which repair cannot rebuild",
                 0,
             );
@@ -172,13 +252,20 @@ pub fn assess(
             .plan_repair(block, damage, par.usable_recovery, largest)
             .is_none()
         {
-            return fail("damage exceeds the streamed repair budget", 0);
+            return fail(
+                RejectReason::OverBudget,
+                "damage exceeds the streamed repair budget",
+                0,
+            );
         }
     }
-    Verdict::Degraded {
-        missing,
-        recoverable: missing,
-    }
+    (
+        Verdict::Degraded {
+            missing,
+            recoverable: missing,
+        },
+        None,
+    )
 }
 
 static ARTICLES_STATTED: AtomicU64 = AtomicU64::new(0);
@@ -338,12 +425,13 @@ fn tally(work: &[&Work], answers: &[Presence], layout: &Layout, stream: &StreamS
             },
         }
     }
-    let verdict = assess(layout, &counts, &missing_by_volume, target_run, stream);
+    let (verdict, reject) = assess_reason(layout, &counts, &missing_by_volume, target_run, stream);
     Report {
         counts,
         verdict,
         sampled: false,
         first_missing,
+        reject,
     }
 }
 
@@ -374,7 +462,7 @@ pub async fn check_release_intake<S: ByteSource>(
     concurrency: usize,
     progress: Option<&Progress<'_>>,
 ) -> Report {
-    run_check(
+    let report = run_check(
         source,
         layout,
         concurrency,
@@ -384,7 +472,9 @@ pub async fn check_release_intake<S: ByteSource>(
         progress,
         &StreamSettings::default(),
     )
-    .await
+    .await;
+    count_reject(report.reject);
+    report
 }
 
 /// The check a SAB job runs at intake (WI-4523): at the intake class, a
@@ -416,7 +506,7 @@ pub async fn check_intake_for<S: ByteSource>(
     progress: Option<&Progress<'_>>,
     stream: &StreamSettings,
 ) -> Report {
-    run_check(
+    let report = run_check(
         source,
         layout,
         concurrency,
@@ -428,7 +518,9 @@ pub async fn check_intake_for<S: ByteSource>(
         progress,
         stream,
     )
-    .await
+    .await;
+    count_reject(report.reject);
+    report
 }
 
 /// [`check_release`] with a choice of [`Mode`]. A sampled check that finds

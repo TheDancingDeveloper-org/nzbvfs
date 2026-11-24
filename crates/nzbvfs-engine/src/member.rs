@@ -16,6 +16,8 @@ pub struct Member<S: ByteSource> {
     key: Option<[u8; 32]>,
     /// The probe cache and this member's key in it, once attached.
     probe: OnceLock<(Arc<ProbeStore>, String)>,
+    /// The engine's re-check queue and this member's release id, once attached.
+    suspect: OnceLock<(Arc<crate::suspect::RecheckQueue>, String)>,
 }
 
 impl<S: ByteSource> Member<S> {
@@ -40,12 +42,18 @@ impl<S: ByteSource> Member<S> {
             volumes,
             key,
             probe: OnceLock::new(),
+            suspect: OnceLock::new(),
         }
     }
 
     /// Serve reads inside the stored probe ranges from `store` under `key`.
     pub(crate) fn attach_probe(&self, store: Arc<ProbeStore>, key: String) {
         let _ = self.probe.set((store, key));
+    }
+
+    /// Queue the release for a full re-check when a read proves it incomplete.
+    pub(crate) fn attach_recheck(&self, queue: Arc<crate::suspect::RecheckQueue>, release: String) {
+        let _ = self.suspect.set((queue, release));
     }
 
     pub fn name(&self) -> &str {
@@ -89,7 +97,13 @@ impl<S: ByteSource> Member<S> {
                 return Ok(want);
             }
         }
-        self.read_uncached(offset, buf).await
+        let result = self.read_uncached(offset, buf).await;
+        if let (Err(error), Some((queue, release))) = (&result, self.suspect.get())
+            && crate::suspect::is_suspect_failure(error)
+        {
+            queue.request(release);
+        }
+        result
     }
 
     /// [`Member::read_at`] without the probe cache: always reads articles.

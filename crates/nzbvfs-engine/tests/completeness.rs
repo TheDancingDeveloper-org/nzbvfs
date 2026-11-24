@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 
 use nzbvfs_engine::completeness::{
-    Mode, Verdict, articles_checked, check_intake, check_release, check_release_mode,
+    Mode, RejectReason, Verdict, articles_checked, check_intake, check_release, check_release_mode,
+    rejects_by_reason,
 };
 use nzbvfs_engine::{
     ArticleError, ByteSource, Chunk, Container, Damage, Decoded, Layout, MemberLayout, MessageId,
@@ -483,4 +484,37 @@ fn plan_repair_refuses_a_run_around_the_target() {
     assert!(settings.plan_repair(MIB, damage, 300, 3000).is_none());
     damage.target_run = 1;
     assert!(settings.plan_repair(MIB, damage, 300, 3000).is_some());
+}
+
+/// WI-4533: a damaged volume the PAR2 set cannot place (other name, other
+/// length) is rejected at intake, however few blocks it needs.
+#[tokio::test]
+async fn damage_outside_par2_coverage_is_rejected_at_intake() {
+    let mut uncovered = layout(20, 1000, Some(10));
+    let par = uncovered.parity.as_mut().unwrap();
+    par.files[0].name = "other.mkv".into();
+    par.files[0].size = 12_345;
+    let report = check_intake(&missing(&["<d1@t>"]), &uncovered, 4, None).await;
+    assert!(
+        matches!(report.verdict, Verdict::Unrecoverable { ref message } if message.contains("does not cover")),
+        "{:?}",
+        report.verdict
+    );
+    assert_eq!(report.reject, Some(RejectReason::NotCovered));
+    let counted = |label: &str| {
+        rejects_by_reason()
+            .into_iter()
+            .find(|(l, _)| *l == label)
+            .unwrap()
+            .1
+    };
+    assert!(counted("not_covered") >= 1);
+}
+
+/// The same damage on a covered volume is accepted and counts no reject.
+#[tokio::test]
+async fn damage_inside_par2_coverage_is_accepted_at_intake() {
+    let report = check_intake(&missing(&["<d1@t>"]), &layout(20, 1000, Some(10)), 4, None).await;
+    assert!(matches!(report.verdict, Verdict::Degraded { .. }));
+    assert_eq!(report.reject, None);
 }
