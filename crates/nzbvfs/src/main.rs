@@ -790,26 +790,11 @@ async fn run() -> io::Result<()> {
             service = service.with_settings(resolver.clone());
             if let Some(shared) = sync_snapshot.clone() {
                 service = service.with_sync_view(Arc::new(move || {
-                    let snap = shared
+                    shared
                         .read()
                         .ok()
                         .and_then(|g| g.clone())
-                        .unwrap_or_default();
-                    nzbvfs_sab::SyncSnapshot {
-                        arrs: snap.arrs,
-                        step: snap.step,
-                        owners: snap
-                            .owners
-                            .into_iter()
-                            .map(|o| nzbvfs_sab::EpisodeOwner {
-                                series: o.series,
-                                season: o.season,
-                                episode: o.episode,
-                                owner: o.owner,
-                                reason: o.reason,
-                            })
-                            .collect(),
-                    }
+                        .unwrap_or_default()
                 }));
             }
             service = service.with_intake_concurrency(intake_concurrency(

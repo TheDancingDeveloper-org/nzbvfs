@@ -80,26 +80,7 @@ fn client_name(pid: u32) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-/// What the Sync page shows beyond the catalogue's swap rows. There is no
-/// field for an arr API key: the page cannot show one.
-#[derive(Clone, Debug, Default)]
-pub struct SyncSnapshot {
-    /// `(arr name, version)`.
-    pub arrs: Vec<(String, String)>,
-    /// The current ladder step, for example "dry-run" or "swap to disk".
-    pub step: String,
-    pub owners: Vec<EpisodeOwner>,
-}
-
-/// Which side holds an episode and why.
-#[derive(Clone, Debug, Default)]
-pub struct EpisodeOwner {
-    pub series: String,
-    pub season: u32,
-    pub episode: u32,
-    pub owner: String,
-    pub reason: String,
-}
+pub use nzbvfs_catalog::{EpisodeOwner, SyncSnapshot};
 
 pub type SyncViewFn = std::sync::Arc<dyn Fn() -> SyncSnapshot + Send + Sync>;
 

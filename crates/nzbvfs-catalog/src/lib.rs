@@ -26,6 +26,7 @@ mod repair_jobs;
 pub mod rules;
 mod settings;
 mod sync_state;
+mod sync_view;
 
 pub use catalog::{Catalog, CheckpointOutcome, ReleaseOrigin};
 pub use error::{CatalogError, Result};
@@ -35,3 +36,4 @@ pub use model::{DirEntry, EntryKind, Member, NewMember, RebindConflict, Stat, St
 pub use redact::redact_secrets;
 pub use repair_jobs::{RepairJob, RepairJobState};
 pub use sync_state::{SwapRecord, SwapState};
+pub use sync_view::{EpisodeOwner, SyncSnapshot};
