@@ -1,0 +1,12 @@
+[package]
+name = "nzbvfs-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+nzbvfs-arr.workspace = true
+log = "0.4"
+serde_json = "1"
