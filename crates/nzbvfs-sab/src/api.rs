@@ -469,11 +469,11 @@ impl<S: ByteSource + 'static> SabService<S> {
             "addurl" => self.addurl(request).await,
             "fullstatus" => Ok(("status", self.fullstatus())),
             "pause" => {
-                self.inner.paused.store(true, Ordering::Relaxed);
+                self.set_paused(true);
                 Ok(("", json!({"status": true})))
             }
             "resume" => {
-                self.inner.paused.store(false, Ordering::Relaxed);
+                self.set_paused(false);
                 Ok(("", json!({"status": true})))
             }
             "auth" => Ok(("auth", json!("apikey"))),
@@ -976,6 +976,11 @@ impl<S: ByteSource + 'static> SabService<S> {
         // instead of asking `tokio::spawn` to prove something it cannot.
         let service = self.clone();
         let nzo_for_task = nzo_id.clone();
+        // Paused intake holds new work unclaimed: the row stays Pending (shown
+        // as paused, no claim, no blocking thread) and a resume re-dispatches it.
+        if self.inner.paused.load(Ordering::Relaxed) {
+            return Ok(nzo_id);
+        }
         // A fresh id, but a resume may already have found the row we just
         // inserted: whoever claims it first drives it.
         let Some(claim) = RunningClaim::claim(&self.inner.running, &nzo_id) else {
@@ -995,6 +1000,15 @@ impl<S: ByteSource + 'static> SabService<S> {
         Ok(nzo_id)
     }
 
+    /// Pause or resume intake. A resume re-dispatches every pending job that
+    /// was held unclaimed while paused.
+    pub(super) fn set_paused(&self, paused: bool) {
+        self.inner.paused.store(paused, Ordering::Relaxed);
+        if !paused {
+            self.resume_pending(RESUME_CONCURRENCY);
+        }
+    }
+
     async fn run_open(
         &self,
         nzo_id: String,
@@ -1003,11 +1017,6 @@ impl<S: ByteSource + 'static> SabService<S> {
         release_dir: String,
         category: String,
     ) {
-        // Paused intake holds new work: the row stays Pending, so Sonarr sees
-        // it queued, not failed.
-        while self.inner.paused.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
         self.inner.counters.opens.fetch_add(1, Ordering::Relaxed);
         let _active = ActiveIntake::new(&self.inner.counters.intake_active);
         let nzb = match Nzb::parse_bytes(&nzb_bytes) {
@@ -1226,6 +1235,10 @@ impl<S: ByteSource + 'static> SabService<S> {
     /// `concurrency` jobs run at once, oldest first; the rest wait in the
     /// `nzbvfs_intake_queue_length` gauge. Returns how many jobs it found.
     pub fn resume_pending(&self, concurrency: usize) -> usize {
+        // Paused intake claims nothing; a resume calls this again.
+        if self.inner.paused.load(Ordering::Relaxed) {
+            return 0;
+        }
         let rows = match self.inner.catalog.members_with_nzo() {
             Ok(rows) => rows,
             Err(error) => {
@@ -1274,6 +1287,11 @@ impl<S: ByteSource + 'static> SabService<S> {
                                     .counters
                                     .intake_queue
                                     .fetch_sub(1, Ordering::Relaxed);
+                                // Paused while waiting for a slot: stay
+                                // Pending and unclaimed until a resume.
+                                if service.inner.paused.load(Ordering::Relaxed) {
+                                    return;
+                                }
                                 service
                                     .run_open(nzo_id, nzb_bytes, row_id, release_dir, category)
                                     .await;

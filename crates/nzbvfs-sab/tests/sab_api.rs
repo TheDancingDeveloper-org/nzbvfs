@@ -2015,3 +2015,66 @@ async fn a_panicking_recheck_does_not_stop_the_drain() {
         "next release was re-checked: {rows:?}"
     );
 }
+
+// ------------------------------------------------------------ WI-4566 pause
+
+/// A backlog grabbed while intake is paused is not claimed: no job runs (so
+/// no blocking thread is held), the UI queue shows each as paused, nothing
+/// fails, and a resume drives every one to completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_backlog_holds_no_claim_and_resume_processes_it() {
+    let fixture = fixture_release(false).await;
+    let nzb = fixture.nzb.clone();
+    let harness = start_service_stat(
+        fixture,
+        Arc::new(tokio::sync::Semaphore::new(1 << 20)),
+        None,
+        tempfile::tempdir().unwrap().path().to_path_buf(),
+        COMPLETE_DIR,
+        None,
+        Some(Default::default()),
+        Default::default(),
+    )
+    .await;
+    assert_eq!(api(harness.addr, "mode=pause").await.json()["status"], true);
+    let mut ids = Vec::new();
+    for n in 0..4 {
+        ids.push(
+            addfile(
+                harness.addr,
+                &format!("Paused.Show.S01E0{n}.nzb"),
+                &nzb,
+                "tv",
+            )
+            .await,
+        );
+    }
+    // Long enough for an old 500 ms pause loop to have claimed each job.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(gauge(&harness, "nzbvfs_intake_jobs_active").await, 0);
+    let queue = http(harness.addr, "GET", "/api/ui/queue", &[], &[])
+        .await
+        .json();
+    let jobs = queue["items"].as_array().unwrap().clone();
+    assert_eq!(jobs.len(), 4, "{queue}");
+    for job in &jobs {
+        assert_eq!(job["state"], "queued", "{job}");
+        assert_eq!(job["stage"], "paused", "{job}");
+    }
+    for id in &ids {
+        let rows = harness.catalog.members_for_nzo(id).unwrap();
+        assert!(rows.iter().all(|row| row.state == State::Pending));
+    }
+    assert_eq!(
+        api(harness.addr, "mode=resume").await.json()["status"],
+        true
+    );
+    for id in &ids {
+        wait_for_history(harness.addr, id, "Completed").await;
+        let rows = harness.catalog.members_for_nzo(id).unwrap();
+        assert!(
+            rows.iter().all(|row| row.state == State::Ready),
+            "never failed"
+        );
+    }
+}
