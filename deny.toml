@@ -60,12 +60,18 @@ crate = "zip-container"
 allow = ["RPL-1.5"]
 
 # nntmux-yenc (xbmc4lyfe/newznab-tmux) declares no `license` field and the
-# licensor has not confirmed one (WI-4551, blocker 3). cargo-deny cannot express
-# "no licence" in a per-crate exception (an exception only matches a declared
-# expression), so the crate is covered by `private.ignore`: it is `publish =
-# false` upstream, so cargo-deny treats it as unpublished and skips it. This
-# passes the private build and blocks ONLY the public release: WI-4551 stays
-# NO-GO until the owner supplies a licence; then set `ignore = false` and
-# allow the licence. WI-4568.
-[licenses.private]
-ignore = true
+# licensor has not confirmed one (WI-4551, blocker 3). The exception is for this
+# crate alone: it is clarified to a placeholder licence id and only that id is
+# allowed, and only for this crate. Every other crate (workspace and git
+# dependencies) is still licence-checked. It passes the private build and blocks
+# ONLY the public release: WI-4551 stays NO-GO until the owner supplies a
+# licence; then delete this clarify/exception pair and allow the real licence.
+# WI-4568.
+[[licenses.clarify]]
+crate = "nntmux-yenc"
+expression = "LicenseRef-nntmux-yenc-unconfirmed"
+license-files = []
+
+[[licenses.exceptions]]
+crate = "nntmux-yenc"
+allow = ["LicenseRef-nntmux-yenc-unconfirmed"]
