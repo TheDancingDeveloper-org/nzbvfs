@@ -10,3 +10,4 @@ repository.workspace = true
 nzbvfs-arr.workspace = true
 log = "0.4"
 serde_json = "1"
+nzbvfs-catalog.workspace = true
