@@ -27,8 +27,9 @@
 //! - A disk file is deleted only at the last step, after the three gates have
 //!   passed (recorded as `gates_at`), after a healthy audit taken since
 //!   `swap_at`, and only if it is the very file the gates judged.
-//! - Progress is recorded in the catalogue: the step once it has run. A drop or cancel records its intent before its
-//!   first write, so a restart finishes it. Each step checks the arr first, so
+//! - Progress is recorded in the catalogue: the step once it has run. A drop
+//!   or cancel records its intent before its first write, so a restart
+//!   finishes it. Each step checks the arr first, so
 //!   a repeat writes nothing twice.
 //! - The master flag is read before every step; off stops the swap where it is.
 //! - Health fails closed; `tripped` means nothing acts.
