@@ -301,9 +301,7 @@ impl<S: ByteSource + 'static> SabService<S> {
                 if let Some(refused) = self.ui_guard(request) {
                     return refused;
                 }
-                self.inner
-                    .paused
-                    .store(*action == "pause", Ordering::Relaxed);
+                self.set_paused(*action == "pause");
                 Response::json(200, &self.intake_object())
             }
             (["library", _, "recheck"] | ["intake", "pause" | "resume"], _, false) => {
