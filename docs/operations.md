@@ -264,7 +264,7 @@ arr-sync with nzbvfs on `release`.
 
 ## Upgrade notes
 
-- Startup now refuses a relative or `/` `mount.path` (and a relative or `/`
+- Startup now refuses a relative or `/` `mount.path` (and a `/`
   `mount.complete_dir`). The error names the setting, not its value. Set an
   absolute path other than `/`, for example `/mnt/nzbvfs`.
 
