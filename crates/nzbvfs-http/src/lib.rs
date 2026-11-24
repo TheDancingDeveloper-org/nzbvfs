@@ -39,6 +39,10 @@ use tokio::net::TcpListener;
 ///   `NZBVFS_HTTP_LISTEN` (see [`start_from_env`]).
 /// - `NZBVFS_HTTP_CHUNK_KIB` — read/write step, default 1024.
 /// - `NZBVFS_HTTP_MAX_CONNECTIONS` — default 256.
+/// - `NZBVFS_HTTP_READ_TIMEOUT_SECS` — most one body read, repair wait
+///   included, may take before the response is aborted; default 30.
+/// - `NZBVFS_HTTP_WRITE_TIMEOUT_SECS` — most one socket write may take;
+///   default 60.
 pub fn config_from_env() -> io::Result<HttpConfig> {
     let mut config = HttpConfig {
         token: env::var("NZBVFS_HTTP_TOKEN").ok().filter(|t| !t.is_empty()),
@@ -51,6 +55,12 @@ pub fn config_from_env() -> io::Result<HttpConfig> {
         config.max_connections = max.max(1) as usize;
     }
     config.idle_timeout = Duration::from_secs(60);
+    if let Some(secs) = env_number("NZBVFS_HTTP_READ_TIMEOUT_SECS")? {
+        config.read_timeout = Duration::from_secs(secs.max(1));
+    }
+    if let Some(secs) = env_number("NZBVFS_HTTP_WRITE_TIMEOUT_SECS")? {
+        config.write_timeout = Duration::from_secs(secs.max(1));
+    }
     Ok(config)
 }
 
