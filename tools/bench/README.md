@@ -48,7 +48,7 @@ the flag wins.
 | `--resume` | 2s | Buffer needed to resume after a stall |
 | `--seek` | none | `none`, `scrub` (2 or 3 seeded jumps) or `back` (30 s back, once) |
 | `--stagger` | 1s | Delay between stream starts |
-| `--api` | http://192.168.1.75:8085 | The nzbvfs API for `/health` and `/metrics`; `""` turns it off |
+| `--api` | `$NZBVFS_BENCH_API`, else off | The nzbvfs API (e.g. `http://<host>:<port>`) for `/health` and `/metrics`; `""` turns it off |
 | `--metrics-interval` | 10s | How often `/metrics` is scraped during the run |
 | `--out` | nzbvfs-bench-out | Output directory; must not be under `--mount` |
 | `--mount` | /mnt/nzbvfs | The mount under test |

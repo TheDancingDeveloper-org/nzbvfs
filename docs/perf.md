@@ -10,7 +10,7 @@ Stack `nzbvfs` on Node B, image
 `ghcr.io/thedancingdeveloper-org/nzbvfs:main`, digest
 `sha256:7f1a57c12b9186d9c2cf0db7cd037883d0ed723891ab53abe8ad3b8de25b1c7b`,
 built from `8703802f76bf`. Source: *The Expanse* S06E03, 6854 segments, one
-4.9 GB member. Method: `dd` on the host mount `/mnt/4tnvme/nzbvfs/mnt`, one
+4.9 GB member. Method: `dd` on the host mount `<mount>`, one
 reader, block size and offsets as listed, box otherwise idle. "Warm" means the
 bytes were already in the 4 GiB decoded-segment cache; "cold" means the first
 read of that range.
@@ -60,7 +60,7 @@ fixed.
 
 ### Before-numbers (cold sequential, 2026-11-22)
 
-Node B, `/mnt/4tnvme/nzbvfs/mnt`, nzbvfs `621770e8` via the nntp-proxy, prefetch
+Node B, `<mount>`, nzbvfs `621770e8` via the nntp-proxy, prefetch
 concurrency 64, cold ranges, one `dd` reader:
 
 | Read | Time | Rate |
@@ -158,7 +158,7 @@ byte is cold. The live nzbvfs shared the provider pool during the runs.
 
 ## Baseline 2026-11-21: Plex-free multi-stream bench
 
-Harness `tools/bench` run as a k3s Job (`indexarr/ops apps/nzbvfs-bench`) on
+Harness `tools/bench` run as a k3s Job (from the deployment repository) on
 Node B, reading the live FUSE mount. Each step: N simulated players, 600 s,
 seed 42, seek none (last step: scrub, 2–3 seeks per stream), each stream paced
 at its file's ffprobe bitrate and kept 30 s ahead; pass = zero underruns.

@@ -1,6 +1,6 @@
 # nzbvfs — agent guidance
 
-An nzbvfs worker reads this, `design/mvp1-design.md`, and its Vogt item before
+An nzbvfs worker reads this, `docs/internal/design/mvp1-design.md`, and its Vogt item before
 editing anything.
 
 ## Dependency rule: Atlas first
@@ -52,7 +52,7 @@ Use `CARGO_BUILD_JOBS=4` on shared hosts; CI needs no cap.
 
 ## Working rules
 
-- Workers do not edit `design/`. It holds the design and decision records;
+- Workers do not edit `docs/internal/design/`. It holds the design and decision records;
   raise a change to them as a separate item for a person to decide.
 - One item per branch, `wi-<n>-<slug>` off `main`. Push the branch and stop;
   do not open or merge the PR, and do not poll CI.

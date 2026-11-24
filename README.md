@@ -20,8 +20,8 @@ Everything below describes the system as it is on `main`. The detail is in
 | [`docs/current/operations.md`](docs/current/operations.md) | Deploy, rollback, bench scripts, metrics, verification |
 | [`docs/design/`](docs/design/README.md) | Target designs (not yet implemented): product target and in-app GUI |
 
-Older docs (`docs/handover-2026-11-19*.md`, `docs/state-and-plan-2026-11-19.md`,
-`docs/handover/2026-11-23/`) are kept as history; where they overlap with
+Older docs (`docs/internal/handover-2026-11-19*.md`, `docs/internal/state-and-plan-2026-11-19.md`,
+`docs/internal/handover/2026-11-23/`) are kept as history; where they overlap with
 `docs/current/` they say so and `docs/current/` wins.
 
 ## Layout
