@@ -204,7 +204,15 @@ fn attention_chip_links_to_a_list_with_reasons() {
     assert_eq!(s, 200);
     assert!(page.contains("/ui/p/attention"));
     let (_, _, panel) = get(&svc, "/ui/p/attention", &[]);
-    assert!(panel.contains("suggests damage"), "{panel}");
+    assert!(
+        panel.contains("PAR2 does not cover a missing article"),
+        "{panel}"
+    );
+    assert!(panel.contains("missing on every server"), "{panel}");
+    assert!(
+        panel.contains("full re-check is queued or has run"),
+        "{panel}"
+    );
     assert!(panel.contains("/recheck"), "{panel}");
     assert!(!panel.contains("<script>"), "{panel}");
 }
@@ -214,10 +222,20 @@ fn suspect_badge_is_explained_and_legend_present() {
     let svc = service(seeded_health(HealthState::Suspect, "Show.S01", "nzo_s"));
     let (_, _, panel) = get(&svc, "/ui/p/library", &[]);
     assert!(
-        panel.contains("title=\"A read failed in a way that suggests damage"),
+        panel.contains("title=\"Marked suspect because a read suggests damage"),
         "{panel}"
     );
-    assert!(panel.contains("Last re-check: 2023-11-14"), "{panel}");
+    assert!(
+        panel.contains("PAR2 does not cover a missing article"),
+        "{panel}"
+    );
+    assert!(panel.contains("missing on every server"), "{panel}");
+    assert!(
+        panel.contains("full re-check is queued or has run"),
+        "{panel}"
+    );
+    assert!(panel.contains("Last audit: 2023-11-14"), "{panel}");
+    assert!(!panel.contains("Last re-check"), "{panel}");
     assert!(panel.contains("class=\"legend\""));
 }
 

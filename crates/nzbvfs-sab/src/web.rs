@@ -120,7 +120,7 @@ const HEALTH_LEGEND: [(&str, &str); 6] = [
     ),
     (
         "suspect",
-        "A read failed in a way that suggests damage (PAR2 does not cover a missing article); a full re-check is queued or ran.",
+        "Marked suspect because a read suggests damage: either PAR2 does not cover a missing article, or a read found an article missing on every server. A full re-check is queued or has run.",
     ),
     (
         "unplayable",
@@ -159,11 +159,8 @@ fn health_tag(class: &str, health: &str, audited: Option<i64>) -> String {
         .map_or("", |(_, v)| *v);
     let title = if health == "suspect" {
         match audited {
-            Some(at) => format!(
-                "{base} Last re-check: {} UTC, result: still suspect.",
-                when(at)
-            ),
-            None => format!("{base} No re-check has completed yet."),
+            Some(at) => format!("{base} Last audit: {} UTC.", when(at)),
+            None => format!("{base} Not audited yet."),
         }
     } else {
         base.to_string()
@@ -555,7 +552,7 @@ A value set by environment variable or config file wins and is locked.</p>",
             .map(|item| {
                 let kind = text(&item["kind"]);
                 let (why, class) = match kind.as_str() {
-                    "suspect" => ("A read failed in a way that suggests damage (PAR2 does not cover a missing article); a full re-check is queued or ran.", "warn"),
+                    "suspect" => ("Marked suspect because a read suggests damage: either PAR2 does not cover a missing article, or a read found an article missing on every server. A full re-check is queued or has run.", "warn"),
                     "degraded" => ("Some articles are missing; PAR2 may repair them.", "warn"),
                     "unplayable" => ("Articles are missing and the title cannot be played.", "bad"),
                     "unrecoverable" => ("Missing articles exceed what PAR2 can repair.", "bad"),
