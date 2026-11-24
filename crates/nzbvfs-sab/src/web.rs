@@ -1,0 +1,538 @@
+//! The embedded web UI (WI-4546, design `docs/design/gui-2026-11-24.md` §3).
+//!
+//! Pages are a static shell; each panel is an htmx fragment polled from
+//! `/ui/p/<name>` and rendered here from the same data as the `/api/ui/` GET
+//! endpoints. Every dynamic value (file names above all are untrusted) goes
+//! through [`esc`]. Assets are compiled in; the page loads nothing from
+//! another origin, and the CSP says so.
+
+use super::ui::limit_of;
+use super::*;
+
+const HTMX: &[u8] = include_bytes!("../ui/htmx.min.js");
+const APP_JS: &[u8] = include_bytes!("../ui/app.js");
+const STYLE: &[u8] = include_bytes!("../ui/style.css");
+
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+const PAGES: [(&str, &str); 4] = [
+    ("queue", "Queue and history"),
+    ("streams", "Streams"),
+    ("library", "Library"),
+    ("providers", "Providers"),
+];
+
+/// HTML-escape untrusted text for element content and quoted attributes.
+pub fn esc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '`' => out.push_str("&#96;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn html(status: u16, body: String) -> Response {
+    let mut response = Response::new(status, "text/html; charset=utf-8", body);
+    response
+        .headers
+        .push(("Content-Security-Policy".into(), CSP.into()));
+    response
+        .headers
+        .push(("X-Content-Type-Options".into(), "nosniff".into()));
+    response
+        .headers
+        .push(("Referrer-Policy".into(), "no-referrer".into()));
+    response
+}
+
+fn asset(content_type: &str, body: &'static [u8]) -> Response {
+    let mut response = Response::new(200, content_type, body.to_vec());
+    response
+        .headers
+        .push(("X-Content-Type-Options".into(), "nosniff".into()));
+    response
+}
+
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// `YYYY-MM-DD HH:MM` UTC from epoch seconds.
+fn when(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
+fn text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn tag(class: &str, label: &str) -> String {
+    format!("<span class=\"tag {}\">{}</span>", esc(class), esc(label))
+}
+
+fn table(headers: &[&str], rows: Vec<String>, empty: &str) -> String {
+    if rows.is_empty() {
+        return format!("<div class=\"empty\">{}</div>", esc(empty));
+    }
+    let head: String = headers
+        .iter()
+        .map(|h| format!("<th>{}</th>", esc(h)))
+        .collect();
+    format!(
+        "<div class=\"tablewrap\"><table><thead><tr>{head}</tr></thead><tbody>{}</tbody></table></div>",
+        rows.concat()
+    )
+}
+
+/// A "newer / older" pager over `{items,total}` lists.
+fn pager(page: &str, request: &Request, total: u64, shown: usize, extra: &str) -> String {
+    let limit = limit_of(request);
+    let offset = unsigned_param(request, "offset");
+    let mut out = String::from("<div class=\"pager\">");
+    out.push_str(&format!("<span>{total} total</span>"));
+    // Pager links reload the whole page, not the fragment.
+    if offset > 0 {
+        let prev = offset.saturating_sub(limit);
+        out.push_str(&format!(
+            "<a href=\"/ui/{page}?offset={prev}{extra}\">&larr; newer</a>"
+        ));
+    }
+    if (offset + shown) as u64 > 0 && ((offset + shown) as u64) < total {
+        out.push_str(&format!(
+            "<a href=\"/ui/{page}?offset={}{extra}\">older &rarr;</a>",
+            offset + limit
+        ));
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn filters(page: &str, param: &str, options: &[&str], current: &str) -> String {
+    let mut out = String::from("<div class=\"filters\">");
+    let mut push = |value: &str, label: &str| {
+        let on = if value == current { " on" } else { "" };
+        let href = if value.is_empty() {
+            format!("/ui/{page}")
+        } else {
+            format!("/ui/{page}?{param}={}", esc(value))
+        };
+        out.push_str(&format!(
+            "<a class=\"{}\" href=\"{href}\">{}</a>",
+            on.trim(),
+            esc(label)
+        ));
+    };
+    push("", "all");
+    for option in options {
+        push(option, option);
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn body_json(response: &Response) -> Value {
+    serde_json::from_slice(&response.body).unwrap_or(Value::Null)
+}
+
+/// Whitelist for values that are echoed into a link.
+fn clean_param(value: &str, allowed: &[&str]) -> String {
+    allowed
+        .iter()
+        .find(|a| **a == value)
+        .map_or_else(String::new, |a| (*a).to_string())
+}
+
+impl<S: ByteSource + 'static> SabService<S> {
+    /// Route `/`, `/ui/...`. `None` means the request is not a UI page.
+    pub(super) async fn web(&self, request: &Request) -> Option<Response> {
+        let method = request.method.to_ascii_uppercase();
+        let path = request.path.trim_end_matches('/');
+        let page = match path {
+            "" if request.path == "/" && !request.has("mode") && !request.has("apikey") => "queue",
+            "/ui" => "queue",
+            _ => path.strip_prefix("/ui/")?,
+        };
+        if method != "GET" && method != "HEAD" {
+            return Some(Response::json(405, &json!({"error": "use GET"})));
+        }
+        if let Some(name) = page.strip_prefix("assets/") {
+            return Some(match name {
+                "htmx.min.js" => asset("application/javascript; charset=utf-8", HTMX),
+                "app.js" => asset("application/javascript; charset=utf-8", APP_JS),
+                "style.css" => asset("text/css; charset=utf-8", STYLE),
+                _ => Response::json(404, &json!({"error": "not found"})),
+            });
+        }
+        if let Some(name) = page.strip_prefix("p/") {
+            return Some(self.panel(name, request).await);
+        }
+        if PAGES.iter().any(|(slug, _)| *slug == page) {
+            return Some(self.shell(page, request));
+        }
+        Some(Response::json(404, &json!({"error": "not found"})))
+    }
+
+    fn shell(&self, page: &str, request: &Request) -> Response {
+        let title = PAGES
+            .iter()
+            .find(|(s, _)| *s == page)
+            .map_or("", |(_, t)| *t);
+        let nav: String = PAGES
+            .iter()
+            .map(|(slug, label)| {
+                let class = if *slug == page {
+                    " class=\"active\""
+                } else {
+                    ""
+                };
+                format!("<a{class} href=\"/ui/{slug}\">{}</a>", esc(label))
+            })
+            .collect();
+        // Panel query: only whitelisted values are carried into the URL.
+        let mut query = String::new();
+        let state = clean_param(
+            request.param("state").unwrap_or(""),
+            &["queued", "active", "completed", "failed"],
+        );
+        let health = clean_param(
+            request.param("health").unwrap_or(""),
+            &[
+                "healthy",
+                "degraded",
+                "unplayable",
+                "unrecoverable",
+                "suspect",
+                "unchecked",
+            ],
+        );
+        let offset = unsigned_param(request, "offset");
+        let mut add = |k: &str, v: String| {
+            if !v.is_empty() && v != "0" {
+                query.push(if query.is_empty() { '?' } else { '&' });
+                query.push_str(&format!("{k}={v}"));
+            }
+        };
+        match page {
+            "queue" => add("state", state),
+            "library" => add("health", health),
+            _ => {}
+        }
+        if matches!(page, "queue" | "library") {
+            add("offset", offset.to_string());
+        }
+        let every = if page == "providers" { 5 } else { 3 };
+        let body = format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<meta name=\"htmx-config\" content='{{\"allowEval\":false,\"includeIndicatorStyles\":false,\"allowScriptTags\":false}}'>\
+<title>{title} - nzbvfs</title><link rel=\"stylesheet\" href=\"/ui/assets/style.css\">\
+<script src=\"/ui/assets/htmx.min.js\" defer></script></head><body>\
+<div class=\"layout\"><nav class=\"side\"><div class=\"brand\">nzbvfs</div>{nav}</nav>\
+<main><h1>{title}</h1>\
+<div id=\"strip\" hx-get=\"/ui/p/strip\" hx-trigger=\"load, every 3s, refresh from:body\" hx-swap=\"innerHTML\"></div>\
+<div id=\"panel\" hx-get=\"/ui/p/{page}{query}\" hx-trigger=\"load, every {every}s, refresh from:body\" hx-swap=\"innerHTML\"></div>\
+</main></div>\
+<div id=\"keybox\"><form id=\"keyform\"><label for=\"keyinput\">API key</label>\
+<input id=\"keyinput\" type=\"password\" autocomplete=\"off\" required>\
+<div id=\"keymsg\"></div><button type=\"submit\">Unlock actions</button> \
+<button type=\"button\" id=\"keycancel\">Cancel</button></form></div>\
+<script src=\"/ui/assets/app.js\" defer></script></body></html>",
+            title = esc(title),
+        );
+        html(200, body)
+    }
+
+    async fn panel(&self, name: &str, request: &Request) -> Response {
+        let fragment = match name {
+            "strip" => self.strip().await,
+            "queue" => self.queue_panel(request),
+            "streams" => self.streams_panel(),
+            "library" => self.library_panel(request),
+            "providers" => self.providers_panel().await,
+            _ => return Response::json(404, &json!({"error": "not found"})),
+        };
+        html(200, fragment)
+    }
+
+    async fn strip(&self) -> String {
+        let status = body_json(&self.ui_status().await);
+        let mount = text(&status["mount"]["state"]);
+        let provider = text(&status["provider"]["state"]);
+        let intake = &status["intake"];
+        let paused = intake["state"] == "paused";
+        let attention = status["attention_count"].as_u64().unwrap_or(0);
+        let (action, label) = if paused {
+            ("resume", "Resume intake")
+        } else {
+            ("pause", "Pause intake")
+        };
+        let mut out = String::new();
+        out.push_str(&format!(
+            "<div class=\"strip\"><span class=\"chip\"><b>Mount</b>{}</span>\
+<span class=\"chip\"><b>Provider</b>{} ({}/{} conn)</span>\
+<span class=\"chip\"><b>Intake</b>{} &middot; {} active, {} pending</span>\
+<span class=\"chip\"><b>Attention</b>{}</span>\
+<button hx-post=\"/api/ui/intake/{action}\" hx-swap=\"none\">{}</button></div>",
+            tag(if mount == "mounted" { "good" } else { "bad" }, &mount),
+            esc(&provider),
+            status["provider"]["connections_in_use"]
+                .as_u64()
+                .unwrap_or(0),
+            status["provider"]["connections_max"].as_u64().unwrap_or(0),
+            tag(
+                if paused { "warn" } else { "good" },
+                &text(&intake["state"])
+            ),
+            intake["active"].as_u64().unwrap_or(0),
+            intake["pending"].as_u64().unwrap_or(0),
+            tag(
+                if attention > 0 { "warn" } else { "good" },
+                &attention.to_string()
+            ),
+            esc(label),
+        ));
+        out
+    }
+
+    fn queue_panel(&self, request: &Request) -> String {
+        let response = self.ui_queue(request);
+        if response.status != 200 {
+            return format!("<div class=\"empty\">{}</div>", esc("Invalid filter."));
+        }
+        let data = body_json(&response);
+        let items = data["items"].as_array().cloned().unwrap_or_default();
+        let current = request.param("state").unwrap_or("");
+        let rows: Vec<String> = items
+            .iter()
+            .map(|job| {
+                let state = text(&job["state"]);
+                let class = match state.as_str() {
+                    "failed" => "bad",
+                    "active" => "info",
+                    "completed" => "good",
+                    _ => "warn",
+                };
+                let reason = if state == "failed" {
+                    let why = text(&job["reason"]);
+                    let why = if why.is_empty() { "no reason recorded" } else { &why };
+                    format!("<span class=\"reason\">{}</span>", esc(why))
+                } else {
+                    String::new()
+                };
+                format!(
+                    "<tr><td class=\"wrap\">{}{reason}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    esc(&text(&job["name"])),
+                    esc(&text(&job["category"])),
+                    tag(class, &state),
+                    esc(&text(&job["stage"])),
+                    esc(&job["updated_at"].as_i64().map(when).unwrap_or_default()),
+                )
+            })
+            .collect();
+        let extra = if current.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "&state={}",
+                esc(&clean_param(
+                    current,
+                    &["queued", "active", "completed", "failed"]
+                ))
+            )
+        };
+        format!(
+            "{}{}{}",
+            filters(
+                "queue",
+                "state",
+                &["queued", "active", "completed", "failed"],
+                current
+            ),
+            table(
+                &["Name", "Category", "State", "Stage", "Updated"],
+                rows,
+                "No jobs."
+            ),
+            pager(
+                "queue",
+                request,
+                data["total"].as_u64().unwrap_or(0),
+                items.len(),
+                &extra
+            ),
+        )
+    }
+
+    fn streams_panel(&self) -> String {
+        let data = body_json(&self.ui_streams());
+        let rows: Vec<String> = data
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|s| {
+                let client = &s["client"];
+                let who = match client["name"].as_str() {
+                    Some(name) => name.to_string(),
+                    None => format!("pid {}", client["pid"]),
+                };
+                let state = if s["stalled"] == true {
+                    tag("bad", "stalled")
+                } else {
+                    tag("good", &text(&s["phase"]))
+                };
+                format!(
+                    "<tr><td class=\"wrap\">{}</td><td>{}</td><td>{}/s</td><td>{}</td><td>{}</td></tr>",
+                    esc(&text(&s["title"])),
+                    esc(&who),
+                    human_bytes(s["speed_bps"].as_f64().unwrap_or(0.0) as u64),
+                    human_bytes(s["bytes_served"].as_u64().unwrap_or(0)),
+                    state,
+                )
+            })
+            .collect();
+        table(
+            &["Title", "Client", "Speed", "Served", "State"],
+            rows,
+            "No active streams.",
+        )
+    }
+
+    fn library_panel(&self, request: &Request) -> String {
+        let response = self.ui_library(request);
+        if response.status != 200 {
+            return format!(
+                "<div class=\"empty\">{}</div>",
+                esc(&text(&body_json(&response)["error"]))
+            );
+        }
+        let data = body_json(&response);
+        let items = data["items"].as_array().cloned().unwrap_or_default();
+        let current = request.param("health").unwrap_or("");
+        let rows: Vec<String> = items
+            .iter()
+            .map(|row| {
+                let health = text(&row["health"]);
+                let class = match health.as_str() {
+                    "healthy" => "good",
+                    "unchecked" => "info",
+                    "degraded" | "suspect" => "warn",
+                    _ => "bad",
+                };
+                let id = row["id"].as_i64().unwrap_or(0);
+                format!(
+                    "<tr><td class=\"wrap\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+<td><button hx-post=\"/api/ui/library/{id}/recheck\" hx-swap=\"none\">Re-check</button></td></tr>",
+                    esc(&text(&row["path"])),
+                    human_bytes(row["size"].as_u64().unwrap_or(0)),
+                    tag(class, &health),
+                    esc(&row["last_audit_at"].as_i64().map(when).unwrap_or_default()),
+                    esc(&text(&row["repair_state"])),
+                )
+            })
+            .collect();
+        let options = [
+            "healthy",
+            "degraded",
+            "unplayable",
+            "unrecoverable",
+            "suspect",
+            "unchecked",
+        ];
+        let extra = if current.is_empty() {
+            String::new()
+        } else {
+            format!("&health={}", esc(&clean_param(current, &options)))
+        };
+        format!(
+            "{}{}{}",
+            filters("library", "health", &options, current),
+            table(
+                &["Path", "Size", "Health", "Last audit", "Repair", ""],
+                rows,
+                "No titles.",
+            ),
+            pager(
+                "library",
+                request,
+                data["total"].as_u64().unwrap_or(0),
+                items.len(),
+                &extra
+            ),
+        )
+    }
+
+    async fn providers_panel(&self) -> String {
+        let status = body_json(&self.ui_status().await);
+        let provider = &status["provider"];
+        let rows: Vec<String> = provider["providers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|p| {
+                format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    esc(&text(&p["name"])),
+                    p["connections_in_use"].as_u64().unwrap_or(0),
+                    p["connections_max"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        let error = text(&provider["last_error"]);
+        let last = if error.is_empty() {
+            String::new()
+        } else {
+            format!("<div class=\"empty\">Last error: {}</div>", esc(&error))
+        };
+        format!(
+            "<div class=\"strip\"><span class=\"chip\"><b>State</b>{}</span>\
+<span class=\"chip\"><b>Servers</b>{}</span></div>{}{last}",
+            esc(&text(&provider["state"])),
+            provider["servers"].as_u64().unwrap_or(0),
+            table(
+                &["Provider", "Connections in use", "Connections max"],
+                rows,
+                "No provider connections are open yet.",
+            ),
+        )
+    }
+}
