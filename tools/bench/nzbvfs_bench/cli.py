@@ -414,7 +414,8 @@ def prepare(args: argparse.Namespace, *, commit: bool, probe: Probe = probe_ffpr
             path, flag_bps=flag_bps, mode=args.bitrate_source, probe=probe
         )
         bitrate = measured * args.bitrate_scale
-        reservation = ledger.reserve(path, size, window_bytes(args.duration, bitrate), rng, run_id)
+        window = window_bytes(args.duration, bitrate) + play.lead_bytes_for(bitrate)
+        reservation = ledger.reserve(path, size, window, rng, run_id)
         if reservation is None:
             if args.files:
                 raise ConfigError(

@@ -179,3 +179,97 @@ def test_playconfig_rejects_values_the_model_cannot_run() -> None:
         PlayConfig(bitrate_bps=1, duration_s=1, seek="jump")
     with pytest.raises(ValueError, match="chunk"):
         PlayConfig(bitrate_bps=1, duration_s=1, chunk_bytes=17 * 1024 * 1024)
+
+
+# ----- back-random: the cold rewind (WI-4444) --------------------------------------------
+
+
+def _back_random(**overrides: Any) -> PlayConfig:
+    values: dict[str, Any] = {
+        "seek": "back-random",
+        "duration_s": 100.0,
+        "back_min_s": 10.0,
+        "back_max_s": 40.0,
+        "buffer_ahead_s": 10.0,
+        "seed": 3,
+    }
+    values.update(overrides)
+    return make_config(**values)
+
+
+def test_back_random_lead_bytes_only_for_that_mode() -> None:
+    assert _back_random().lead_bytes_for(BITRATE) == 40_000
+    assert make_config(seek="back").lead_bytes_for(BITRATE) == 0
+
+
+def test_back_random_config_rejects_bad_distances() -> None:
+    with pytest.raises(ValueError, match="back_min_s"):
+        _back_random(back_min_s=50.0)
+
+
+def test_back_random_starts_after_the_lead_and_jumps_into_unread_bytes() -> None:
+    clock = VirtualClock()
+    reader = ScriptedReader(clock, size=10**9, latency=0.1)
+    player = StreamPlayer(
+        reader, "f.mkv", _back_random(), clock=clock, window=(1_000_000, 1_300_000)
+    )
+    result = player.run()
+    assert result.start_offset == 1_040_000
+    seeks = [s for s in result.seeks if s.kind == "back-random"]
+    assert 2 <= len(seeks) <= 3
+    first_read = reader.log[0][1]
+    assert first_read == 1_040_000
+    for seek in seeks:
+        # Every target is in the unread lead, chunk aligned, behind the origin.
+        assert 1_000_000 <= seek.to_offset < 1_040_000
+        assert (seek.to_offset - 1_000_000) % CHUNK == 0
+        assert seek.to_offset < seek.from_offset
+        assert seek.distance_s == pytest.approx((seek.from_offset - seek.to_offset) / BITRATE)
+        assert seek.latency_s is not None
+    # Targets are distinct: no seek re-reads a chunk an earlier jump already fetched.
+    assert len({s.to_offset for s in seeks}) == len(seeks)
+
+
+def test_back_random_never_reads_outside_the_window() -> None:
+    clock = VirtualClock()
+    reader = ScriptedReader(clock, size=10**9)
+    result = StreamPlayer(
+        reader, "f.mkv", _back_random(), clock=clock, window=(500_000, 900_000)
+    ).run()
+    assert all(off >= 500_000 and off + size <= 900_000 for _, off, size in reader.log)
+    assert result.window == (500_000, 900_000)
+
+
+def test_back_random_is_seeded() -> None:
+    def targets(seed: int) -> list[int]:
+        clock = VirtualClock()
+        reader = ScriptedReader(clock, size=10**9, latency=0.1)
+        res = StreamPlayer(
+            reader, "f", _back_random(seed=seed), clock=clock, window=(0, 400_000)
+        ).run()
+        return [s.to_offset for s in res.seeks]
+
+    assert targets(5) == targets(5)
+    assert targets(5) != targets(6)
+
+
+def test_back_random_short_window_halves_the_lead() -> None:
+    clock = VirtualClock()
+    reader = ScriptedReader(clock, size=10**9)
+    result = StreamPlayer(reader, "f", _back_random(), clock=clock, window=(0, 20_000)).run()
+    assert result.start_offset == 10_000
+    assert all(s.to_offset < 10_000 for s in result.seeks)
+
+
+def test_back_random_attributes_stalls_to_the_seek_they_follow() -> None:
+    clock = VirtualClock()
+    # Reads after the first 12 take 3 s each for one second of content: stalls follow.
+    reader = ScriptedReader(clock, size=10**9, latency=lambda i: 3.0 if i >= 12 else 0.0)
+    result = StreamPlayer(reader, "f", _back_random(), clock=clock, window=(0, 400_000)).run()
+    assert result.seeks
+    assert sum(s.underruns_after for s in result.seeks) <= len(result.underruns)
+    for seek in result.seeks:
+        assert seek.underrun_s_after >= 0
+    # Stalls before the first seek belong to no seek.
+    before = [u for u in result.underruns if u.at_s < result.seeks[0].at_s]
+    assert sum(s.underruns_after for s in result.seeks) == len(result.underruns) - len(before)
