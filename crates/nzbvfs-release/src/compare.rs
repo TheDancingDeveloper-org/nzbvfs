@@ -2,6 +2,7 @@
 //! (`GET /api/v3/parse?title=`), for the corpus mismatch report.
 
 use crate::parse::{MediaKind, ParsedRelease};
+use crate::quality::{App, table_entry};
 use serde_json::Value;
 
 fn norm(s: &str) -> String {
@@ -58,7 +59,13 @@ pub fn sonarr_radarr_diff(arr: &Value, ours: &ParsedRelease) -> Vec<String> {
         }
     }
     let qid = info.pointer("/quality/quality/id").and_then(Value::as_i64);
-    if qid.unwrap_or(0) != ours.quality.map_or(0, |q| q.id) {
+    // Radarr numbers remux differently from Sonarr.
+    let app = if is_movie { App::Radarr } else { App::Sonarr };
+    let ours_id = ours
+        .quality
+        .and_then(|q| table_entry(app, q.name))
+        .map_or(0, |q| q.id);
+    if qid.unwrap_or(0) != ours_id {
         out.push("quality".into());
     }
     let group = info
