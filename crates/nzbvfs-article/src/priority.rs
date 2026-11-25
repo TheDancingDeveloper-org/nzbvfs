@@ -433,10 +433,97 @@ impl Drop for Leader {
     }
 }
 
+/// WI-4678: hedged fetch settings. An urgent fetch that has waited longer than
+/// `multiplier` times the typical article latency gets a second fetch of the
+/// same article; the first answer wins. Hedges are limited to `cap` of all
+/// fetches by a token bucket.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HedgeConfig {
+    /// Wait threshold as a multiple of the rolling median latency; `0` off.
+    pub multiplier: f64,
+    /// Hedges per fetch, as a fraction (`0.05` is 5%).
+    pub cap: f64,
+}
+
+impl Default for HedgeConfig {
+    fn default() -> Self {
+        HedgeConfig {
+            multiplier: 2.0,
+            cap: 0.05,
+        }
+    }
+}
+
+/// Latency samples kept for the median.
+const HEDGE_SAMPLES: usize = 256;
+/// Fewest samples before hedging starts.
+const HEDGE_MIN_SAMPLES: usize = 8;
+/// Shortest wait before a hedge, so a fast source is never hedged.
+const HEDGE_FLOOR: Duration = Duration::from_millis(100);
+/// Largest burst of hedges the bucket saves up.
+const HEDGE_BURST: f64 = 8.0;
+
+#[derive(Default)]
+struct HedgeState {
+    recent: VecDeque<Duration>,
+    tokens: f64,
+}
+
+struct Hedger {
+    config: HedgeConfig,
+    state: Mutex<HedgeState>,
+}
+
+impl Hedger {
+    fn lock(&self) -> MutexGuard<'_, HedgeState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A network fetch finished: feed the median and the token bucket.
+    fn record(&self, elapsed: Duration) {
+        let mut state = self.lock();
+        state.tokens = (state.tokens + self.config.cap).min(HEDGE_BURST);
+        if elapsed < Duration::from_millis(20) {
+            return; // a cache hit, not a round trip
+        }
+        if state.recent.len() == HEDGE_SAMPLES {
+            state.recent.pop_front();
+        }
+        state.recent.push_back(elapsed);
+    }
+
+    /// How long a read waits before it hedges; `None` while off or unsampled.
+    fn threshold(&self) -> Option<Duration> {
+        if self.config.multiplier <= 0.0 || self.config.cap <= 0.0 {
+            return None;
+        }
+        let state = self.lock();
+        if state.recent.len() < HEDGE_MIN_SAMPLES {
+            return None;
+        }
+        let mut sorted: Vec<Duration> = state.recent.iter().copied().collect();
+        drop(state);
+        sorted.sort_unstable();
+        let median = sorted[sorted.len() / 2];
+        Some(median.mul_f64(self.config.multiplier).max(HEDGE_FLOOR))
+    }
+
+    fn take_token(&self) -> bool {
+        let mut state = self.lock();
+        if state.tokens >= 1.0 {
+            state.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// An [`ArticleSource`] that serves urgent requests before read-ahead.
 pub struct PriorityArticleSource<S> {
     inner: S,
     shared: Arc<Shared>,
+    hedger: Hedger,
 }
 
 impl<S> PriorityArticleSource<S> {
@@ -458,6 +545,10 @@ impl<S> PriorityArticleSource<S> {
     fn build(inner: S, slots: usize, reserve: usize) -> Self {
         PriorityArticleSource {
             inner,
+            hedger: Hedger {
+                config: HedgeConfig::default(),
+                state: Mutex::new(HedgeState::default()),
+            },
             shared: Arc::new(Shared {
                 slots: slots.max(1),
                 reserve,
@@ -470,6 +561,12 @@ impl<S> PriorityArticleSource<S> {
                 intake_dispatched: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// WI-4678: set the hedged-fetch multiplier and cap.
+    pub fn with_hedge(mut self, config: HedgeConfig) -> Self {
+        self.hedger.config = config;
+        self
     }
 
     pub fn inner(&self) -> &S {
@@ -648,14 +745,54 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
         crate::telemetry::global().queue_wait(urgent, queued_at.elapsed());
         let counter = self.counter_for(phase);
         counter.fetch_add(1, Ordering::Relaxed);
+        let started = tokio::time::Instant::now();
         let result = self.inner.fetch(id, hint).await;
+        if result.is_ok() {
+            self.hedger.record(started.elapsed());
+        }
         leader.flight.result.send_replace(Some(result.clone()));
         result
     }
 }
 
-impl<S: ArticleSource> ArticleSource for PriorityArticleSource<S> {
-    async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+impl<S: ArticleSource> PriorityArticleSource<S> {
+    /// WI-4678: an urgent fetch (a reader waits on it) that outlasts the hedge
+    /// threshold gets a second fetch straight to the client, outside the
+    /// single-flight map, and the first good answer wins. The loser is
+    /// dropped. If the hedge wins, the original's flight is dropped, so
+    /// followers of it fetch again.
+    async fn fetch_hedged(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+        let Some(threshold) = self.hedger.threshold() else {
+            return self.fetch_shared(id, hint).await;
+        };
+        let mut primary = std::pin::pin!(self.fetch_shared(id, hint));
+        tokio::select! {
+            result = &mut primary => return result,
+            () = tokio::time::sleep(threshold) => {}
+        }
+        let telemetry = crate::telemetry::global();
+        if !self.hedger.take_token() {
+            telemetry.hedge_capped();
+            return primary.await;
+        }
+        telemetry.hedge_issued();
+        let mut hedge = std::pin::pin!(self.inner.fetch(id, hint));
+        tokio::select! {
+            result = &mut primary => match result {
+                Ok(decoded) => Ok(decoded),
+                Err(_) => hedge.await.inspect(|_| telemetry.hedge_won()),
+            },
+            result = &mut hedge => match result {
+                Ok(decoded) => {
+                    telemetry.hedge_won();
+                    Ok(decoded)
+                }
+                Err(_) => primary.await,
+            },
+        }
+    }
+
+    async fn fetch_shared(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
         let class = current_class();
         loop {
             match self.join(id, class) {
@@ -674,6 +811,16 @@ impl<S: ArticleSource> ArticleSource for PriorityArticleSource<S> {
                     }
                 },
             }
+        }
+    }
+}
+
+impl<S: ArticleSource> ArticleSource for PriorityArticleSource<S> {
+    async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+        if current_class() == FetchClass::Urgent {
+            self.fetch_hedged(id, hint).await
+        } else {
+            self.fetch_shared(id, hint).await
         }
     }
 
@@ -1323,5 +1470,100 @@ mod tests {
             summary.max_wait >= ARTICLE / 4 - Duration::from_millis(1),
             "{summary:?}"
         );
+    }
+
+    /// WI-4678: a source whose first fetch of some articles takes 10 s while
+    /// everything else takes 1 s (a slow tail). A re-fetch of the same id is
+    /// fast, as it is through a proxy that picks another backend.
+    struct Tail {
+        seen: Mutex<HashMap<String, usize>>,
+        calls: AtomicUsize,
+    }
+
+    impl ArticleSource for Tail {
+        async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let name = id.as_str().to_string();
+            let attempt = {
+                let mut seen = self.seen.lock().unwrap();
+                let n = seen.entry(name.clone()).or_insert(0);
+                *n += 1;
+                *n
+            };
+            let n: usize = name
+                .split('@')
+                .next()
+                .unwrap()
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap();
+            let slow = attempt == 1 && n >= 20 && n % 20 == 5;
+            tokio::time::sleep(Duration::from_secs(if slow { 10 } else { 1 })).await;
+            Ok(Decoded {
+                begin: 0,
+                end: 1,
+                data: bytes::Bytes::from_static(b"x"),
+                crc_ok: Some(true),
+                meta: Default::default(),
+            })
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
+        }
+    }
+
+    async fn run_tail(config: HedgeConfig) -> (Duration, usize, usize) {
+        let source = PriorityArticleSource::new(
+            Tail {
+                seen: Mutex::new(HashMap::new()),
+                calls: AtomicUsize::new(0),
+            },
+            4,
+        )
+        .with_hedge(config);
+        let mut worst = Duration::ZERO;
+        for n in 0..100 {
+            let started = tokio::time::Instant::now();
+            source
+                .fetch(&id(&format!("a{n}")), SizeHint::default())
+                .await
+                .unwrap();
+            worst = worst.max(started.elapsed());
+        }
+        (worst, source.inner().calls.load(Ordering::SeqCst), 100)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hedge_cuts_the_slow_tail_within_the_cap() {
+        let (worst, calls, fetches) = run_tail(HedgeConfig::default()).await;
+        assert!(worst < Duration::from_secs(4), "worst read {worst:?}");
+        let hedges = calls - fetches;
+        assert!(hedges >= 1, "the slow tail was never hedged");
+        assert!(hedges * 100 <= fetches * 5, "{hedges} hedges of {fetches}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_hedging_the_slow_tail_stalls_the_read() {
+        let off = HedgeConfig {
+            multiplier: 0.0,
+            ..HedgeConfig::default()
+        };
+        let (worst, calls, fetches) = run_tail(off).await;
+        assert!(worst >= Duration::from_secs(10));
+        assert_eq!(calls, fetches);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_cap_refuses_hedges_beyond_the_token_bucket() {
+        let tight = HedgeConfig {
+            multiplier: 2.0,
+            cap: 0.001,
+        };
+        let (worst, calls, fetches) = run_tail(tight).await;
+        assert_eq!(calls, fetches, "no token, so no hedge");
+        assert!(worst >= Duration::from_secs(10));
     }
 }

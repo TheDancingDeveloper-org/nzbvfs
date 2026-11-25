@@ -30,7 +30,7 @@ pub use nzb_nntp::{
     DEFAULT_PIPELINE_DEPTH, DEFAULT_STAT_DEPTH, NzbNntpArticleSource, apply_direct_caps, direct_cap,
 };
 pub use nzbvfs_nzb::MessageId;
-pub use priority::{FetchClass, PriorityArticleSource, PriorityStats, TraceSummary};
+pub use priority::{FetchClass, HedgeConfig, PriorityArticleSource, PriorityStats, TraceSummary};
 pub use provider_check::{ProviderCheckError, check_provider};
 pub use repair::{
     RepairBudget, RepairCounters, RepairError, RepairMetrics, RepairSink, repair_blocks,
