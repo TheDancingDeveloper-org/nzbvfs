@@ -18,8 +18,12 @@ mod quality;
 pub use compare::sonarr_radarr_diff;
 pub use filter::{
     Accepted, Candidate, FilterConfig, FilterError, QualityFilter, Rejection, RejectionReason,
+    TableMismatch,
 };
 pub use language::{Language, LanguageRule};
 pub use parse::{MediaKind, ParseFailure, ParsedRelease, Revision, parse_release};
 pub use profile::{ProfileError, QualityDefinition, QualityProfile, parse_definitions};
-pub use quality::{Quality, Resolution, Source, quality_by_id, quality_for};
+pub use quality::{
+    App, Quality, Resolution, Source, UNVERIFIED_ID, quality_by_id, quality_by_id_for, quality_for,
+    quality_for_app, table,
+};

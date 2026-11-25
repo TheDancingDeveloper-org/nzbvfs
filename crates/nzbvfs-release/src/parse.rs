@@ -112,6 +112,10 @@ static PROPER: LazyLock<Regex> = LazyLock::new(|| re(r"\bproper\b"));
 static REPACK: LazyLock<Regex> = LazyLock::new(|| re(r"\b(repack|rerip)\b"));
 static GROUP: LazyLock<Regex> = LazyLock::new(|| re(r"-([A-Za-z0-9]+)$"));
 
+/// The latest year read as a release year. A bare number above it in a title
+/// (`Blade Runner 2049`) belongs to the title, as Radarr reads it.
+const MAX_RELEASE_YEAR: u16 = 2035;
+
 const NOT_GROUPS: &[&str] = &[
     "dl", "hd", "hdtv", "rip", "ray", "ma", "hr", "dts", "dd", "aac", "web", "x264", "x265",
 ];
@@ -250,15 +254,28 @@ pub fn parse_release(raw: &str) -> Result<ParsedRelease, ParseFailure> {
     let cut = slot_at.min(quality_at);
 
     // Year: the last one (not at the very start) before the first marker.
-    let year_hit = YEAR
-        .find_iter(&norm)
-        .filter(|m| m.start() > 0 && m.start() < cut)
+    let years = || {
+        YEAR.find_iter(&norm)
+            .filter(|m| m.start() > 0 && m.start() < cut)
+    };
+    let year_hit = years()
+        .filter(|m| {
+            m.as_str()
+                .parse::<u16>()
+                .is_ok_and(|y| y <= MAX_RELEASE_YEAR)
+        })
         .last();
+    // A too-late "year" followed by a source or resolution marker is a title
+    // number in a movie name: the release is a yearless movie, not a guess.
+    let title_number = year_hit.is_none()
+        && kind.is_none()
+        && quality_at != usize::MAX
+        && years().next().is_some();
     let year = year_hit.and_then(|m| m.as_str().parse::<u16>().ok());
     let title_end = year_hit.map_or(cut, |m| m.start()).min(cut);
 
     if kind.is_none() {
-        if year.is_some() {
+        if year.is_some() || title_number {
             kind = Some(MediaKind::Movie);
         } else if anime_group.is_some() || ABSOLUTE.is_match(&norm) {
             return Err(ParseFailure::AbsoluteNumbering);
@@ -275,7 +292,9 @@ pub fn parse_release(raw: &str) -> Result<ParsedRelease, ParseFailure> {
     let tail = &norm[title_end.min(norm.len())..];
 
     let remux = REMUX.is_match(tail);
-    let source = if UNSUPPORTED_SRC.is_match(tail) && !BLURAY.is_match(tail) {
+    // `-TS` at the end is the release group, not a telesync.
+    let src_tail = GROUP.replace(tail, "");
+    let source = if UNSUPPORTED_SRC.is_match(&src_tail) && !BLURAY.is_match(tail) {
         None
     } else if BLURAY.is_match(tail) || remux {
         Some(Source::Bluray)
