@@ -1,0 +1,60 @@
+# SEED corpus: hand-written release titles in common scene/P2P shapes, with the expected parse.
+# NOT the M0a sample (WI-4574 has not produced one yet) and NOT checked against Sonarr's /parse.
+# Replace/extend with real titles from the M0a sample; format: title<TAB>expected summary
+# summary = kind|title|year|slot|quality|codec|group|revision|languages   ('-' = none)
+Breaking.Bad.S01E01.720p.BluRay.x264-DEMAND	ep|Breaking Bad|-|S1E1|Bluray-720p|h264|DEMAND|1|-
+The.Last.of.Us.S01E03.1080p.WEB-DL.DDP5.1.H.264-NTb	ep|The Last of Us|-|S1E3|WEBDL-1080p|h264|NTb|1|-
+Severance.S02E05.2160p.ATVP.WEB-DL.DDP5.1.Atmos.HDR.H.265-FLUX	ep|Severance|-|S2E5|WEBDL-2160p|h265|FLUX|1|-
+Show.Name.S03E10.WEBRip.x264-ION10	ep|Show Name|-|S3E10|WEBRip-480p|h264|ION10|1|-
+Show.Name.S03E10.720p.WEBRip.x265-GalaxyTV	ep|Show Name|-|S3E10|WEBRip-720p|h265|GalaxyTV|1|-
+Mr.Robot.S04E13.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb	ep|Mr Robot|-|S4E13|WEBDL-1080p|h264|NTb|1|-
+Better.Call.Saul.S06E13.PROPER.1080p.WEB.H264-CAKES	ep|Better Call Saul|-|S6E13|WEBDL-1080p|h264|CAKES|2|-
+Show.Name.S01E02.REPACK.720p.HDTV.x264-KILLERS	ep|Show Name|-|S1E2|HDTV-720p|h264|KILLERS|2|-
+Show.Name.S01E02.HDTV.x264-LOL	ep|Show Name|-|S1E2|SDTV|h264|LOL|1|-
+Show.Name.S01E02.1080p.HDTV.x264-CRAVERS	ep|Show Name|-|S1E2|HDTV-1080p|h264|CRAVERS|1|-
+Show.Name.S01E02.2160p.HDTV.HEVC-GRP	ep|Show Name|-|S1E2|HDTV-2160p|h265|GRP|1|-
+Show.Name.S01E02.PDTV.XviD-FQM	ep|Show Name|-|S1E2|SDTV|xvid|FQM|1|-
+Show.Name.S01E02.DVDRip.XviD-SAiNTS	ep|Show Name|-|S1E2|DVD|xvid|SAiNTS|1|-
+Show.Name.S01E02.480p.BluRay.x264-GRP	ep|Show Name|-|S1E2|Bluray-480p|h264|GRP|1|-
+Show.Name.S01E02.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-EPSiLON	ep|Show Name|-|S1E2|Bluray-1080p Remux|h264|EPSiLON|1|-
+Show.Name.S01E02.2160p.UHD.BluRay.REMUX.HDR.HEVC.Atmos-GRP	ep|Show Name|-|S1E2|Bluray-2160p Remux|h265|GRP|1|-
+Show.Name.S01E02E03.720p.HDTV.x264-GRP	ep|Show Name|-|S1E2+3|HDTV-720p|h264|GRP|1|-
+Show.Name.S01E02-E04.1080p.WEB-DL.x264-GRP	ep|Show Name|-|S1E2+3+4|WEBDL-1080p|h264|GRP|1|-
+Show.Name.S01E02-04.1080p.WEB-DL.x264-GRP	ep|Show Name|-|S1E2+3+4|WEBDL-1080p|h264|GRP|1|-
+Show.Name.S01E01E02E03.720p.WEB-DL.x264-GRP	ep|Show Name|-|S1E1+2+3|WEBDL-720p|h264|GRP|1|-
+Show Name S10E100 1080p WEB-DL x264-GRP	ep|Show Name|-|S10E100|WEBDL-1080p|h264|GRP|1|-
+Show.Name.1x05.HDTV.XviD-GRP	ep|Show Name|-|S1E5|SDTV|xvid|GRP|1|-
+Show_Name_S02E07_720p_WEB-DL_x264-GRP	ep|Show Name|-|S2E7|WEBDL-720p|h264|GRP|1|-
+Doctor.Who.2005.S13E01.720p.HDTV.x264-GRP	ep|Doctor Who|2005|S13E1|HDTV-720p|h264|GRP|1|-
+Show.Name.S01E01.FRENCH.1080p.WEB.H264-GRP	ep|Show Name|-|S1E1|WEBDL-1080p|h264|GRP|1|French
+Show.Name.S01E01.MULTi.1080p.WEB.H264-GRP	ep|Show Name|-|S1E1|WEBDL-1080p|h264|GRP|1|Multi
+Show.Name.S01E01.GERMAN.DL.720p.WEB.x264-GRP	ep|Show Name|-|S1E1|WEBDL-720p|h264|GRP|1|German
+Show.Name.S01E01.iTALiAN.1080p.WEB.x264-GRP	ep|Show Name|-|S1E1|WEBDL-1080p|h264|GRP|1|Italian
+Show.Name.S01E01.SPANISH.720p.HDTV.x264-GRP	ep|Show Name|-|S1E1|HDTV-720p|h264|GRP|1|Spanish
+Show.Name.S01.1080p.WEB-DL.DDP5.1.H.264-GRP	season|Show Name|-|S1|WEBDL-1080p|h264|GRP|1|-
+Show.Name.Season.2.720p.BluRay.x264-GRP	season|Show Name|-|S2|Bluray-720p|h264|GRP|1|-
+Show.Name.S04.COMPLETE.2160p.WEB-DL.H265-GRP	season|Show Name|-|S4|WEBDL-2160p|h265|GRP|1|-
+The.Daily.Show.2024.01.15.Guest.Name.720p.WEB.h264-GRP	daily|The Daily Show|-|2024-01-15|WEBDL-720p|h264|GRP|1|-
+Late.Night.2023-11-02.1080p.WEB.H264-GRP	daily|Late Night|-|2023-11-02|WEBDL-1080p|h264|GRP|1|-
+Inception.2010.1080p.BluRay.x264-SPARKS	movie|Inception|2010|-|Bluray-1080p|h264|SPARKS|1|-
+Inception.2010.2160p.UHD.BluRay.REMUX.HDR.HEVC.DTS-HD.MA.5.1-GRP	movie|Inception|2010|-|Bluray-2160p Remux|h265|GRP|1|-
+Blade.Runner.2049.2017.1080p.BluRay.x264-GRP	movie|Blade Runner 2049|2017|-|Bluray-1080p|h264|GRP|1|-
+1917.2019.720p.BluRay.x264-GRP	movie|1917|2019|-|Bluray-720p|h264|GRP|1|-
+Wonder.Woman.1984.2020.1080p.WEB-DL.DD5.1.H.264-GRP	movie|Wonder Woman 1984|2020|-|WEBDL-1080p|h264|GRP|1|-
+Movie.Name.2021.PROPER.1080p.WEB-DL.x264-GRP	movie|Movie Name|2021|-|WEBDL-1080p|h264|GRP|2|-
+Movie.Name.2021.REPACK.1080p.BluRay.x265-GRP	movie|Movie Name|2021|-|Bluray-1080p|h265|GRP|2|-
+Movie.Name.2019.720p.BRRip.XviD.AC3-GRP	movie|Movie Name|2019|-|Bluray-720p|xvid|GRP|1|-
+Movie.Name.2018.DVDRip.x264-GRP	movie|Movie Name|2018|-|DVD|h264|GRP|1|-
+Movie.Name.2018.1080p.WEBRip.x264-RARBG	movie|Movie Name|2018|-|WEBRip-1080p|h264|RARBG|1|-
+Movie.Name.2022.2160p.WEB-DL.DV.HDR.H.265-GRP	movie|Movie Name|2022|-|WEBDL-2160p|h265|GRP|1|-
+Movie.Name.2017.FRENCH.1080p.BluRay.x264-GRP	movie|Movie Name|2017|-|Bluray-1080p|h264|GRP|1|French
+Movie.Name.2016.TRUEFRENCH.720p.BluRay.x264-GRP	movie|Movie Name|2016|-|Bluray-720p|h264|GRP|1|French
+Movie.Name.2015.MULTi.1080p.BluRay.x264-GRP	movie|Movie Name|2015|-|Bluray-1080p|h264|GRP|1|Multi
+Movie Name (2014) 1080p BluRay x265-GRP	movie|Movie Name|2014|-|Bluray-1080p|h265|GRP|1|-
+Movie Name (2014) [1080p] [BluRay] [YTS.MX]	movie|Movie Name|2014|-|Bluray-1080p|-|-|1|-
+Movie.Name.2013.1080p.BluRay.x264.DTS-HD.MA-GRP	movie|Movie Name|2013|-|Bluray-1080p|h264|GRP|1|-
+Movie.Name.2012.720p.WEB-DL.x264.mkv	movie|Movie Name|2012|-|WEBDL-720p|h264|-|1|-
+Spider-Man.No.Way.Home.2021.1080p.BluRay.x264-GRP	movie|Spider-Man No Way Home|2021|-|Bluray-1080p|h264|GRP|1|-
+Se7en.1995.1080p.BluRay.x264-GRP	movie|Se7en|1995|-|Bluray-1080p|h264|GRP|1|-
+Movie.Name.2011.1080p.AV1-GRP	movie|Movie Name|2011|-|-|av1|GRP|1|-
+Movie.Name.2010.1080p-GRP	movie|Movie Name|2010|-|-|-|GRP|1|-

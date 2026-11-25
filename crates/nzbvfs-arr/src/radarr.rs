@@ -91,6 +91,21 @@ impl RadarrV3 {
     }
 }
 
+impl RadarrV3 {
+    /// `GET /api/v3/qualityprofile`, raw.
+    pub fn quality_profiles(&self) -> Result<Vec<Value>, ArrError> {
+        self.inner.quality_profiles()
+    }
+    /// `GET /api/v3/qualitydefinition`, raw.
+    pub fn quality_definitions(&self) -> Result<Vec<Value>, ArrError> {
+        self.inner.quality_definitions()
+    }
+    /// `GET /api/v3/parse?title=`, raw.
+    pub fn parse_title(&self, title: &str) -> Result<Value, ArrError> {
+        self.inner.parse_title(title)
+    }
+}
+
 impl RadarrApi for RadarrV3 {
     fn list_movies(&self) -> Result<Vec<Value>, ArrError> {
         self.inner.list("/movie", "")

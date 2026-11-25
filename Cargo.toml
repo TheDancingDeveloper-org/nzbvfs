@@ -14,6 +14,7 @@ members = [
     "crates/nzbvfs-sab",
     "crates/nzbvfs-arr",
     "crates/nzbvfs-indexer",
+    "crates/nzbvfs-release",
     "crates/nzbvfs-sync",
     "crates/nzbvfs",
     "crates/nzbvfs-fixture",

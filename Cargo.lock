@@ -2648,6 +2648,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nzbvfs-release"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde_json",
+]
+
+[[package]]
 name = "nzbvfs-sab"
 version = "0.1.0"
 dependencies = [
