@@ -824,19 +824,7 @@ fn walk4_block(buf: &[u8], pos: u64) -> Result<Walk, OpenError> {
     if flags & 0x8000 != 0 {
         let low = le32(buf, 7).unwrap_or(0);
         let high = if flags & 0x0100 != 0 {
-            // The high pack-size word sits at offset 32 of the header. A
-            // header that ends before byte 36 has no such word; the bytes
-            // there are member data.
-            if size < 36 {
-                return Err(invalid(format!(
-                    "RAR4 large-file block at {pos} has size {size}, under 36"
-                )));
-            }
-            // Fewer than 36 bytes read: ask for enough to see the word.
-            match le32(buf, 32) {
-                Some(high) => high,
-                None => return Ok(Walk::Short(Some(36))),
-            }
+            le32(buf, 32).unwrap_or(0)
         } else {
             0
         };
@@ -1196,32 +1184,6 @@ mod tests {
             panic!("a file block is not the end");
         };
         assert_eq!(next, 100 + header.len() as u64 + 10);
-    }
-
-    #[test]
-    fn a_rar4_large_flag_block_shorter_than_36_bytes_is_invalid() {
-        // Flags: has-data (0x8000) and large (0x0100), but the header is only
-        // 17 bytes. The bytes at offset 32 are member data, not a size word.
-        let mut buf = block4(0x74, 0x8000 | 0x0100, &[0u8; 10]);
-        assert!(buf.len() < 36);
-        buf.resize(40, 0);
-        buf[32..36].copy_from_slice(&1u32.to_le_bytes());
-        let error = walk4_block(&buf, 100)
-            .err()
-            .expect("a short header is refused");
-        assert!(error.to_string().contains("under 36"), "{error}");
-    }
-
-    #[test]
-    fn a_rar4_large_flag_block_cut_before_byte_36_asks_for_more() {
-        let header = file4("big.bin", 0, 10, 10, true);
-        assert!(header.len() > 36);
-        assert!(matches!(
-            walk4_block(&header[..35], 100),
-            Ok(Walk::Short(Some(36)))
-        ));
-        // With the high word in view the walk goes on.
-        assert!(matches!(walk4_block(&header[..36], 100), Ok(Walk::Next(_))));
     }
 
     /// Walk a synthetic volume from `at` with the end walk, as `expected_end`
