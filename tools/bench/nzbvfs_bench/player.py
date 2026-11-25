@@ -24,8 +24,15 @@ from nzbvfs_bench.ledger import merge_intervals
 from nzbvfs_bench.reader import Reader
 from nzbvfs_bench.safety import check_chunk
 
-SEEK_KINDS = ("none", "scrub", "back")
+SEEK_KINDS = ("none", "scrub", "back", "back-random")
 BACK_SEEK_S = 30.0
+# back-random (WI-4444): a cold rewind. The stream starts `lead` bytes into its window and
+# jumps back at random distances into the unread, uncached lead. Distances are in seconds
+# of content: minutes to tens of minutes, beyond the 4 GiB cache.
+BACK_RANDOM_MIN_S = 120.0
+BACK_RANDOM_MAX_S = 1800.0
+BACK_RANDOM_SEEKS = (2, 3)
+BACK_RANDOM_WINDOW = (0.3, 0.8)
 SCRUB_SEEK_COUNTS = (2, 3)
 SCRUB_WINDOW = (0.2, 0.8)
 MAX_CONSECUTIVE_FAILURES = 5
@@ -85,6 +92,8 @@ class PlayConfig:
     resume_s: float = 2.0
     seek: str = "none"
     seed: int = 0
+    back_min_s: float = BACK_RANDOM_MIN_S
+    back_max_s: float = BACK_RANDOM_MAX_S
 
     def __post_init__(self) -> None:
         if self.bitrate_bps <= 0:
@@ -97,7 +106,16 @@ class PlayConfig:
             raise ValueError("buffer-ahead must be larger than resume")
         if self.seek not in SEEK_KINDS:
             raise ValueError(f"seek must be one of {', '.join(SEEK_KINDS)}")
+        if not 0 < self.back_min_s <= self.back_max_s:
+            raise ValueError("back-random needs 0 < back_min_s <= back_max_s")
         check_chunk(self.chunk_bytes)
+
+    def lead_bytes_for(self, bitrate_bps: float) -> int:
+        """Unread bytes reserved ahead of the start for back-random seeks, at this stream's
+        bitrate; 0 for the other modes. The ledger window grows by this much."""
+        if self.seek != "back-random":
+            return 0
+        return int(self.back_max_s * bitrate_bps)
 
 
 @dataclass(frozen=True)
@@ -113,6 +131,11 @@ class SeekEvent:
     from_offset: int
     to_offset: int
     latency_s: float | None = None
+    # Seconds of content between the jump's origin and its target (back seeks only).
+    distance_s: float | None = None
+    # Stalls that began between this seek and the next one (or the end of the run).
+    underruns_after: int = 0
+    underrun_s_after: float = 0.0
 
 
 @dataclass
@@ -201,7 +224,13 @@ class StreamPlayer:
         self._t0 = 0.0
         self._t = 0.0
         self._phase_started = 0.0
-        self._offset = base
+        # back-random: playback starts after an unread lead the seeks can jump back into.
+        self._play_start = base
+        if config.seek == "back-random":
+            lead = min(config.lead_bytes_for(self._bps), (limit - base) // 2)
+            self._play_start = base + lead // config.chunk_bytes * config.chunk_bytes
+        self._offset = self._play_start
+        self.result.start_offset = self._play_start
         self._consecutive = 0
         self._seek_plan: list[tuple[float, str]] = []
         self._pending_seek: SeekEvent | None = None
@@ -270,8 +299,18 @@ class StreamPlayer:
             result.underruns.append(
                 Underrun(at_s=self._stall_at - self._t0, duration_s=now - self._stall_at)
             )
+        self._attribute_underruns()
         if result.startup_s is None and not result.aborted and result.failure is None:
             result.failure = "startup never completed"
+
+    def _attribute_underruns(self) -> None:
+        """Charge each stall to the seek it follows, so a seek reports its own aftermath."""
+        seeks = self.result.seeks
+        for index, seek in enumerate(seeks):
+            end = seeks[index + 1].at_s if index + 1 < len(seeks) else float("inf")
+            hits = [u for u in self.result.underruns if seek.at_s <= u.at_s < end]
+            seek.underruns_after = len(hits)
+            seek.underrun_s_after = sum(u.duration_s for u in hits)
 
     # ----- playback model -----------------------------------------------------------
 
@@ -374,6 +413,11 @@ class StreamPlayer:
             return [(when, "scrub") for when in times]
         if self._cfg.seek == "back":
             return [(0.5 * duration, "back")]
+        if self._cfg.seek == "back-random":
+            count = self._rng.randint(*BACK_RANDOM_SEEKS)
+            low, high = BACK_RANDOM_WINDOW
+            times = sorted(self._rng.uniform(low, high) * duration for _ in range(count))
+            return [(when, "back-random") for when in times]
         return []
 
     def _seek(self, kind: str, elapsed: float) -> None:
@@ -384,9 +428,13 @@ class StreamPlayer:
             back = int(BACK_SEEK_S * self._bps)
             behind = max(self._base, from_offset - back) - self._base
             target = self._base + behind // chunk * chunk
+        elif kind == "back-random":
+            target = self._cold_back_target(from_offset)
         else:
             target = self._unread_offset()
         event = SeekEvent(kind=kind, at_s=elapsed, from_offset=from_offset, to_offset=target)
+        if kind == "back-random":
+            event.distance_s = (from_offset - target) / self._bps
         self.result.seeks.append(event)
         self._pending_seek = event
         self._offset = target
@@ -394,6 +442,23 @@ class StreamPlayer:
         self._played_s = 0.0
         self._phase = "startup"
         self._phase_started = self._t
+
+    def _cold_back_target(self, from_offset: int) -> int:
+        """A chunk-aligned offset 120 s to 1800 s of content behind `from_offset`, inside the
+        unread lead [base, play_start). If the lead is shorter than the drawn distance, or that
+        chunk was already read, the nearest unread chunk below is used; with none left the seek
+        falls back to the lead's first chunk. Never inside the already-read range."""
+        chunk = self._cfg.chunk_bytes
+        lead_chunks = (self._play_start - self._base) // chunk
+        if lead_chunks <= 0:
+            return self._base
+        distance = int(self._rng.uniform(self._cfg.back_min_s, self._cfg.back_max_s) * self._bps)
+        wanted = (from_offset - distance - self._base) // chunk
+        index = min(max(wanted, 0), lead_chunks - 1)
+        for candidate in [*range(index, -1, -1), *range(index + 1, lead_chunks)]:
+            if candidate not in self._read_chunks:
+                return self._base + candidate * chunk
+        return self._base
 
     def _wrap_offset(self) -> int:
         """Where a read goes once it reaches the end of its range: back to the window start
