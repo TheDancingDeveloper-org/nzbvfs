@@ -3,6 +3,8 @@
 use crate::language::{Language, LanguageRule};
 use crate::parse::{ParseFailure, ParsedRelease, parse_release};
 use crate::profile::{QualityDefinition, QualityProfile};
+use crate::quality::{App, canonical_key, quality_by_id_for, table_entry};
+use std::collections::HashMap;
 use std::fmt;
 
 /// What the caller configures. `min_quality` / `max_quality` are arr quality
@@ -13,6 +15,25 @@ pub struct FilterConfig {
     pub max_quality: Option<i64>,
     /// `None` falls back to the profile's language, then to any.
     pub languages: Option<LanguageRule>,
+    /// Which arr the profile came from. `None` detects it from the profile's
+    /// own ids and names. It only decides which built-in table the profile is
+    /// checked against for [`TableMismatch`] notes and for entries that carry
+    /// no name; matching itself uses the arr's ids and names.
+    pub app: Option<App>,
+}
+
+/// The arr's quality id or name disagrees with this crate's built-in table.
+/// The arr is trusted: the quality is matched by the name the profile carries
+/// and this note says the table is out of step. Not an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableMismatch {
+    pub app: App,
+    pub arr_id: i64,
+    pub arr_name: String,
+    /// The built-in table's name for `arr_id`, if it has one.
+    pub table_name: Option<&'static str>,
+    /// The built-in table's id for this quality, if it has a verified one.
+    pub table_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +132,9 @@ pub type Accepted = ParsedRelease;
 pub struct QualityFilter {
     profile: QualityProfile,
     definitions: Vec<QualityDefinition>,
+    /// Canonical quality name to index in `profile.qualities`.
+    by_key: HashMap<&'static str, usize>,
+    mismatches: Vec<TableMismatch>,
     min_pos: usize,
     max_pos: usize,
     languages: LanguageRule,
@@ -141,13 +165,22 @@ impl QualityFilter {
                 .map(|l: Language| LanguageRule::only(vec![l], true))
                 .unwrap_or_default()
         });
+        let app = config.app.unwrap_or_else(|| detect_app(&profile));
+        let (by_key, mismatches) = index_profile(&profile, app);
         Ok(Self {
             profile,
             definitions,
+            by_key,
+            mismatches,
             min_pos,
             max_pos,
             languages,
         })
+    }
+
+    /// Where the arr's qualities disagree with the built-in table.
+    pub fn table_mismatches(&self) -> &[TableMismatch] {
+        &self.mismatches
     }
 
     pub fn evaluate(&self, c: &Candidate<'_>) -> Result<Accepted, Rejection> {
@@ -164,11 +197,15 @@ impl QualityFilter {
         let Some(q) = parsed.quality else {
             return reject(RejectionReason::QualityUnknown);
         };
-        let name = q.name.to_string();
-        let Some(pos) = self.profile.position_of(q.id) else {
-            return reject(RejectionReason::QualityNotInProfile(name));
+        // Match on the profile's own entry for this quality, found by name
+        // (and by id where the entry has no name), not by a built-in id.
+        let Some(&idx) = self.by_key.get(q.name) else {
+            return reject(RejectionReason::QualityNotInProfile(q.name.to_string()));
         };
-        if !self.profile.is_allowed(q.id) {
+        let entry = &self.profile.qualities[idx];
+        let name = entry.name.clone();
+        let pos = entry.position;
+        if !entry.allowed {
             return reject(RejectionReason::QualityNotAllowed(name));
         }
         if pos < self.min_pos {
@@ -177,7 +214,11 @@ impl QualityFilter {
         if pos > self.max_pos {
             return reject(RejectionReason::AboveMaximumQuality(name));
         }
-        if let Some(def) = self.definitions.iter().find(|d| d.quality_id == q.id) {
+        if let Some(def) = self
+            .definitions
+            .iter()
+            .find(|d| d.quality_id == entry.quality_id)
+        {
             let limited = def.min_mb_per_min > 0.0 || def.max_mb_per_min.is_some();
             if limited {
                 let (Some(bytes), Some(mins)) = (c.size_bytes, c.runtime_minutes) else {
@@ -205,4 +246,62 @@ impl QualityFilter {
         }
         Ok(parsed)
     }
+}
+
+/// Sonarr or Radarr, by whichever built-in table the profile's `(id, name)`
+/// pairs match more of. A tie is Sonarr.
+fn detect_app(profile: &QualityProfile) -> App {
+    let hits = |app: App| {
+        profile
+            .qualities
+            .iter()
+            .filter(|p| quality_by_id_for(app, p.quality_id).is_some_and(|q| q.name == p.name))
+            .count()
+    };
+    if hits(App::Radarr) > hits(App::Sonarr) {
+        App::Radarr
+    } else {
+        App::Sonarr
+    }
+}
+
+fn index_profile(
+    profile: &QualityProfile,
+    app: App,
+) -> (HashMap<&'static str, usize>, Vec<TableMismatch>) {
+    let mut by_key = HashMap::new();
+    let mut notes = Vec::new();
+    for (i, p) in profile.qualities.iter().enumerate() {
+        // The arr's name wins. A name this crate never produces (Raw-HD,
+        // BR-DISK, CAM) matches nothing: falling back to its id would risk
+        // reading it as a different quality. An entry with no name at all is
+        // read by id, from the built-in table.
+        let key = if p.name.trim().is_empty() {
+            quality_by_id_for(app, p.quality_id).and_then(|q| canonical_key(q.name))
+        } else {
+            canonical_key(&p.name)
+        };
+        let Some(key) = key else { continue };
+        by_key.entry(key).or_insert(i);
+        if p.name.trim().is_empty() {
+            continue;
+        }
+        let by_id = quality_by_id_for(app, p.quality_id);
+        let table_id = table_entry(app, key).map(|q| q.id);
+        if by_id.map(|q| q.name) != Some(p.name.as_str()) || table_id != Some(p.quality_id) {
+            // The table has no verified id for this quality at all: not a
+            // disagreement, just a gap the name already covers.
+            if table_id == Some(crate::quality::UNVERIFIED_ID) && by_id.is_none() {
+                continue;
+            }
+            notes.push(TableMismatch {
+                app,
+                arr_id: p.quality_id,
+                arr_name: p.name.clone(),
+                table_name: by_id.map(|q| q.name),
+                table_id: table_id.filter(|id| *id != crate::quality::UNVERIFIED_ID),
+            });
+        }
+    }
+    (by_key, notes)
 }
