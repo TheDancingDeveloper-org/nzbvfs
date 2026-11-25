@@ -15,6 +15,7 @@
 //! `UNIQUE`, `directories.path` is the primary key); the API never relies on
 //! a caller having checked first.
 
+mod candidates;
 mod catalog;
 mod error;
 mod health;
@@ -28,6 +29,7 @@ mod settings;
 mod sync_state;
 mod sync_view;
 
+pub use candidates::{Candidate, CandidateKind, NewCandidate, Slot, SlotKind};
 pub use catalog::{Catalog, CheckpointOutcome, ReleaseOrigin};
 pub use error::{CatalogError, Result};
 pub use health::LibraryRow;
@@ -35,5 +37,6 @@ pub use migrate::SCHEMA_VERSION;
 pub use model::{DirEntry, EntryKind, Member, NewMember, RebindConflict, Stat, State};
 pub use redact::redact_secrets;
 pub use repair_jobs::{RepairJob, RepairJobState};
+pub use settings::CANDIDATES_ENABLED_KEY;
 pub use sync_state::{SwapRecord, SwapState};
 pub use sync_view::{EpisodeOwner, SyncSnapshot};

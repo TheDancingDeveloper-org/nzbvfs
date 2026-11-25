@@ -13,7 +13,7 @@ use crate::migrate;
 use crate::model::{DirEntry, EntryKind, Member, NewMember, RebindConflict, Stat, State};
 use crate::path::{ancestors, like_subtree, name, normalize, parent, within};
 
-const MEMBER_COLUMNS: &str = "id, path, nzb_blob, member_index, size, mtime, layout_json, \
+pub(crate) const MEMBER_COLUMNS: &str = "id, path, nzb_blob, member_index, size, mtime, layout_json, \
                               state, sab_nzo_id, category, error, release_name, storage_dir";
 
 /// Where a release came from: the SAB job, its NZB bytes and its category.
@@ -896,7 +896,7 @@ impl Catalog {
     }
 }
 
-type RawMember = (
+pub(crate) type RawMember = (
     i64,
     String,
     Vec<u8>,
@@ -912,7 +912,7 @@ type RawMember = (
     Option<String>,
 );
 
-fn raw_member(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMember> {
+pub(crate) fn raw_member(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMember> {
     Ok((
         row.get(0)?,
         row.get(1)?,
@@ -930,7 +930,7 @@ fn raw_member(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMember> {
     ))
 }
 
-fn build_member(raw: RawMember) -> Result<Member> {
+pub(crate) fn build_member(raw: RawMember) -> Result<Member> {
     let (
         id,
         path,
