@@ -2629,6 +2629,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nzbvfs-indexer"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "nzbvfs-nzb"
 version = "0.1.0"
 dependencies = [
