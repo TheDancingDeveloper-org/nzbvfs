@@ -1,0 +1,1520 @@
+[
+  {
+    "title": "Breaking Bad",
+    "alternateTitles": [],
+    "sortTitle": "breaking bad",
+    "status": "ended",
+    "ended": true,
+    "overview": "When Walter White, a chemistry teacher, is diagnosed with Stage III cancer and given a prognosis of two years left to live, he chooses to enter a dangerous world of drugs and crime with the intent to secure his family's financial security.",
+    "network": "AMC",
+    "airTime": "21:00",
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/1/banner.jpg?h=11d8491574928723a7cb",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/graphical/81189-g21.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/1/poster.jpg?h=654177c109680f7222c3",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/posters/81189-10.jpg"
+      },
+      {
+        "coverType": "fanart",
+        "url": "/MediaCover/1/fanart.jpg?h=fedaca230f901f9e7472",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/fanart/original/81189-21.jpg"
+      },
+      {
+        "coverType": "clearlogo",
+        "url": "/MediaCover/1/clearlogo.png?h=3887baaeb0c812aec8ab",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/81189/clearlogo/611b4df33bac5.png"
+      }
+    ],
+    "language": {
+      "id": 1,
+      "name": "English"
+    },
+    "originalLanguage": {
+      "id": 1,
+      "name": "English"
+    },
+    "seasonType": "official",
+    "seasons": [
+      {
+        "seasonNumber": 0,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 18,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 1,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 3,
+          "episodeCount": 3,
+          "totalEpisodeCount": 7,
+          "sizeOnDisk": 196608,
+          "releaseGroups": [],
+          "percentOfEpisodes": 100
+        }
+      },
+      {
+        "seasonNumber": 2,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 3,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 4,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 5,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 16,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      }
+    ],
+    "seasonTypes": [
+      {
+        "name": "Aired Order",
+        "type": "official",
+        "seasonNumbers": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "episodeCount": 62
+      },
+      {
+        "name": "DVD Order",
+        "type": "dvd",
+        "seasonNumbers": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "episodeCount": 62
+      }
+    ],
+    "translations": [
+      {
+        "language": {
+          "id": 25,
+          "name": "Czech"
+        },
+        "title": "Perníkový táta",
+        "overview": "Walter White žije spořádaný rodinný život. Všechno se změní, když se tento středoškolský učitel chemie dozví, že je smrtelně nemocný a zbývá mu jen kousek života...\r\n\r\nSeriál o středoškolském profesorovi, který tváří v tvář smrti sejde na šikmou plochu a začne vyrábět drogy, aby zabezpečil rodinu, pochází z dílny televize Sony Pictures. Stal se jedním z nejúspěšnějších seriálů poslední doby a skvěle ho hodnotí také kritika. Jeho atmosféra a žánrové spojení thrilleru, rodinného dramatu a černé komedie může některým divákům připomenout filmy Quentina Tarantina nebo bratří Coenů."
+      },
+      {
+        "language": {
+          "id": 6,
+          "name": "Danish"
+        },
+        "title": "Breaking Bad",
+        "overview": "Efter at være blevet diagnosticeret med kræft og givet blot to år tilbage at leve i forsøger kemilæreren Walter at sikre sin families fremtidige økonomiske situation ved at slå sig sammen med en tidligere studerende, Jesse (Aaron Paul), for at producere og sælge det ulovlige stof amfetamin. Mens Walter langsomt bygger sit imperium op, begynder hans kone at undre sig over hans uregelmæssige adfærd, og politiet sætter jagten ind på kvarterets nye bagmand."
+      },
+      {
+        "language": {
+          "id": 4,
+          "name": "German"
+        },
+        "title": "Breaking Bad",
+        "overview": "Walter White ist ein schlafwandelnd durchs Leben gehender Highschool Chemielehrer. An seinem 50sten Geburtstag wird bei ihm Krebs im Endstadium diagnostiziert. Um die finanzielle Zukunft für seine schwangere Frau und seinen behinderten Sohn zu sichern, und weil er an der Schwelle des Todes nichts mehr zu verlieren hat, beschließt er seine Fähigkeiten als Chemiker gewinnbringend einzusetzen. Gemeinsam mit seinem ehemaligen Schüler Jesse Pinkman beginnt er Methamphetamin zu kochen."
+      },
+      {
+        "language": {
+          "id": 20,
+          "name": "Greek"
+        },
+        "title": "Breaking Bad",
+        "overview": "Ένας καθηγητής χημείας γυμνασίου , ο οποίος πάσχει απο βαριάς μορφής καρκίνο, αποφασίζει να εξασφαλίσει οικονομικά την οικογένειά του παρασκευάζοντας ναρκωτικά. Ο πρωταγωνιστής είναι ο Bryan Cranston που σε συνέντευξή του δήλωσε πως η φράση “breaking bad” σημαίνει όταν κάποιος αποφασίζει να παρεκκλίνει απο τον ίσιο/σωστό δρόμο και να ακολουθήσει τον σκοτεινό. Η σειρά γυρίστηκε κοντά στο Albuquerque, στο Νέο Μεξικό των Η.Π.Α."
+      },
+      {
+        "language": {
+          "id": 1,
+          "name": "English"
+        },
+        "title": "Breaking Bad",
+        "overview": "When Walter White, a chemistry teacher, is diagnosed with Stage III cancer and given a prognosis of two years left to live, he chooses to enter a dangerous world of drugs and crime with the intent to secure his family's financial security."
+      },
+      {
+        "language": {
+          "id": 16,
+          "name": "Finnish"
+        },
+        "title": "Breaking Bad",
+        "overview": "Parhaan miespuolisen draamanäyttelijän Emmyn voittanut Bryan Cranston esittää Walter Whitea, taitavaa kemistiä, joka on päätynyt kohtalon oikuista opettajaksi ja osa-aikaiseksi autopesulatyöntekijäksi. Kaikki muuttuu, kun Walter kuulee sairastavansa parantumatonta syöpää. Hän miettii keinoja turvata perheensä toimeentulo jatkossakin ja keksii yllättävän ratkaisun: huumekaupan. Walter ottaa kemistintaitonsa käyttöön ja lähtee rikoksen poluille johtoajatuksenaan, ettei hänellä ole mitään hävittävää. Vaarallisiin huumekuvioihin sekaantuminen ei kuitenkaan tee kiltistä Walterista hirviötä, päinvastoin."
+      },
+      {
+        "language": {
+          "id": 2,
+          "name": "French"
+        },
+        "title": "Breaking Bad",
+        "overview": "La vie de Walter White, professeur de chimie dans un lycée, est bouleversée lorsqu'il apprend qu'il est atteint d'un cancer en phase terminale. Une nouvelle qui le sort de la torpeur de son quotidien et l'amène à prendre des mesures radicales pour anticiper l'avenir de sa famille."
+      },
+      {
+        "language": {
+          "id": 23,
+          "name": "Hebrew"
+        },
+        "title": "שובר שורות",
+        "overview": "סדרת דרמה המתמקדת בוולטר וויט (בריאן קראנסטון - מלקולם באמצע), מורה לכימיה בתיכון\r\nשסובל ממקרה חמור של משבר אמצע החיים, בנוסף הוא מתבשר שהינו גוסס ממחלה קשה.\r\nעל מנת לממן את הטיפולים היקרים ולדאוג לעתיד משפחתו הוא חובר לתלמיד לשעבר\r\nוהופך ליצרן וסוחר במתאמפטמין (קריסטל מת')."
+      },
+      {
+        "language": {
+          "id": 22,
+          "name": "Hungarian"
+        },
+        "title": "Totál szívás",
+        "overview": "Walter (Bryan Cranstom), a kémiatanár az 50. születésnapján tudja meg, hogy végső stádiumú tüdőrákban szenved és alig egy éve van hátra. Szereti a várandós feleségét és gondozásra szoruló tinédzser fiát, ezért úgy dönt, hátralevő idejében a lehető legtöbb pénzt gyűjti össze. Erre azonban csak a törvény másik oldalán van lehetősége, ezért szövetkezik egykori, drogdíler diákjával és belefognak a metamfetamin gyártásába. Hamar kiderül, hogy Walterrel ellentétben Jesse egy pancser, és már az első üzletkötésnél összehoz másfél hullát. Walter elindul a lejtőn, ahol nincs megállás."
+      },
+      {
+        "language": {
+          "id": 5,
+          "name": "Italian"
+        },
+        "title": "Breaking Bad",
+        "overview": "Un insegnante di chimica con un cancro allo stadio terminale comincia a produrre e spacciare metanfetamina con un suo ex studente per assicurare un futuro alla famiglia."
+      },
+      {
+        "language": {
+          "id": 21,
+          "name": "Korean"
+        },
+        "title": "브레이킹 배드"
+      },
+      {
+        "language": {
+          "id": 7,
+          "name": "Dutch"
+        },
+        "title": "Breaking Bad",
+        "overview": "Chemieleraar Walter White heeft een hectische privéleven. Alles verandert wanneer er vastgesteld wordt dat Walter longkanker heeft. Met nog maar een paar jaar te leven krijgt hij hulp van één van zijn chemiestudenten om methamfetamines te maken en te verkopen. Niets zal Walter nog stoppen om ervoor te zorgen dat zijn gezin het goed heeft als hij er niet meer is."
+      },
+      {
+        "language": {
+          "id": 12,
+          "name": "Polish"
+        },
+        "title": "Breaking Bad",
+        "overview": "Głównym bohaterem \"Breaking Bad\" jest Walter White (Bryan Cranston), nauczyciel chemii mieszkający w Nowym Meksyku wraz z żoną (Anna Gunn) oraz nastoletnim synem (RJ Mitte) cierpiącym na porażenie mózgowe. Kiedy u Waltera zostaje zdiagnozowany rak w trzecim stadium, lekarze rokują, że pozostały mu dwa lata życia. Dzięki tym prognozom Walter wyzbywa się wszelkich lęków i pragnąc zabezpieczyć swoją rodzinę finansowo decyduje się wkroczyć do niebezpiecznego świata narkotyków i zbrodni. Serial ukazuje jak śmiertelna diagnoza jaką postawiono White'owi, zwyczajnemu mężczyźnie z typowymi, codziennymi problemami zmienia go z łagodnego domatora w trzon narkotykowej branży."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Breaking Bad: Ruptura Total",
+        "overview": "Um professor do secundário com cancro do pulmão terminal junta-se a um ex-aluno para fabricar e vender metanfetaminas como forma de garantir o futuro da sua família."
+      },
+      {
+        "language": {
+          "id": 11,
+          "name": "Russian"
+        },
+        "title": "Во все тяжкие",
+        "overview": "Знакомьтесь, Уолтер Уайт, преподаватель химии в университе. У него есть жена и сын-инвалид, жена ждет ещё одного ребенка. Уолт уже не молод и в этом возрасте часто бывают кризисы, тем более нужно кормить семью, а на зарплату преподавателя не разгуляешься, поэтому он вынужден подрабатывать на автомойке, где его же студенты над ним насмехаются. После того, как Уолту ставят диагноз - неоперабельный рак лёгких, вместе со своим бывшим учеником он решает открыть подпольную лабораторию по приготовлению наркотиков. Ему больше нечего терять, да и свояк постоянно говорит, что метамфетамин приносит огромные деньги. Кто ещё может приготовить чистейший метамфетамин, как не учитель химии?"
+      },
+      {
+        "language": {
+          "id": 3,
+          "name": "Spanish"
+        },
+        "title": "Breaking Bad",
+        "overview": "Tras cumplir 50 años, Walter White (Bryan Cranston), un profesor de química de un instituto de Albuquerque, Nuevo México, se entera de que tiene un cáncer de pulmón incurable. Casado con Skyler (Anna Gunn) y con un hijo discapacitado (RJ Mitte), la brutal noticia lo impulsa a dar un drástico cambio a su vida: decide, con la ayuda de un antiguo alumno (Aaron Paul), fabricar anfetaminas y ponerlas a la venta. Lo que pretende es liberar a su familia de problemas económicos cuando se produzca el fatal desenlace."
+      },
+      {
+        "language": {
+          "id": 14,
+          "name": "Swedish"
+        },
+        "title": "Breaking Bad",
+        "overview": "Walter White, en alldaglig high school-kemilärare i 50-årsåldern som även extraknäcker på en biltvätt  lever ett stillsamt liv, i ett oengagerat äktenskap med sin gravida, TV-shoppande fru Skyler  och deras tonårige son Walter Jr., som lider av en lätt CP-skada När Walt Senior blir diagnostiserad med lungcancer, bestämmer han sig för att slå sig in på den brottsliga banan, för att kunna få ihop ett kapital att lämna efter sig vid sin kommande död. Han sätter upp ett \"meth lab\" och kokar metamfetamin tillsammans med sin tidigare elev, Jesse Pinkman."
+      },
+      {
+        "language": {
+          "id": 17,
+          "name": "Turkish"
+        },
+        "title": "Breaking Bad",
+        "overview": "Walter, eşi ve engelli oğlu Jr. ile New Mexico'da tüm hayatını kurallara göre yaşayan kendi halinde bir kimya öğretmeniyken, ölümcül safhada akciğer kanseri olduğunu öğrenir. Yaşamak için iki senesi kalmıştır. Bu haberle sarsılan White, hayatının denklemini değiştirir. Tüm günlük endişelerden ve toplumun dayattığı sınırlamalardan sıyrılarak yeni bir adama dönüşür... Kimya bilgilerini farklı bir neden için, uyuşturucu üretip satmak için kullanan bir adam. Amacı ölümünden sonra ailesinin geçinebilmesini sağlayacak parayı kazanmaktır. Ancak işler kontrolden çıkar."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "绝命毒师",
+        "overview": "《絕命毒師》（英語：Breaking Bad）是一部美國電視連續劇，由文斯·吉利根（Vince Gilligan）創作和製作[1]。本劇由美國及加拿大地區的有線電視頻道AMC原創和播映。最初首播於2008年1月20日，檔期處於夏季劇時段，至2013年9月29日播出大結局（第五季第16集），共播出五季62集。第五季，亦是本劇的最後一季，共16集，於2012年前半年開始製作[2]，分二為上下半季播放，下半季首播日期為2013年8月11日。\r\n絕命毒師的主要拍攝點為美國新墨西哥州阿布奎基（Albuquerque, New Mexico），講述高中化學教師瓦特·懷特（Walter White）的犯罪故事。他患上了末期肺癌，加上事業不如意，在化學的天份才能無法發揮之下而人生陷入低谷，絕望的他協同曾受教於他的傑西·平克曼（Jesse Pinkman）製作及販賣冰毒，希望在他死後留下金錢解決他家庭面對的迫切財務危機。\r\n該劇贏得黃金時段艾美獎十個獎項，包括主演布萊恩·科蘭斯頓（沃爾特·懷特）蟬聯三次最佳男主演，兩次最佳配角——亞倫·保爾（傑西·平克曼）最佳女配角，安娜·岡（斯凱勒）。 2013年9月，在歷經兩度提名卻鎩羽而歸後，《絕命毒師》終於贏得第65屆艾美獎最佳劇集獎項。"
+      },
+      {
+        "language": {
+          "id": 42,
+          "name": "Estonian"
+        },
+        "title": "Halvale teele"
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Breaking Bad",
+        "overview": "O drama \"Breaking Bad\" narra a história de Walter White (Bryan Cranston), um humilde professor de química que vê sua vida se transformar quando descobre ser portador de um câncer terminal. Com um passado brilhante como pesquisador, Walter amarga agora uma terrível situação financeira trabalhando como professor em uma escola de ensino médio. Com seu modesto salário sustenta a esposa Skyler (Anna Gunn) e seu filho Walter Jr. (RJ Mitte), que sofre de paralisia cerebral. Walter fica desesperado ao perceber que sua família irá passar necessidades após sua morte e decide que fará qualquer coisa para que eles não sofram com a falta de dinheiro. Impulsionado pelo medo e por desejo de oferecer dignidade à Skyler e Jr. ele começa a usar suas habilidades em química a favor do crime, montando um laboratório de drogas para financiar seus anseios. Com uma trama intensa e emocionante a série mostra que nesse enredo não existem vilões nem mocinhos."
+      },
+      {
+        "language": {
+          "id": 39,
+          "name": "Croatian"
+        },
+        "title": "Na putu prema dolje",
+        "overview": "Kad Walter White, učitelj kemije, sazna da ima rak u 3. stadiju i da mu je preostalo dvije godine života, on odluči ući u opasan svijet droge i kriminala s namjerom da osigura financijsku sigurnost svoje obitelji."
+      },
+      {
+        "language": {
+          "id": 24,
+          "name": "Lithuanian"
+        },
+        "title": "Breaking Bad",
+        "overview": "Chemijos mokytojui Walteriui White'ui diagnozavus III stadijos vėžį ir prognozavus, kad liko gyventi dveji metai, jis nusprendžia 5sivelti į pavojingą narkotikų ir nusikaltimų pasaulį, siekdamas užtikrinti savo šeimos finansinį saugumą."
+      },
+      {
+        "language": {
+          "id": 26,
+          "name": "Arabic"
+        },
+        "title": "اختلال ضال",
+        "overview": "مُدرس كيمياء يُشَخَّص بسرطان الرئة يلجأ لصنع وبيع المخدرات ليؤمِّن مستقبل عائلته."
+      },
+      {
+        "language": {
+          "id": 40,
+          "name": "Serbian"
+        },
+        "title": "Чиста хемија",
+        "overview": "Радња је смештена у Албукеркију, у Новом Мексику, САД. Главни лик, Волтер Вајт, је професор хемије у средњој школи, који се окреће другој страни закона да би прехранио трудну жену и сина са церебралном парализом, након што му је постављена дијагноза рака плућа у поодмаклој фази. Заједно са бившим учеником Џесијем Пинкменом почео је да производи и продаје метамфетамин, да би финансијски обезбедио породицу пре него што умре."
+      },
+      {
+        "language": {
+          "id": 30,
+          "name": "Ukrainian"
+        },
+        "title": "Пуститися берега",
+        "overview": "Шкільний учитель хімії Волтер Вайт дізнається, що хворий на рак легенів. З огляду на складний фінансовий стан справ сім'ї, а також перспективи, Волтер вирішує зайнятися виготовленням метамфетаміну. Для цього він залучає свого колишнього учня Джессі Пінкмана, колись виключеного зі школи за активного сприяння Вайта. Пінкман сам займався «варінням мету», але напередодні, в ході рейду УБН, він позбувся напарника і лабораторії."
+      },
+      {
+        "language": {
+          "id": 35,
+          "name": "Romanian"
+        },
+        "title": "Breaking Bad",
+        "overview": "Walter White, un profesor de chimie, este diagnosticat cu cancer în stadiul III și, după ce i se spune că mai are aproximativ doi ani de trăit, alege să intre într-o lume periculoasă a drogurilor și criminalității, cu intenția de a asigura stabilitatea financiară a familiei sale."
+      }
+    ],
+    "year": 2008,
+    "path": "/config/tv/Breaking Bad",
+    "qualityProfileId": 1,
+    "seasonFolder": false,
+    "monitored": false,
+    "monitorNewItems": "all",
+    "useSceneNumbering": false,
+    "runtime": 48,
+    "tvdbId": 81189,
+    "tvRageId": 18164,
+    "tvMazeId": 169,
+    "tmdbId": 1396,
+    "firstAired": "2008-01-20T00:00:00Z",
+    "lastAired": "2013-09-29T00:00:00Z",
+    "seriesType": "standard",
+    "cleanTitle": "breakingbad",
+    "originalTitle": "Breaking Bad",
+    "cleanOriginalTitle": "breakingbad",
+    "imdbId": "tt0903747",
+    "titleSlug": "breaking-bad",
+    "rootFolderPath": "/config/tv",
+    "certification": "TV-MA",
+    "genres": [
+      "Crime",
+      "Drama",
+      "Thriller",
+      "Western"
+    ],
+    "tags": [],
+    "added": "2026-11-25T00:59:05Z",
+    "ratings": {
+      "votes": 2708403,
+      "value": 9.5
+    },
+    "statistics": {
+      "seasonCount": 5,
+      "episodeFileCount": 3,
+      "episodeCount": 3,
+      "totalEpisodeCount": 80,
+      "sizeOnDisk": 196608,
+      "releaseGroups": [],
+      "percentOfEpisodes": 100
+    },
+    "languageProfileId": 1,
+    "id": 1
+  },
+  {
+    "title": "The Expanse",
+    "alternateTitles": [],
+    "sortTitle": "expanse",
+    "status": "ended",
+    "ended": true,
+    "overview": "Two hundred years in the future, in a fully colonized solar system, police detective Josephus Miller is given the assignment to find a missing young woman, Julie Mao. Joining his task is James Holden, former first officer of an ice freighter who is involved in an incident caused by the tense relationship between Earth, Mars and the Belt. Far from their struggles in space, United Nations executive Chrisjen Avasarala works to prevent war between Earth and Mars. Soon the three find out that the missing woman is connected to a vast conspiracy that threatens all humanity.",
+    "network": "Prime Video",
+    "airTime": "00:00",
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/2/banner.jpg?h=67ff40e16afd59d421ef",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/graphical/280619-g6.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/2/poster.jpg?h=faa9a4accbaec077152f",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/280619/posters/61acea8cc0aab.jpg"
+      },
+      {
+        "coverType": "fanart",
+        "url": "/MediaCover/2/fanart.jpg?h=6d6745fbc95a12b4ec2e",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/fanart/original/280619-12.jpg"
+      },
+      {
+        "coverType": "clearlogo",
+        "url": "/MediaCover/2/clearlogo.png?h=b394f7622c81b40c3581",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/280619/clearlogo/697e889c6dfc1.png"
+      }
+    ],
+    "language": {
+      "id": 1,
+      "name": "English"
+    },
+    "originalLanguage": {
+      "id": 1,
+      "name": "English"
+    },
+    "seasonType": "official",
+    "seasons": [
+      {
+        "seasonNumber": 0,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 57,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 1,
+        "monitored": false,
+        "title": "Leviathan Wakes",
+        "statistics": {
+          "episodeFileCount": 2,
+          "episodeCount": 2,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 131072,
+          "releaseGroups": [],
+          "percentOfEpisodes": 100
+        }
+      },
+      {
+        "seasonNumber": 2,
+        "monitored": false,
+        "title": "Caliban's War",
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 3,
+        "monitored": false,
+        "title": "Abaddon's Gate",
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 4,
+        "monitored": false,
+        "title": "Cibola Burn",
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 5,
+        "monitored": false,
+        "title": "Nemesis Games",
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 6,
+        "monitored": false,
+        "title": "Babylon's Ashes",
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 6,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      }
+    ],
+    "seasonTypes": [
+      {
+        "name": "Aired Order",
+        "type": "official",
+        "seasonNumbers": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ],
+        "episodeCount": 62
+      },
+      {
+        "name": "DVD Order",
+        "type": "dvd",
+        "seasonNumbers": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "episodeCount": 56
+      }
+    ],
+    "translations": [
+      {
+        "language": {
+          "id": 25,
+          "name": "Czech"
+        },
+        "title": "Expanze",
+        "overview": "Děj se odehrává ve dvě stě let vzdálené budoucnosti a zabývá se případem pohřešované mladé ženy. Její zmizení je ale pouhý začátek a brzy začíná být jasné, že se do hry mezi planetu Zemi, Mars a kolonii u pásu astreoidů zamotala další strana, která se snaží vyprovokovat válku. Kdo by ale mohl mít zájem na něčem tak strašném? Začíná závod s časem a je otázka, zda bude nejrozsáhlejší konspirace v lidských dějinách odhalena včas..."
+      },
+      {
+        "language": {
+          "id": 4,
+          "name": "German"
+        },
+        "title": "The Expanse",
+        "overview": "200 Jahre in der Zukunft ist die Menschheit weit in den Weltraum vorgedrungen, doch friedlicher ist sie dadurch nicht geworden. Politische Spannungen belasten das Verhältnis zwischen Erde, Mars und den Kolonien in den Asteroidengürteln. Detective Josephus Miller, ein Sohn einer solchen Kolonie, wird zusammen mit dem bärbeißigen Frachterpiloten James Holden in eine riesige Verschwörung hineingezogen, als er den Auftrag erhält, die mysteriöse Juliette Andromeda Mao zu finden."
+      },
+      {
+        "language": {
+          "id": 20,
+          "name": "Greek"
+        },
+        "title": "The Expanse",
+        "overview": "Στον 23ο αιώνα σε ένα μέλλον όπου η ανθρωπότητα έχει αποικίσει ολόκληρο το Ηλιακό Σύστημα, ο Μίλερ, ένας ντετέκτιβ από τον αστεροειδή Μπελτ, και ο ιπτάμενος αξιωματικός Τζιμ Χολντεν με το πλήρωμά του, βρίσκονται να ξετυλίγουν μια συνωμοσία που απειλεί την ειρήνη σε όλο το σύστημα καθώς και την επιβίωση ολόκληρης της ανθρωπότητας."
+      },
+      {
+        "language": {
+          "id": 1,
+          "name": "English"
+        },
+        "title": "The Expanse",
+        "overview": "Two hundred years in the future, in a fully colonized solar system, police detective Josephus Miller is given the assignment to find a missing young woman, Julie Mao. Joining his task is James Holden, former first officer of an ice freighter who is involved in an incident caused by the tense relationship between Earth, Mars and the Belt. Far from their struggles in space, United Nations executive Chrisjen Avasarala works to prevent war between Earth and Mars. Soon the three find out that the missing woman is connected to a vast conspiracy that threatens all humanity."
+      },
+      {
+        "language": {
+          "id": 16,
+          "name": "Finnish"
+        },
+        "title": "The Expanse",
+        "overview": "Sarja sijoittuu kahden vuosisadan päähän tulevaisuuteen, jossa aurinkokuntaa on laajalti asutettu. Maa on menettämässä siirtokuntiensa johtajuuden ja itsenäistynyt  Mars-planeetta, jota maankaltaistetaan, ottaa isompaa roolia raaka-aine markkinoilla. Asteroidivyöhyke on raaka-ainetuottajan asemassa ja sen asuinolot synnyttävät painetta muuttaa ihmisiä paremmin avaruuteen sopiviksi. Pienkappaleille ja avaruusaluksille jakautuneilla vyöhykeläisillä ei ole omaa hallintoa ja osa heistä on järjestäytynyt siirtokuntien itsenäisyyttä ajavaan OPA-järjestöön. Jotkut sen jäsenet harjoittavat kapinallista ja terroristista toimintaa Maan ja Marsin hallintoa vastaan.\r\nAsteroidivyöhykkeen rikosetsivä Miller etsii rikkaasta taustasta tulleen poliittisen aktivistin Julie Maon katoamista. Mao on alkuperältään Maasta ja siten mahdollisesti joutunut OPA:n kidnappaamaksi. Samaan aikaan Saturnuksen läheisessä asteroidivyöhykkeessä James Holden ja Canterburyn jäärahtialuksen miehistö ovat matkalla Ceres Stationiin tutkimaan hätäkutsua, joka tuli tuntemattomasta hylätystä aluksesta, Scopulista. Maassa YK:n politiikko Chrisjen Avasarala pyrkii estämään täysimittaisen sodan puhkeamisen Maan ja Marsin välille.\r\nMaan, Marsin ja asteroidivyöhykkeen välisten poliittisten jännitteiden keskellä Millerin, Avasaralan ja  Holdenin, sekä Canterburyn miehistön kohtalot punoutuvat toisiinsa  paljastaen kaikkien aikojen suurimman salaliiton ja uuden tuntemattoman uhan koko ihmiskunnalle."
+      },
+      {
+        "language": {
+          "id": 2,
+          "name": "French"
+        },
+        "title": "The Expanse",
+        "overview": "Au 23e siècle, les hommes ont colonisé le système solaire. Les Nations-Unies contrôlent la Terre. Mars est devenue une puissance militaire indépendante et les autres planètes dépendent des ressources de la ceinture d'astéroïdes, où les conditions de vie sont pénibles et les habitants contraints de travailler durement. Au fil des ans, les tensions entre la Terre, Mars et la Ceinture ont pris une telle ampleur qu'une simple étincelle pourrait déclencher une guerre.\r\n\r\nDans ce contexte tendu, la disparition d'une jeune femme pousse un détective endurci et le capitaine d'un vaisseau à traverser le système solaire pour révéler la plus grande conspiration de l'Histoire de l'humanité."
+      },
+      {
+        "language": {
+          "id": 23,
+          "name": "Hebrew"
+        },
+        "title": "הרקיע",
+        "overview": "מאתיים שנה בעתיד מערכת השמש מיושבת במלואה, על בלש המשטרה יוספוס מילר מוטלת המשימה למצוא נעדרת צעירה, ג'ולי מאו. מצטרף אליו ג'יימס הולדן, קצין קרח לשעבר שהיה מעורב בתקרית היצרה מתיחות בין כדור הארץ, מאדים וחגורת האסטרואידים.     הרחק מהם, במטה האומות המאוחדות מנסה כריסג'ן אבסארלה למנוע מלחמה בין כדור הארץ למאדים. בקרוב יגלו השלושה כי האישה החסרה מעורבת בקונספירציה המאיימת על האנושות כולה."
+      },
+      {
+        "language": {
+          "id": 22,
+          "name": "Hungarian"
+        },
+        "title": "A Térség",
+        "overview": "A távoli jövőben az emberiség belakta a naprendszert, és több frakcióra tagozódott. A Föld és a Hold szövetsége mellett a Mars Elnöki Köztársaság, valamint a belső bolygókat kiszolgáló Öv (aszteroidaöv) kisbolygóinak laza szövetsége (Ceres, Eros, Pallas, stb.) feszül egymásnak, miután  ismeretlen származású lopakodó űrhajók megsemmisítik a Canterbury  nevű jégbányász hajót. James Holden és néhány társa a Canterburyről azonban túlélik a támadást, majd nyakig belekeverednek egy igen szövevényes bolygóközi intrikába. Így jár Miller nyomozó is a Ceresről, aki egy különmegbízás keretében egy fiatal lány után kezd el nyomozni, aki történetesen azon a hajóroncson utazhatott, amelynek hamis segélyhívása a Canterburyt letérítette a pályájáról, és csapdába csalta."
+      },
+      {
+        "language": {
+          "id": 5,
+          "name": "Italian"
+        },
+        "title": "The Expanse",
+        "overview": "La scomparsa di Julie Mao, una ragazza ricca divenuta attivista politica, fa intrecciare le vite del detective Joe Miller (Thomas Jane), del capitano James Holden (Steven Strait) e della politica dell'ONU Chrisjen Avasarala (Shohreh Aghdashloo). In mezzo alle crescenti tensioni fra la Terra, Marte e la Fascia di asteroidi, scoprono il più grande complotto della storia."
+      },
+      {
+        "language": {
+          "id": 21,
+          "name": "Korean"
+        },
+        "title": "익스팬스",
+        "overview": "《익스팬스》(영어: The Expanse)는 미국 Syfy에서 방영하고 있는 SF 드라마이다. 작가 James S. A. Corey가 쓴 소설을 기초로 제작하고 있다.\r\n\r\n현재로부터 200년 뒤, 23세기 미래. 인류는 태양계를 완전히 식민지화 했다. 하지만 항성간 이동기술은 개발 되지 않은 시기이다. 그 와중에 지구와 화성, 그리고 소행성대가 서로 반목을 하고 있고, 그 와중에 주인공들이 거대한 음모를 밝혀 내는 이야기다. 지구와 달의 정부는 UN이고 화성은 화성 연합의회 공화국으로 독립세력이고 나머지는 UN의 영향권과 OPA라는 왜행성연합으로 이루어져 있다.\r\n\r\n소행성대 왜행성인 세레스 기지의 형사인 밀러는 줄리 안드로메다 마오란 여자를 찾으라는 임무를 맡게 된다. 또한 토성에서 얼음을 캐서 세레스로 수송하는 트롤운반선 켄터베리호의 제임스 홀든과 나오미 나카타, 알렉스 카말, 아모스 버튼이 조난선을 발견하게 되고 의문의 사건에 휘말리고, UN의 핵심 간부인 크리스젠 아바사랄라가 관여하면서 이야기가 펼쳐진다."
+      },
+      {
+        "language": {
+          "id": 7,
+          "name": "Dutch"
+        },
+        "title": "The Expanse",
+        "overview": "The Expanse draait om een detective twee honderd jaar in de toekomst die via de zaak van een vermiste vrouw op een duister spoor komt en het grootste geheim in het zonnestelsel ontrafelt. De tiendelige serie is gebaseerd op de gelijknamige boekenreeks."
+      },
+      {
+        "language": {
+          "id": 12,
+          "name": "Polish"
+        },
+        "title": "The Expanse",
+        "overview": "Akcja The Expanse rozgrywa się 200 lat w przyszłości, a w jej centrum leży sprawa zaginionej kobiety. Bohaterami są Jim Holden, zastępca dowódcy statku Canterbury, który zajmuje się holowaniem brył lodu z Pierścieni Saturna do zajmujących się górnictwem i wydobyciem minerałów Stacji Pasa Asteroid, oraz detektyw Miller, który poszukuje zaginionej. Kiedy wiedziony tropem trafia do Scopuli i sympatyzującego z buntownikami Holdena, zaczyna zdawać sobie sprawę, że dziewczyna może być kluczem do wszystkiego. Układowi Słonecznemu grozi wojna."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "The Expanse",
+        "overview": "O desaparecimento de Julie Mao, uma jovem rica que se tornou ativista política, liga as vidas do detetive Joe Miller, do comandante de nave James Holden e da política da ONU Chrisjen Avasarala. No meio da tensão política entre a Terra, Marte e o Cinturão, eles desvendam a maior conspiração de todos os tempos."
+      },
+      {
+        "language": {
+          "id": 11,
+          "name": "Russian"
+        },
+        "title": "Пространство",
+        "overview": "Прошло 200 лет с колонизации Солнечной системы. Детектив Джозеф Миллер, родившийся на Церере в поясе астероидов, отправляется на поиски пропавшей молодой девушки — Джульетты Андромеды Мао.\r\n\r\nДжеймс Холден, исполнительный директор ледовоза Кентербери, участвует в трагическом инциденте, который угрожает дестабилизировать непростой мир между Землей, Марсом и поясом.\r\n\r\nА тем временем на Земле Крисьен Авасарала, помощница заместителя Генерального секретаря ООН, работает над предотвращением войны между Землей и Марсом любыми средствами.\r\n\r\nВскоре все три героя «Пространства» узнают, что пропажа девушки и судьба ледовоза — это часть заговора, который угрожает человечеству."
+      },
+      {
+        "language": {
+          "id": 3,
+          "name": "Spanish"
+        },
+        "title": "The Expanse",
+        "overview": "Es el año 2200 y el sistema solar ha sido completamente colonizado. El detective Josephus Miller, nacido en el cinturón de asteroides, recibe el encargo de encontrar a una heredera que ha desaparecido, la joven Juliette Andromeda Mao. A esa causa se une James Holden, el errático capitán de un carguero de hielo que se ve involucrado en un incidente por las tensas relaciones que existen entre Marte, la Tierra y el Cinturón. Pronto descubrirán que la desaparición de la chica entraña una conspiración universal."
+      },
+      {
+        "language": {
+          "id": 14,
+          "name": "Swedish"
+        },
+        "title": "The Expanse",
+        "overview": "Det är det 23:e århundradet. En polis, en kapten på ett rymdskepp och en diplomat måste hitta en försvunnen kvinna för att förhindra att ett krig bryter ut i solsystemet."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "苍穹浩瀚",
+        "overview": "Syfy打造的一部“太空歌剧”类型的新剧集，希望能够重现《太空堡垒卡拉狄加》系列的辉煌，这就是根据同名科幻系列小说改编而成的《苍穹浩瀚》(The Expanse)。\r\n故事讲述二百年后的未来，人类殖民太阳系。由于重力的影响，太阳系的人类逐渐分成了地球人、火星人和以小行星带为主的谷神星人，彼此之间的关系由于资源的争夺而变得紧张。警探Josephus Miller（托马斯·简 饰演）连同船长Jim Holden（史蒂文·斯崔特 饰演）与他的船员一起揭发了一个威胁秩序和平及人类生存的阴谋。"
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "The Expanse",
+        "overview": "Situada duzentos anos no futuro, em um sistema solar totalmente colonizado, o detetive de polícia Josephus Miller recebe a missão de encontrar uma jovem mulher desaparecida, Julie Mao. Juntando-se a sua missão, James Holden, o ex-primeiro oficial de um cargueiro de gelo que está envolvido em um incidente causado pela relação tensa entre a Terra, Marte e Belter. Longe de suas lutas no espaço, a executiva das Nações Unidas Chrisjen Avasarala trabalha para impedir a guerra entre a Terra e Marte. Rapidamente os três descobrem que a mulher desaparecida está ligada a uma vasta conspiração que ameaça toda a humanidade."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "浩瀚天穹",
+        "overview": "故事讲述二百年后的未来，人类殖民太阳系。由于重力的影响，太阳系的人类逐渐分成了地球人、火星人和以小行星带为主的谷神星人，彼此之间的关系由于资源的争夺而变得紧张。警探Josephus Miller（托马斯·简 饰演）连同船长Jim Holden（史蒂文·斯崔特 饰演）与他的船员一起揭发了一个威胁秩序和平及人类生存的阴谋。"
+      },
+      {
+        "language": {
+          "id": 26,
+          "name": "Arabic"
+        },
+        "title": "الامتداد",
+        "overview": "في مستقبل قريب نسبيًا (حوالي 200 سنة)، وقد استعمر البشر النظام الشمسي بالكامل، أصبح هناك ثلاثة فصائل رئيسية وهي: الأرض والمريخ و الحزام: وعلى الرغم من نجاح المريخ، وإفقار الأرض أكثر وأكثر، سكان الحزام يجدون أنفسهم عالقين في الوسط بين جدال قاسي و مؤلم."
+      },
+      {
+        "language": {
+          "id": 17,
+          "name": "Turkish"
+        },
+        "title": "The Expanse",
+        "overview": "Günümüzden iki yüzyıl sonra, kayıp bir kişiyi arama çalışmalarında bir dedektif, bir buzkıran kaptanı ve savaşa engel olmaya çalışan bir diplomatın yolları kesişir."
+      }
+    ],
+    "year": 2015,
+    "path": "/config/tv/The Expanse",
+    "qualityProfileId": 1,
+    "seasonFolder": false,
+    "monitored": false,
+    "monitorNewItems": "all",
+    "useSceneNumbering": false,
+    "runtime": 46,
+    "tvdbId": 280619,
+    "tvRageId": 41967,
+    "tvMazeId": 1825,
+    "tmdbId": 63639,
+    "firstAired": "2015-12-14T00:00:00Z",
+    "lastAired": "2022-01-14T00:00:00Z",
+    "seriesType": "standard",
+    "cleanTitle": "theexpanse",
+    "originalTitle": "The Expanse",
+    "cleanOriginalTitle": "theexpanse",
+    "imdbId": "tt3230854",
+    "titleSlug": "the-expanse",
+    "rootFolderPath": "/config/tv",
+    "certification": "TV-14",
+    "genres": [
+      "Drama",
+      "Mystery",
+      "Science Fiction",
+      "Suspense",
+      "Thriller"
+    ],
+    "tags": [
+      2
+    ],
+    "added": "2026-11-25T00:59:07Z",
+    "ratings": {
+      "votes": 196589,
+      "value": 8.5
+    },
+    "statistics": {
+      "seasonCount": 6,
+      "episodeFileCount": 2,
+      "episodeCount": 2,
+      "totalEpisodeCount": 119,
+      "sizeOnDisk": 131072,
+      "releaseGroups": [],
+      "percentOfEpisodes": 100
+    },
+    "languageProfileId": 1,
+    "id": 2
+  },
+  {
+    "title": "Fringe",
+    "alternateTitles": [
+      {
+        "title": "Fringe Grenzfaelle des FBI",
+        "seasonNumber": -1
+      }
+    ],
+    "sortTitle": "fringe",
+    "status": "ended",
+    "ended": true,
+    "overview": "An F.B.I. agent is forced to work with an institutionalized scientist and his son in order to rationalize a brewing storm of unexplained phenomena.",
+    "network": "FOX",
+    "airTime": "21:00",
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/3/banner.jpg?h=cddf23c937f33c99891e",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/graphical/82066-g20.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/3/poster.jpg?h=1570a5506e2fe4b02d19",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/posters/82066-1.jpg"
+      },
+      {
+        "coverType": "fanart",
+        "url": "/MediaCover/3/fanart.jpg?h=435000b161e91e061a5f",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/fanart/original/82066-13.jpg"
+      },
+      {
+        "coverType": "clearlogo",
+        "url": "/MediaCover/3/clearlogo.png?h=fbf3dc202ecf1d8d58f1",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/82066/clearlogo/611b46c7ba0f1.png"
+      }
+    ],
+    "language": {
+      "id": 1,
+      "name": "English"
+    },
+    "originalLanguage": {
+      "id": 1,
+      "name": "English"
+    },
+    "seasonType": "official",
+    "seasons": [
+      {
+        "seasonNumber": 0,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 15,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 1,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 1,
+          "episodeCount": 1,
+          "totalEpisodeCount": 20,
+          "sizeOnDisk": 65536,
+          "releaseGroups": [],
+          "percentOfEpisodes": 100
+        }
+      },
+      {
+        "seasonNumber": 2,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 23,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 3,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 22,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 4,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 22,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 5,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      }
+    ],
+    "seasonTypes": [
+      {
+        "name": "Aired Order",
+        "type": "official",
+        "seasonNumbers": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "episodeCount": 100
+      },
+      {
+        "name": "DVD Order",
+        "type": "dvd",
+        "seasonNumbers": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "episodeCount": 100
+      }
+    ],
+    "translations": [
+      {
+        "language": {
+          "id": 25,
+          "name": "Czech"
+        },
+        "title": "Hranice nemožného",
+        "overview": "Mladá agentka FBI Olivia Dunhamová je donucena spolupracovat s vědcem Dr. Walterem Bishopem a jeho synem Peterem Bishopem, aby mohla objasnit a pochopit vyskytující se nevysvětlitelné úkazy, ohrožující lidské životy."
+      },
+      {
+        "language": {
+          "id": 6,
+          "name": "Danish"
+        },
+        "title": "Fringe",
+        "overview": "En ivrig ung FBI-agent bruger eksperimentelle teknikker til at optrævle lagene i et mysterium, der involverer en række farlige, overnaturlige hændelser."
+      },
+      {
+        "language": {
+          "id": 4,
+          "name": "German"
+        },
+        "title": "Fringe",
+        "overview": "Fringe handelt von der FBI-Agentin Olivia Dunham, die mit Hilfe eines an der Grenze zum Wahnsinn stehenden Wissenschaftlers das vermehrte Auftreten von scheinbar unerklärbaren Ereignissen untersucht. Da Dr. Bishop nicht ganz pflegeleicht ist, ist sie auf die Hilfe von dessen Sohn Peter angewiesen ..."
+      },
+      {
+        "language": {
+          "id": 1,
+          "name": "English"
+        },
+        "title": "Fringe",
+        "overview": "An F.B.I. agent is forced to work with an institutionalized scientist and his son in order to rationalize a brewing storm of unexplained phenomena."
+      },
+      {
+        "language": {
+          "id": 16,
+          "name": "Finnish"
+        },
+        "title": "Fringe - rajamailla",
+        "overview": "Fringe – rajamailla on yhdysvaltalainen  scifisarja, joka alkoi Yhdysvalloissa FOX-kanavalla syksyllä 2008. Sarjan pääosissa ovat FBI-agentti Olivia Dunham, tiedemies Walter Bishop ja tämän poika Peter Bishop, jotka tutkivat omituisia tieteellisiä ilmiöitä, joiden sarjaa kutsutaan Kaavaksi. Heidän tutkimuksensa johtavat miljardien dollarien teknologiayrityksen nimeltä Massive Dynamic ja sen yritysjohtajan, Nina Sharpin luo. Pian omalaatuinen tutkimuskolmikko saa todeta, että nuo oudot tapaukset ovat vain osa suurempaa salaliittoa. Sarjan ovat luoneet J. J. Abrams, Alex Kurtzman ja Roberto Orci."
+      },
+      {
+        "language": {
+          "id": 2,
+          "name": "French"
+        },
+        "title": "Fringe",
+        "overview": "Quand un vol international arrive à l'aéroport de Boston et que les passagers et l'équipage sont retrouvés morts, l'agent du FBI Olivia Dunham se voit confier l'enquête. Lorsque son partenaire est grièvement blessé, elle trouve une aide inattendue auprès du Dr Walter Bishop, un scientifique brillant mais fou, et de son fils, Peter. Ils ne tardent pas à découvrir que le drame du vol 627 n'est qu'une infime partie d'une bien plus grande et choquante vérité..."
+      },
+      {
+        "language": {
+          "id": 23,
+          "name": "Hebrew"
+        },
+        "title": "פרינג'",
+        "overview": "העלילה עוקבת אחרי סוכנת ה-אף-בי-איי, אוליביה דאנהם, ד\"ר וולטר בישופ ופיטר בישופ המשתמשים ב\"מדע שוליים\" כדי לקדם את חקירותיהם. הם חוקרים את \"התבנית\", סדרת מקרים מוזרים, שקורים ברחבי העולם. החקירות שלהם מובילות אותם שוב ושוב לחברה \"מאסיב דיינמיקס\", חברה גלובלית מובילה, שמחזיקה בטכנולוגיות המתקדמות בעולם. אויבי החברה הוא ארגון הטרור \"זי-אף-טי\" שמטרתו להכין את העולם להרס כתוצאה מהתפתחות טכנולוגית."
+      },
+      {
+        "language": {
+          "id": 39,
+          "name": "Croatian"
+        },
+        "title": "Fringe - na rubu",
+        "overview": "Serija prati FBI-jev odjel \"Na rubu\" sa sjedištem u Bostonu. Tim neobičnim tehnikama \"na rubu\" znanosti istražuje niz neobjašnjivih, često zaprepašćujućih pojava, od kojih su neke vezane uz tajne iz prisutnog paralelnog svemira."
+      },
+      {
+        "language": {
+          "id": 22,
+          "name": "Hungarian"
+        },
+        "title": "A rejtély",
+        "overview": "A történet kulcsfigurája Olivia Dunham (Anna Torv), aki mellett az elmúlt éveit elmegyógyintézetben töltő tudós, Walter Bishop (John Noble), valamint annak fia, Peter Bishop (Joshua Jackson) vesz részt a rejtélyes ügyek felderítésében. Eközben a háttérben egy nagyobb, világméretű összeesküvés képe rajzolódik ki, egy olyan kísérletsorozat, melyről kormányügynökségek és magánvállalatok is tudnak, s a szálak a legmagasabb körökig vezetnek."
+      },
+      {
+        "language": {
+          "id": 5,
+          "name": "Italian"
+        },
+        "title": "Fringe",
+        "overview": "L'Agente Speciale FBI Olivia Dunham ed il suo collega John Scott vengono chiamati ad indagare sull'incidente accaduto su di un volo aereo proveniente da Amburgo e diretto a Boston. L'equipaggio ed i passeggeri del velivolo sono stati decimati da quello che a prima vista sembra un virus. Dopo che il suo collega è stato esposto al medesimo agente patogeno, Olivia chiede aiuto a Walter Bishop, uno scienziato rinchiuso in un istituto psichiatrico che per anni si è occupato della cosiddetta \"scienza di confine\", quella branca che si occupa di investigare su tutti quegli aspetti considerati marginali della ricerca come la telepatia, l'invisibilità, la levitazione, le mutazioni genetiche, eccetera. Insieme al figlio Peter, un uomo dotato di un sorprendente quoziente intellettivo, Bishop riprende a svolgere le sue ricerche.\r\nIn tutto il mondo, quelli che all'apparenza sembrano degli eventi slegati fra di loro, ben presto assumono l'aspetto di un disegno prestabilito, dietro al quale si cela l'azione di una compagnia che sta svolgendo una ricerca globale su molti fronti scientifici e tecnologici. Prima TV Italia 31 gennaio 2009"
+      },
+      {
+        "language": {
+          "id": 8,
+          "name": "Japanese"
+        },
+        "title": "FRINGE",
+        "overview": "マサチューセッツ州ボストンを拠点に、国土安全保障省の下で活動するFBIのFringeチームを描く。"
+      },
+      {
+        "language": {
+          "id": 7,
+          "name": "Dutch"
+        },
+        "title": "Fringe",
+        "overview": "De reeks draait rond FBI agente Olivia Dunham, de gestoorde professor Dr. Walter Bishop en zijn zoon Peter, die worden belast met een aantal vreemde zaken die over de hele wereld gebeuren. Al die vreemde gebeurtenissen zijn blijkbaar op de een of andere manier aan elkaar gelinkt: er is duidelijk 'een patroon' te herkennen dat over alle zaken heen loopt. Het patroon kan tevens gelinkt worden aan Massive Dynamic, een firma die een aantal patenten houdt op een aantal nieuwe technologieën en enkele mysterieuze onderzoeken doet. Alle zaken draaien rond Fringe science, een tak van de wetenschap die zeer speculatief en omstreden is. Voorbeelden van deze tak van de wetenschap zijn levitatie, telepathie en onzichtbaarheid."
+      },
+      {
+        "language": {
+          "id": 12,
+          "name": "Polish"
+        },
+        "title": "Fringe: Na granicy światów",
+        "overview": "Serial skupia się na medycynie i nauce, daje obraz tego, o czym nie jesteśmy w stanie sobie pomyśleć. Nad wszystkim tym czuwa inteligentna agentka FBI wraz ze świeżo wyciągniętym z zakładu psychiatrycznego Doktorem Walterem Bishopem, który przeprowadzał skomplikowane badania także na ludziach..."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Fronteiras",
+        "overview": "\"Fringe\" explora os fenómenos inexplicáveis e terríveis acontecimentos ligados em todo o mundo, conhecido simplesmente como \"O Padrão\", em busca de uma verdade maior e mais chocante.\r\nSituado em Boston, Fringe é uma divisão do FBI  formada quando a Agente Especial Olivia Dunham (Anna Torv) recorre à ajuda do cientista Walter Bishop (John Noble) e do seu filho, Peter (Joshua Jackson), para salvar o seu parceiro e amante da morte certa. \r\nAtravés de métodos não convencionais e não-ortodoxos, a equipa efetua testes inimagináveis para investigar eventos inacreditáveis, crimes macabros e casos envolvendo psicanálise, neurociência, engenharia genética, projeção astral, e outras teorias fantásticas."
+      },
+      {
+        "language": {
+          "id": 11,
+          "name": "Russian"
+        },
+        "title": "Грань",
+        "overview": "Оливия Данэм – агент ФБР, сотрудничающий с учеными. Вместе они расследуют паранормальные явления. Главные напарники Оливии – сумасшедший гений Уолтер Бишоп и его сын Питер с зашкаливающим уровнем IQ. Они изучают различные аномалии, пытаясь найти им объяснение. После того, как происходит целый ряд странных и страшных событий, Уолтер, Питер и Оливия приходят к парадоксальному выводу – все это было тщательно спланировано кем-то или чем-то. В ходе расследования выясняется, что существует параллельная реальность, в которой есть другие Питер, Уолтер и Оливия. Проникновение ученого из одного мира в другой нарушает баланс между мирами, и начинается серьезное противостояние."
+      },
+      {
+        "language": {
+          "id": 3,
+          "name": "Spanish"
+        },
+        "title": "Fringe (Al límite)",
+        "overview": "Un F.B.I. El agente se ve obligado a trabajar con un científico institucionalizado y su hijo para racionalizar una tormenta de fenómenos inexplicables."
+      },
+      {
+        "language": {
+          "id": 14,
+          "name": "Swedish"
+        },
+        "title": "Fringe",
+        "overview": "Serien är skapad av mannen bakom Lost, J.J Abrams. Den handlar om FBI-agenterna Olivia Dunham och Peter Bishop som får i uppdrag att stoppa ett oförklarligt fenomen som hotar världen. De tar hjälp av Bishops sjukhusbundna far, vetenskapsmannen Dr Walter Bishop."
+      },
+      {
+        "language": {
+          "id": 17,
+          "name": "Turkish"
+        },
+        "title": "Fringe",
+        "overview": "Dizinin yapımcılığını J.J Abrams (Lost) ve Uzay Yolu, Görevimiz Tehlike 3 ve Alias ın arkasındaki ekip olan Alex Kurtzman ve Roberto Orci nin yaptığı bu heyecan verici dizi izleyenleri dehşetle imkânsız ve gerçek arasındaki bulanık hattı keşfetmeye çıkarıyor.\r\nBoston Logan havaalanına indikten sonra hiçbir hayat ibaresi taşımayan uçakta olup bitenleri araştırmak için FBI özel ajanı Olivia Dunham ve bazı özel birlikler bir arada görevlendirilir. (Anna Torv) Ortağı John Scott (Mark Valley)’ ın araştırma sırasında ölümle burun buruna gelmesi üzerine Olivia kendisine yardım edebilecek birilerini aramaya başlar. Zamanımızın Einstein’ i olan Dr. Walter Bishop (John Noble) yardım edebilecekler arasında başı çekmektedir. Fakat ortada çözülmesi gereken bir problem vardır: Dr. Bishop son 17 yılını bir akıl hastanesinde parmaklıklar arkasında geçirmiştir ve onu oradan çıkarabilmenin tek yolu oğlu Peter (Joshua Jackson)’ın vekâlet etmesini sağlayarak hastaneden çıkmasını sağlamaktan geçmektedir.\r\nOlivia Multimilyoner şirket Massive Dynamic’ e karşı yürütülen soruşturmayı yönetirken, birlikte hareket ettiği Vatan güvenlik Temsilcisi Phillip Broyles (Lance Reddick) ve FBI ajanları Charlie Francis (Kirk Acevedo) ile Astrid Farnsworth (Jasika Nicole), Massive Dynamic’in hep kendi çıkarlarını düşünen şirket yöneticisi Nina Sharp (Blair Brown) un bu işte bir parmağı olabileceğini fark etmektedirler. Hatta uçuş 627’nin sadece gelişen sarsıcı olayların küçük bir bölümünü oluşturduğunu öğrenirler."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "危机边缘",
+        "overview": "本故事講述一個在美國國土安全局的監督下，一個以馬薩諸塞州波士頓為據點的聯邦調查局邊緣科學部的事蹟。該組以世界上所發生的不能說明事件的調查為目的，有時透過某些非主流科學為手法進行調查。\r\n\r\n平偉達在17年前，本來是一位參與美國尖端邊緣科學研究的科學家，但卻被指為有精神問題而被關進精神病院達17年。但17年後，因為多宗被指為與「規律計劃」（Pattern）相關連的案件，而被「請」出山協助研究及解讀。17年前平偉達的研究同僚畢維廉，後來創立了大型企業「巨大動力」（Massive Dynamic）公司，並透過為右手手腕罹癌的尚妮娜換取其公司的義肢，成功把她招攬成為巨大動力的首席營運長（COO）。不過，巨大動力其實還有很多不為人所知的秘密，而不少曾經掌握過該公司的秘密的前僱員，都懷疑被與其相關的人員所殺，例如：後來自行創立了延續生命公司的總裁。 第二季結尾後劇情轉入平行世界，以奧莉薇亞為首的團隊將聯合巨大動力，一起抵抗平行世界的陰謀。\r\n\r\n本劇被視為是霍士另一部電視劇《X檔案》的延續性質作品。"
+      },
+      {
+        "language": {
+          "id": 21,
+          "name": "Korean"
+        },
+        "title": "프린지",
+        "overview": "프린지 과학(비주류, 혹은 가짜 과학, 유사 과학)이라 불리는 패턴들을 수사하는 FBI 수사관 올리비아 더넘과 프린지 과학의 권위자인 매드 사이언티스트 월터 비숍, 그리고 월터의 아들인 피터 비숍의 이야기를 담고 있다."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Fronteiras",
+        "overview": "\"Fringe\" explora os fenômenos inexplicáveis e terríveis acontecimentos ligados em todo o mundo, conhecido simplesmente como \"O Padrão\", em busca de uma verdade maior e mais chocante. Situado em Boston, Fringe é uma divisão do FBI formada quando a Agente Especial Olivia Dunham recorre à ajuda do cientista Walter Bishop e do seu filho, Peter, para salvar o seu parceiro e amante da morte certa. Através de métodos não convencionais e não-ortodoxos, a equipa efetua testes inimagináveis para investigar eventos inacreditáveis, crimes macabros e casos envolvendo psicanálise, neurociência, engenharia genética, projeção astral, e outras teorias fantásticas."
+      },
+      {
+        "language": {
+          "id": 20,
+          "name": "Greek"
+        },
+        "title": "Fringe",
+        "overview": "Περίεργα φαινόμενα συμβαίνουν σ’ όλο τον κόσμο. Μια πράκτορας του FBI συνεργάζεται με έναν τρελό πλην ιδιοφυή επιστήμονα, για την διερεύνηση αυτών των ανεξήγητων φαινομένων."
+      },
+      {
+        "language": {
+          "id": 26,
+          "name": "Arabic"
+        },
+        "title": "فرينج",
+        "overview": "فريق من مكتب التحقيقات الفيدرالي الأمريكي (FBI) يُعرف باسم شعبة الهامشية (Fringe Division) مركزه الرئيسي في مدينة بوسطن ويعمل تحت إشراف وزارة الأمن الداخلي. يستخدم العلوم الهامشية (fringe science) مع تقنيات الـFBI للتحقيق في أحداث غريبة متعلقة بغموض عالَم مُوازي."
+      },
+      {
+        "language": {
+          "id": 30,
+          "name": "Ukrainian"
+        },
+        "title": "Межа",
+        "overview": "Красива, розумна, безстрашна та дуже амбітна блондинка на ім'я Олівія Данем - агент ФБР. Все в її житті було як завжди: вбивства, теракти, викрадення, наркотики... аж доки їй не довелося розслідувати справу про \"рейс №147\", всі пасажири якого таємниче загинули від надзвичайного вірусу.\r\n\r\nВ перші ж дні Олівія втратила свого коханого, який до того ще й виявився зрадником, познайомилася з геніями батьком та сином Бішопами. Водночас уявлення про світ для Олівії перевернулося з ніг на голову. Якщо раніше астропроекції, воскресіння, телепатію та перевертнів вона вважала казочками, то тепер це стало частиною її роботи, метою якою є врятувати світ, який став полігоном для експерементів організації, яку називають \"Схема\"...."
+      }
+    ],
+    "year": 2008,
+    "path": "/config/tv/Fringe",
+    "qualityProfileId": 1,
+    "seasonFolder": false,
+    "monitored": false,
+    "monitorNewItems": "all",
+    "useSceneNumbering": false,
+    "runtime": 45,
+    "tvdbId": 82066,
+    "tvRageId": 18388,
+    "tvMazeId": 158,
+    "tmdbId": 1705,
+    "firstAired": "2008-09-09T00:00:00Z",
+    "lastAired": "2013-01-18T00:00:00Z",
+    "seriesType": "standard",
+    "cleanTitle": "fringe",
+    "originalTitle": "Fringe",
+    "cleanOriginalTitle": "fringe",
+    "imdbId": "tt1119644",
+    "titleSlug": "fringe",
+    "rootFolderPath": "/config/tv",
+    "certification": "TV-14",
+    "genres": [
+      "Crime",
+      "Drama",
+      "Mystery",
+      "Science Fiction",
+      "Suspense",
+      "Thriller"
+    ],
+    "tags": [
+      3
+    ],
+    "added": "2026-11-25T00:59:08Z",
+    "ratings": {
+      "votes": 273868,
+      "value": 8.4
+    },
+    "statistics": {
+      "seasonCount": 5,
+      "episodeFileCount": 1,
+      "episodeCount": 1,
+      "totalEpisodeCount": 115,
+      "sizeOnDisk": 65536,
+      "releaseGroups": [],
+      "percentOfEpisodes": 100
+    },
+    "languageProfileId": 1,
+    "id": 3
+  },
+  {
+    "title": "Dark",
+    "alternateTitles": [],
+    "sortTitle": "dark",
+    "status": "ended",
+    "ended": true,
+    "overview": "A missing child sets four families on a frantic hunt for answers as they unearth a mind-bending mystery that spans three generations.",
+    "network": "Netflix",
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/4/banner.jpg?h=fee93615af5869d94f09",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/graphical/5d0d7406d7e0e.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/4/poster.jpg?h=62f81d6b8c3c76c6d142",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/posters/334824-1.jpg"
+      },
+      {
+        "coverType": "fanart",
+        "url": "/MediaCover/4/fanart.jpg?h=b19841a08465e79e3803",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/fanart/original/334824-16.jpg"
+      },
+      {
+        "coverType": "clearlogo",
+        "url": "/MediaCover/4/clearlogo.png?h=90e076523f5ca6dee51c",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/334824/clearlogo/611bb02bc5c7d.png"
+      }
+    ],
+    "language": {
+      "id": 1,
+      "name": "English"
+    },
+    "originalLanguage": {
+      "id": 4,
+      "name": "German"
+    },
+    "seasonType": "official",
+    "seasons": [
+      {
+        "seasonNumber": 1,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 2,
+          "episodeCount": 2,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 131072,
+          "releaseGroups": [],
+          "percentOfEpisodes": 100
+        }
+      },
+      {
+        "seasonNumber": 2,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 8,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 3,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 8,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      }
+    ],
+    "seasonTypes": [
+      {
+        "name": "Aired Order",
+        "type": "official",
+        "seasonNumbers": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "episodeCount": 26
+      },
+      {
+        "name": "DVD Order",
+        "type": "dvd",
+        "seasonNumbers": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "episodeCount": 26
+      }
+    ],
+    "translations": [
+      {
+        "language": {
+          "id": 25,
+          "name": "Czech"
+        },
+        "title": "Dark",
+        "overview": "Příběh je zasazen do malého německého městečka Winden, poblíž francouzských hranic. Objevuje se další případ pohřešovaného chlapce, který záhadně zmizel v tamních lesích. Policie a rodina rozjíždí rozsáhlé pátrání, ale dobré zprávy ne a ne přijít. Brzy však vychází na povrch temné tajemství malého městečka a jejich obyvatel. Ale nikdo prozatím netuší, že se kolem nachází nadpřirozená síla, se kterou si není radno vůbec zahrávat."
+      },
+      {
+        "language": {
+          "id": 4,
+          "name": "German"
+        },
+        "title": "Dark",
+        "overview": "Nach dem Verschwinden eines Kindes begeben sich vier Familien auf die verzweifelte Suche nach Antworten und der Lösung eines Rätsels, das drei Generationen umspannt."
+      },
+      {
+        "language": {
+          "id": 1,
+          "name": "English"
+        },
+        "title": "Dark",
+        "overview": "A missing child sets four families on a frantic hunt for answers as they unearth a mind-bending mystery that spans three generations."
+      },
+      {
+        "language": {
+          "id": 2,
+          "name": "French"
+        },
+        "title": "Dark",
+        "overview": "Quatre familles affolées par la disparition d'un enfant cherchent des réponses et tombent sur un mystère impliquant trois générations qui finit de les déstabiliser."
+      },
+      {
+        "language": {
+          "id": 23,
+          "name": "Hebrew"
+        },
+        "title": "אפל",
+        "overview": "ילד שנעלם בעיירה קטנה, תמה על־טבעית, שנות השמונים וקהילה שמתגייסת לפתרון התעלומה שרק הולכת ומסתעפת למקומות לא צפויים. זה אולי נשמע כמו \"דברים מוזרים\", אבל הסדרה הזו לא חמודה בכלל, אלא ניכר שיורדת לעומקים פילוסופיים ופסיכולוגיים רציניים. אה, והיא בגרמנית."
+      },
+      {
+        "language": {
+          "id": 22,
+          "name": "Hungarian"
+        },
+        "title": "Sötétség",
+        "overview": "Egy gyermek eltűnik és négy család indul kutatására, miközben egy három generációt érintő rejtélyre derítenek fényt és kiderül, minden kapcsolódik mindenhez."
+      },
+      {
+        "language": {
+          "id": 5,
+          "name": "Italian"
+        },
+        "title": "Dark",
+        "overview": "La scomparsa di un bambino dà il via a una frenetica ricerca di risposte e quattro famiglie finiscono per svelare un incredibile mistero che dura da tre generazioni."
+      },
+      {
+        "language": {
+          "id": 21,
+          "name": "Korean"
+        },
+        "title": "다크",
+        "overview": "어느 날, 아이가 사라졌다. 처음이 아니다. 3대를 이어온 미스터리, 절박하게 답을 찾으려는 네 가족. 현재와 과거가 얽힌 혼돈의 근원에는 무엇이 도사리고 있는 걸까."
+      },
+      {
+        "language": {
+          "id": 7,
+          "name": "Dutch"
+        },
+        "title": "Dark",
+        "overview": "Dark is een familiesaga met een bovennatuurlijke twist. Dark is gesitueerd in een Duitse stad waar de verdwijning van twee jonge kinderen de relaties blootleggen van vier families. Terwijl de families op zoek zijn naar de kinderen, helpen ze elkaar om naar antwoorden te vissen. Wat ze zich niet konden indenken is dat het mysterie in verband staat met andere geheimen binnen het dorp."
+      },
+      {
+        "language": {
+          "id": 12,
+          "name": "Polish"
+        },
+        "title": "Dark",
+        "overview": "Zaginione dziecko zmusza cztery rodziny do gorączkowego poszukiwania odpowiedzi. Pogoń za prawdą ujawnia szokujące, skrywane od pokoleń tajemnice."
+      },
+      {
+        "language": {
+          "id": 11,
+          "name": "Russian"
+        },
+        "title": "Тьма",
+        "overview": "История четырёх семей, живущих спокойной и размеренной жизнью в маленьком немецком городке. Видимая идиллия рушится, когда бесследно исчезают двое детей и воскресают тёмные тайны прошлого."
+      },
+      {
+        "language": {
+          "id": 3,
+          "name": "Spanish"
+        },
+        "title": "Dark",
+        "overview": "Tras la desaparición de un niño, cuatro familias desesperadas tratan de entender lo ocurrido a medida que van desvelando un retorcido misterio que abarca tres décadas."
+      },
+      {
+        "language": {
+          "id": 14,
+          "name": "Swedish"
+        },
+        "title": "Dark",
+        "overview": "Ett barn försvinner och fyra familjer söker desperat efter svar, samtidigt som de börjar nysta i ett svindlande mysterium som sträcker sig över tre generationer."
+      },
+      {
+        "language": {
+          "id": 17,
+          "name": "Turkish"
+        },
+        "title": "Dark",
+        "overview": "Bir çocuğun kaybolması, dört aileyi hummalı bir cevap arayışına iter. Bu arayışları, üç nesli kapsayan akıl almaz bir gizemi ortaya çıkarmalarına neden olur."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "暗黑",
+        "overview": "一个消失的孩子让 4 个家庭发现了一个离奇古怪、跨越三代人的秘密，他们开始疯狂地寻找着答案。"
+      },
+      {
+        "language": {
+          "id": 16,
+          "name": "Finnish"
+        },
+        "title": "Dark",
+        "overview": "Erään lapsen katoaminen alkaa avata järjenvastaista mysteeriä, joka ulottuu kolmen sukupolven yli. Neljä perhettä ryhtyy kiihkeästi etsimään vastauksia."
+      },
+      {
+        "language": {
+          "id": 26,
+          "name": "Arabic"
+        },
+        "title": "ظلام",
+        "overview": "تسبب فقدان طفل في انطلاق أربع عائلات في رحلة بحث محمومة للحصول على إجابات، إذ أنها تكشف عن لغزٍ محيّر يمتدّ عبر ثلاثة أجيال."
+      },
+      {
+        "language": {
+          "id": 20,
+          "name": "Greek"
+        },
+        "title": "Σκοτάδι",
+        "overview": "Η εξαφάνιση ενός παιδιού οδηγεί τέσσερις οικογένειες σε ένα μανιώδες κυνήγι απαντήσεων, καθώς ξετυλίγουν ένα ασύλληπτο μυστήριο που απασχολεί τρεις γενιές."
+      },
+      {
+        "language": {
+          "id": 8,
+          "name": "Japanese"
+        },
+        "title": "ダーク",
+        "overview": "ドイツの小さな町で起こった子供の失踪事件をきっかけに、ほころび始める4家族の絆と暴かれる暗い秘密。3世代にわたる奇怪な謎の真相が、今明らかになる。"
+      },
+      {
+        "language": {
+          "id": 39,
+          "name": "Croatian"
+        },
+        "title": "Tama",
+        "overview": "U prosječnom malom njemačkom gradu dvoje djece iznenada nestane. Njihove obitelji istrgnute su iz svoje malograđanske idile i s vremenom moraju shvatiti da se iza pročelja grada otvaraju neočekivane provalije."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "闇",
+        "overview": "影集設定在一個虛構於德國的小鎮——溫登，講述了當地一名孩童失蹤，促使四個家庭不顧一切地尋找答案，繼而揭發某個出人意料，且綿延三代的秘密。 貫穿整部影集，《闇》探索了時間存在的意義和其對人性的影響。"
+      },
+      {
+        "language": {
+          "id": 30,
+          "name": "Ukrainian"
+        },
+        "title": "Пітьма",
+        "overview": "Історія чотирьох сімей, які живуть спокійним і розміреним життям в маленькому німецькому містечку. Видима ідилія порушується, коли безслідно зникають двоє дітей і воскресають темні таємниці минулого."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Dark",
+        "overview": "Após o desaparecimento de uma criança, quatro famílias desesperadas procuram entender o que aconteceu, à medida que vão expondo um mistério que atravessa três gerações."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Dark",
+        "overview": "Quatro famílias iniciam uma desesperada busca por respostas quando uma criança desaparece e um complexo mistério envolvendo três gerações começa a se revelar."
+      }
+    ],
+    "year": 2017,
+    "path": "/config/tv/Dark",
+    "qualityProfileId": 1,
+    "seasonFolder": false,
+    "monitored": false,
+    "monitorNewItems": "all",
+    "useSceneNumbering": false,
+    "runtime": 56,
+    "tvdbId": 334824,
+    "tvRageId": 0,
+    "tvMazeId": 17861,
+    "tmdbId": 70523,
+    "firstAired": "2017-12-01T00:00:00Z",
+    "lastAired": "2020-06-27T00:00:00Z",
+    "seriesType": "standard",
+    "cleanTitle": "dark",
+    "originalTitle": "Dark",
+    "cleanOriginalTitle": "dark",
+    "imdbId": "tt5753856",
+    "titleSlug": "dark",
+    "rootFolderPath": "/config/tv",
+    "certification": "TV-14",
+    "genres": [
+      "Crime",
+      "Mystery",
+      "Science Fiction",
+      "Thriller"
+    ],
+    "tags": [
+      1
+    ],
+    "added": "2026-11-25T00:59:09Z",
+    "ratings": {
+      "votes": 569570,
+      "value": 8.7
+    },
+    "statistics": {
+      "seasonCount": 3,
+      "episodeFileCount": 2,
+      "episodeCount": 2,
+      "totalEpisodeCount": 26,
+      "sizeOnDisk": 131072,
+      "releaseGroups": [],
+      "percentOfEpisodes": 100
+    },
+    "languageProfileId": 1,
+    "id": 4
+  }
+]

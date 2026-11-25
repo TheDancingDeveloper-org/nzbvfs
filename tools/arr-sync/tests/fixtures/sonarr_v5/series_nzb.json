@@ -1,0 +1,1532 @@
+[
+  {
+    "title": "Severance",
+    "alternateTitles": [
+      {
+        "title": "Separación",
+        "seasonNumber": -1
+      },
+      {
+        "title": "Scissione",
+        "seasonNumber": -1
+      },
+      {
+        "title": "Severence Scissione",
+        "seasonNumber": -1
+      },
+      {
+        "title": "Separacion",
+        "seasonNumber": -1
+      }
+    ],
+    "sortTitle": "severance",
+    "status": "continuing",
+    "ended": false,
+    "overview": "Mark leads a team of office workers whose memories have been surgically divided between their work and personal lives. When a mysterious colleague appears outside of work, it begins a journey to discover the truth about their jobs.",
+    "network": "Apple TV",
+    "airTime": "21:00",
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/1/banner.jpg?h=982218b500aadfe659d4",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/371980/banners/67d3854a3f3f2.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/1/poster.jpg?h=83e31344b352dd6396d1",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/371980/posters/621096b26f0e2.jpg"
+      },
+      {
+        "coverType": "fanart",
+        "url": "/MediaCover/1/fanart.jpg?h=41d2c0c288450b3138c7",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/371980/backgrounds/61bdee7c62d99.jpg"
+      },
+      {
+        "coverType": "clearlogo",
+        "url": "/MediaCover/1/clearlogo.png?h=73b628d130207bc6000c",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/371980/clearlogo/67deb201804b5.png"
+      }
+    ],
+    "language": {
+      "id": 1,
+      "name": "English"
+    },
+    "originalLanguage": {
+      "id": 1,
+      "name": "English"
+    },
+    "seasonType": "official",
+    "seasons": [
+      {
+        "seasonNumber": 0,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 21,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 1,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 9,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 2,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      }
+    ],
+    "seasonTypes": [
+      {
+        "name": "Aired Order",
+        "type": "official",
+        "seasonNumbers": [
+          0,
+          1,
+          2
+        ],
+        "episodeCount": 19
+      }
+    ],
+    "translations": [
+      {
+        "language": {
+          "id": 1,
+          "name": "English"
+        },
+        "title": "Severance",
+        "overview": "Mark leads a team of office workers whose memories have been surgically divided between their work and personal lives. When a mysterious colleague appears outside of work, it begins a journey to discover the truth about their jobs."
+      },
+      {
+        "language": {
+          "id": 11,
+          "name": "Russian"
+        },
+        "title": "Разделение",
+        "overview": "Руководство компании Lumen Industries придумало новый способ контролировать повседневную деятельность своих сотрудников — «процедуру разделения», отделяющую рабочие воспоминания от обычных. Хелли соглашается на процедуру, но теперь начинает сомневаться в правильности своего выбора."
+      },
+      {
+        "language": {
+          "id": 2,
+          "name": "French"
+        },
+        "title": "Severance",
+        "overview": "Mark dirige une équipe d'employés de bureau dont les souvenirs ont été scindés chirurgicalement en fonction de leur vie professionnelle et de leur vie privée. L'irruption d'un mystérieux collègue en dehors du bureau enclenche une longue quête de vérité sur leur travail."
+      },
+      {
+        "language": {
+          "id": 20,
+          "name": "Greek"
+        },
+        "title": "Διαχωρισμός",
+        "overview": "Ο Μαρκ ηγείται μιας ομάδας υπαλλήλων των οποίων οι αναμνήσεις έχουν διαχωριστεί χειρουργικά σε αναμνήσεις δουλειάς και προσωπικής ζωής. Όταν ένας μυστηριώδης συνάδελφος εμφανίζεται εκτός δουλειάς, ξεκινά ένα ταξίδι για να ανακαλύψει την αλήθεια για τις δουλειές τους."
+      },
+      {
+        "language": {
+          "id": 3,
+          "name": "Spanish"
+        },
+        "title": "Separación",
+        "overview": "Ambientada en Lumen Industries, una empresa que busca llevar el equilibrio entre la vida personal y la laboral a un nuevo nivel con un nuevo procedimiento que separa sus memorias del trabajo y del empleo."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Separação",
+        "overview": "Mark lidera uma equipa de funcionários de escritório cujas memórias foram cirurgicamente divididas entre os seus empregos e as suas vidas pessoais. Quando um misterioso colega aparece fora do trabalho, inicia uma jornada para descobrir a verdade sobre os seus empregos."
+      },
+      {
+        "language": {
+          "id": 4,
+          "name": "German"
+        },
+        "title": "Severance",
+        "overview": "Mark (Adam Scott) ist ein neuer Mitarbeiter bei Lumen Industries. Dort will man die vielbeschworene Work-Life-Balance auf ein neues Niveau bringen. Doch Marks düstere Vergangenheit behindert seinen Neuanfang. (Text: RD)"
+      },
+      {
+        "language": {
+          "id": 14,
+          "name": "Swedish"
+        },
+        "title": "Severance",
+        "overview": "Mark leder ett team av kontorsarbetare vars minnen har splittrats kirurgiskt mellan deras arbetsliv och privatliv. När en mystisk kollega dyker upp utanför arbetstid påbörjas en resa för att upptäcka sanningen om deras jobb."
+      },
+      {
+        "language": {
+          "id": 23,
+          "name": "Hebrew"
+        },
+        "title": "Severance",
+        "overview": "מארק סקאוט מנהל צוות של עובדי משרד שזיכרונם פוצל באופן כירורגי בין העבודה לבין חייהם האישיים. כשאיש צוות מסתורי מופיע מחוץ לעבודה, מתחיל מסע לגילוי האמת על העבודה שלהם."
+      },
+      {
+        "language": {
+          "id": 5,
+          "name": "Italian"
+        },
+        "title": "Scissione",
+        "overview": "All’interno della Lumon Industries Mark Scout è a capo di un team che è stato sottoposto a un esperimento scientifico. Tutti i dipendenti infatti hanno ricevuto un trattamento grazie al quale i ricordi lavorativi sono stati chirurgicamente separati da quelli personali. La cosa però non è di aiuto, anzi: nel momento in cui Mark dovrà affrontare un mistero, si troverà di fronte a un conflitto che lo porterà a rimettere in discussione sia il lavoro che se stesso."
+      },
+      {
+        "language": {
+          "id": 26,
+          "name": "Arabic"
+        },
+        "title": "انفصال",
+        "overview": "يقود “مارك” فريقًا من العاملين في المكاتب الذين تم تقسيم ذكرياتهم جراحيًا بين حياتهم العملية والشخصية، لكن عندما يظهر زميل غامض له خارج العمل، تبدأ رحلته لاكتشاف حقيقة وظيفتهم."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Ruptura",
+        "overview": "Mark lidera uma equipe de funcionários de escritório cujas memórias foram divididas cirurgicamente entre a vida no trabalho e a vida pessoal. Quando um colega de trabalho misterioso aparece fora do escritório, ele começa uma jornada para descobrir a verdade sobre seu trabalho."
+      },
+      {
+        "language": {
+          "id": 16,
+          "name": "Finnish"
+        },
+        "title": "Severance - Erotus",
+        "overview": "Mark johtaa toimistotyöntekijöiden tiimiä firmassa, joka velvoittaa työntekijät keskittymään yhteen asiaan kerrallaan. Kokeellisesta kirurgisesta operaatiosta johtuen alaiset eivät kykene muistamaan vapaa-aikaa työajalla, eivätkä toisaalta työaikaa vapaa-ajalla. Luonnollisesti kaikki on pielessä tässä järjestelyssä. Sitten koittaa päivä, kun Mark tapaa vapaa-ajallaan salaperäisen kollegan, joka paljastaa heidän tekemänsä työn todellisen luonteen."
+      },
+      {
+        "language": {
+          "id": 17,
+          "name": "Turkish"
+        },
+        "title": "Severance",
+        "overview": "Lumen Industries isimli hayali şirket ve çalışanları etrafında şekillenecek dizide, iş ve hayat arasındaki dengeyi yeni bir seviyeye taşıyan “ikiye ayırma prosedürü” isimli bir işlem konu ediliyor. Bu prosedür sayesinde Lumen Industries çalışanları iş ve işle ilgisi olmayan anılarını, hafızalarında birbirinden ayrı şekilde muhafaza edebiliyor."
+      },
+      {
+        "language": {
+          "id": 12,
+          "name": "Polish"
+        },
+        "title": "Rozdzielenie",
+        "overview": "Mark zarządza zespołem pracowników, których wspomnienia związane z pracą i życiem osobistym zostały rozdzielone w wyniku zabiegu. Gdy po pracy zjawia się w jego życiu tajemniczy kolega, Mark zaczyna stopniowo odkrywać prawdę na temat ich zawodów."
+      },
+      {
+        "language": {
+          "id": 21,
+          "name": "Korean"
+        },
+        "title": "세브란스: 단절",
+        "overview": "마크는 시술로 직장 생활과 사생활의 기억이 나뉜 사람들로 이루어진 부서의 팀장이다. 회사 밖에서 의문에 쌓인 동료가 나타나면서 그들의 일에 대한 진실을 밝히는 여정이 시작된다."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "人生切割术",
+        "overview": "故事发生在一家名为卢蒙的超级大公司内，一种名为记忆分割术的全新技术正在公司内部进行实验，接受了手术的员工将进行人格分离手术，形成公司人格和日常人格，当踏进公司大门的那一刻，他们的日常人格就会陷入沉睡，身体由公司人格主导。相对的，在离开公司的那一刻，日常人格会重新接管身体，当然，这个人格不会记得任何在公司里发生的事情。\r\n　　马克（亚当·斯科特 Adam Scott 饰）、迪伦（扎克·切利 Zach Cherry 饰）和埃尔文（约翰·特托罗 John Turturro 饰）三人都接受了分离手术，这一天，他们所在的部门迎来了一位名叫海莉（布丽特·洛薇尔 Britt Lower 饰）的新同事，她身上的反叛气质打破了长久萦绕在这个部门，以及整个公司内的平静。"
+      },
+      {
+        "language": {
+          "id": 25,
+          "name": "Czech"
+        },
+        "title": "Odloučení",
+        "overview": "Mark šéfuje týmu zaměstnanců, kterým byla chirurgicky oddělena pracovní a mimopracovní paměť. Po setkání s kolegou z práce v osobním životě se vydává na cestu k pravdě o jejich zaměstnání."
+      },
+      {
+        "language": {
+          "id": 8,
+          "name": "Japanese"
+        },
+        "title": "セヴェランス",
+        "overview": "謎めいた製薬企業「ルーモン産業」は、「セヴェランス」と呼ばれる外科手術を用いて、一部の社員の仕事と私生活の記憶を分離している。「セヴェランス」を受けた社員の一人であるマークは、会社の中と外の両方から、その裏に潜む陰謀を解き明かしていく。"
+      },
+      {
+        "language": {
+          "id": 24,
+          "name": "Lithuanian"
+        },
+        "title": "Atskyrimas",
+        "overview": "Markas vadovauja biuro darbuotojų komandai, kurių prisiminimai chirurginiu būdu buvo padalinti į darbą ir asmeninį gyvenimą. Kai ne darbo aplinkoje pasirodo paslaptingas kolega, prasideda tiesos paieškos apie savo darbus."
+      },
+      {
+        "language": {
+          "id": 22,
+          "name": "Hungarian"
+        },
+        "title": "Különválás",
+        "overview": "Mark irodavezető egy olyan helyen, ahol a dolgozók munkahelyi és magánéleti emlékeit műtéti úton kettéválasztották. Amikor egy titokzatos kolléga felbukkan a munkahelyen kívül, elkezdődik egy utazás, amely feltárja az igazságot a munkájukkal kapcsolatban."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "人生切割術",
+        "overview": "馬克帶領的辦公團隊成員全都接受手術，分割工作記憶與私人記憶。當一位神秘同事在辦公場所外現身，即開啟了一段探尋工作真相的旅程。"
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "生活割離術",
+        "overview": "馬克領導的工作團隊曾接受手術把工作和私生活的記憶割離。因為一位神秘同事在公司以外出現，一趟探究工作真相的旅程隨即展開。"
+      },
+      {
+        "language": {
+          "id": 27,
+          "name": "Hindi"
+        },
+        "title": "सेवरन्स",
+        "overview": "मार्क ऐसे कर्मचारियों की एक टीम का नेतृत्व करता है जिनकी स्मृतियाँ शल्य चिकित्सा द्वारा उनके काम और व्यक्तिगत जीवन के बीच विभाजित की गई हैं। जब एक रहस्यमय सहयोगी काम के बाहर प्रकट होता है, तो उनकी नौकरियों के बारे में सच्चाई की खोज का एक सफ़र शुरू होता है।"
+      },
+      {
+        "language": {
+          "id": 30,
+          "name": "Ukrainian"
+        },
+        "title": "Розрив"
+      },
+      {
+        "language": {
+          "id": 7,
+          "name": "Dutch"
+        },
+        "title": "Severance",
+        "overview": "In deze met een Emmy bekroonde serie van regisseur Ben Stiller leidt Mark op zijn werk een team van mensen wier herinneringen operatief gescheiden zijn tussen hun werk- en privéleven. Ze gaan op zoek naar de waarheid over hun banen en over zichzelf."
+      }
+    ],
+    "year": 2022,
+    "path": "/config/tv/Severance",
+    "qualityProfileId": 1,
+    "seasonFolder": false,
+    "monitored": false,
+    "monitorNewItems": "all",
+    "useSceneNumbering": false,
+    "runtime": 49,
+    "tvdbId": 371980,
+    "tvRageId": 0,
+    "tvMazeId": 44933,
+    "tmdbId": 95396,
+    "firstAired": "2022-02-18T00:00:00Z",
+    "lastAired": "2025-03-20T00:00:00Z",
+    "seriesType": "standard",
+    "cleanTitle": "severance",
+    "originalTitle": "Severance",
+    "cleanOriginalTitle": "severance",
+    "imdbId": "tt11280740",
+    "titleSlug": "severance",
+    "rootFolderPath": "/config/tv",
+    "certification": "TV-MA",
+    "genres": [
+      "Drama",
+      "Mystery",
+      "Science Fiction",
+      "Thriller"
+    ],
+    "tags": [
+      3
+    ],
+    "added": "2026-11-25T01:00:01Z",
+    "ratings": {
+      "votes": 416738,
+      "value": 8.6
+    },
+    "statistics": {
+      "seasonCount": 2,
+      "episodeFileCount": 0,
+      "episodeCount": 0,
+      "totalEpisodeCount": 40,
+      "sizeOnDisk": 0,
+      "releaseGroups": [],
+      "percentOfEpisodes": 0
+    },
+    "languageProfileId": 1,
+    "id": 1
+  },
+  {
+    "title": "Foundation (2021)",
+    "alternateTitles": [
+      {
+        "title": "Foundation",
+        "seasonNumber": -1
+      },
+      {
+        "title": "Fundación",
+        "seasonNumber": -1
+      },
+      {
+        "title": "Alapítvány",
+        "seasonNumber": -1
+      },
+      {
+        "title": "Fondazione Foundation",
+        "seasonNumber": -1
+      },
+      {
+        "title": "Fondazione (2021)",
+        "seasonNumber": -1
+      },
+      {
+        "title": "Fondazione",
+        "seasonNumber": -1
+      },
+      {
+        "title": "Foundation 2021",
+        "seasonNumber": -1
+      }
+    ],
+    "sortTitle": "foundation 2021",
+    "status": "continuing",
+    "ended": false,
+    "overview": "Based on the award-winning novels by Isaac Asimov, “Foundation” chronicles a band of exiles on their monumental journey to save humanity and rebuild civilization amid the fall of the Galactic Empire.",
+    "network": "Apple TV",
+    "airTime": "00:00",
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/2/banner.jpg?h=cbd948225d3dd6f0bde5",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/series/366972/banners/5ef8b618b2d5e.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/2/poster.jpg?h=d9d3827b339463250932",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/366972/posters/61940c9510021.jpg"
+      },
+      {
+        "coverType": "fanart",
+        "url": "/MediaCover/2/fanart.jpg?h=f96f329c6c56c1882e0c",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/366972/backgrounds/61940d32da801.jpg"
+      },
+      {
+        "coverType": "clearlogo",
+        "url": "/MediaCover/2/clearlogo.png?h=5be951a26a9688a724e9",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/366972/clearlogo/611ca795c69e3.png"
+      }
+    ],
+    "language": {
+      "id": 1,
+      "name": "English"
+    },
+    "originalLanguage": {
+      "id": 1,
+      "name": "English"
+    },
+    "seasonType": "official",
+    "seasons": [
+      {
+        "seasonNumber": 1,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 2,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 3,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 4,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 1,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      }
+    ],
+    "seasonTypes": [
+      {
+        "name": "Aired Order",
+        "type": "official",
+        "seasonNumbers": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "episodeCount": 31
+      }
+    ],
+    "translations": [
+      {
+        "language": {
+          "id": 1,
+          "name": "English"
+        },
+        "title": "Foundation (2021)",
+        "overview": "Based on the award-winning novels by Isaac Asimov, “Foundation” chronicles a band of exiles on their monumental journey to save humanity and rebuild civilization amid the fall of the Galactic Empire."
+      },
+      {
+        "language": {
+          "id": 2,
+          "name": "French"
+        },
+        "title": "Foundation",
+        "overview": "Inspiré de la saga d'anticipation d'un maître du genre, Foundation suit l'aventure d'un groupe d'exilés dans leur quête monumentale : sauver l'humanité et bâtir une nouvelle civilisation alors que l'Empire galactique se meurt."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Fundação",
+        "overview": "Um grupo de exilados entra em uma monumental jornada para salvar a humanidade e reconstruir a civilização em plena queda do Império Galáctico."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "基地",
+        "overview": "講述在銀河帝國日漸衰落之際，一群流亡者踏上艱困的旅途，他們不僅要拯救人類，還要重建文明。"
+      },
+      {
+        "language": {
+          "id": 11,
+          "name": "Russian"
+        },
+        "title": "Основание",
+        "overview": "Действие разворачивается в далеком будущем, когда люди расселились за пределами Земли. Однако Галактическая империя грозит рухнуть, согласно расчетам ученого Гэри Селдона. Он создает организацию «Основание», призванную восстановить человеческую цивилизацию после грядущих потрясений."
+      },
+      {
+        "language": {
+          "id": 4,
+          "name": "German"
+        },
+        "title": "Foundation",
+        "overview": "Die Handlung erzählt von dem Untergang eines galaktischen Imperiums und dem anschließenden Neuaufbau einer interstellaren menschlichen Zivilisation. Als der Visionär Dr. Hari Seldon den drohenden Untergang des Imperiums vorhersagt, wagt er sich mit einer Gruppe treuer Anhänger in die Weiten der Galaxis, um die Foundation zu gründen und zu versuchen, die Zivilisation und ihre Zukunft zu beschützen und zu bewahren. Die herrschenden Cleons – eine lange Linie von Imperator-Klonen – zeigen sich wütend über Haris Behauptungen und befürchten, ihren Einfluss auf die Galaxie zu verlieren. Sie müssen sich mit der realen Bedrohung auseinandersetzen, ihr Vermächtnis für immer zu verlieren."
+      },
+      {
+        "language": {
+          "id": 20,
+          "name": "Greek"
+        },
+        "title": "Θεμέλιο",
+        "overview": "Βασισμένο στα βραβευμένα βιβλία του Ισαάκ Ασίμοφ, το Θεμέλιο καταγράφει τα χρονικά μιας ομάδας εξορίστων στο μνημειώδες ταξίδι τους για να σώσουν την ανθρωπότητα και να ανοικοδομήσουν τον πολιτισμό εν μέσω της πτώσης της Γαλαξιακής Αυτοκρατορίας."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "基地",
+        "overview": "人类蜗居在银河系的一个小角落——太阳系，在围绕太阳旋转的第三颗行星上，生活了十多万年之久。 \r\n　　人类在这个小小的行星（他们称之为“地球”）上，建立了两百多个不同的行政区域（他们称之为“国家”），直到地球上诞生了第一个会思考的机器人。 \r\n　　在机器人的帮助下，人类迅速掌握了改造外星球的技术，开启了恢弘的星际殖民运动；人类在银河系如蝗虫般繁衍扩张，带着他们永不磨灭的愚昧与智慧、贪婪与良知，登上了一个个荒凉的星球，并将银河系卷入漫长的星际战国时代，直至整个银河被统一，一个统治超过2500万个住人行星、疆域横跨十万光年、总计数兆亿人口的庞大帝国崛起——银河帝国。 \r\n　　一个微妙的转折发生在银河帝国建国后的12020年。哈里·谢顿，这个刚满32岁的年轻数学家，开创了“心理史学”，这门学科能用数学公式准确推演全人类的未来——“预言”从此成为一门可以信任的科学，人类由此可以看见未..."
+      },
+      {
+        "language": {
+          "id": 3,
+          "name": "Spanish"
+        },
+        "title": "Fundación",
+        "overview": "Basada en la saga de Isaac Asimov, Fundación retrata a un grupo de exiliados de la galaxia en su épica misión de salvar a la humanidad y reconstruir la civilización."
+      },
+      {
+        "language": {
+          "id": 25,
+          "name": "Czech"
+        },
+        "title": "Nadace",
+        "overview": "Natočeno podle cenami ověnčených románů Isaaca Asimova. Tlupa vyhnanců na monumentální cestě za záchranou lidství a obnovou civilizace uprostřed hroutícího se galaktického imperia."
+      },
+      {
+        "language": {
+          "id": 5,
+          "name": "Italian"
+        },
+        "title": "Fondazione",
+        "overview": "Una serie basata sui celebri romanzi di Isaac Asimov, Fondazione racconta il grandioso viaggio di un gruppo di esiliati con lo scopo di salvare l’umanità e ricostruire la civiltà durante la caduta dell’Impero Galattico."
+      },
+      {
+        "language": {
+          "id": 21,
+          "name": "Korean"
+        },
+        "title": "파운데이션",
+        "overview": "아이작 아시모프의 원작 소설을 바탕으로 한 \"파운데이션\"은 은하제국의 몰락 속에서 인류를 구하고 문명을 재건하기 위한 기념비적인 여정에 나선 망명자 일행에 대한 연대기이다."
+      },
+      {
+        "language": {
+          "id": 23,
+          "name": "Hebrew"
+        },
+        "title": "המוסד",
+        "overview": "סדרת מד\"ב המבוססת על הרומנים עטורי הפרסים מאת אייזיק אסימוב, בכיכוב ג'ארד האריס (\"צ'רנוביל\"), לי פייס, לואו לובל ולייה הארווי (\"מאצ'ו בוכה\", 2021).\r\n\r\nבעתיד שמתרחש באימפריה גלקטית, מתמטיקאי הארי סלדון מפתח את מדע הפסיכו־היסטוריה וחוזה שהאימפריה העצומה עומדת בפני התפוררות. סלדון הוגה רעיון להקמת מוסד שירכז את הידע הטכנולוגי, ומוסד נסתר שיוביל את התוכנית להשבת הסדר ליקום בתוך אלף שנה."
+      },
+      {
+        "language": {
+          "id": 22,
+          "name": "Hungarian"
+        },
+        "title": "Alapítvány",
+        "overview": "Az Isaac Asimov díjnyertes Alapítvány regényei nyomán készült sorozat egy csapat száműzött sorsát követi, ahogy monumentális útjuk során megmentik az emberiséget, újjáépítik a civilizációt, miközben a Galaktikus Birodalom összeomlik."
+      },
+      {
+        "language": {
+          "id": 7,
+          "name": "Dutch"
+        },
+        "title": "Foundation",
+        "overview": "Gebaseerd op de geprezen romans van Isaac Asimov, In Foundation strijdt een groep bannelingen om de mensheid te redden en een nieuwe beschaving op te bouwen tijdens de val van het Galactische Keizerrijk."
+      },
+      {
+        "language": {
+          "id": 16,
+          "name": "Finnish"
+        },
+        "title": "Foundation",
+        "overview": "Tulevaisuudessa ihmiskunta on rakentanut jättimäisen, miljoonia planeettoja sisältävän galaktisen imperiumin pitämään yllä rauhaa.  Tiedemies, matemaatikko ja psykohistorian tutkija Hari Seldon ennustaa imperiumin tuhoutuvan. Kymmenien tuhansien vuosien mittainen kaaos, sota ja synkkyyden kausi voidaan kuitenkin hänen laskelmiensa mukaan lyhentää vain tuhannen vuoden mittaiseksi. Ihmiskunnalla on vielä toivoa Seldonin kehittämänsä Säätiön avulla, vaikkei hänen mallinsa pystykään estämään tulevaa tuhoa kokonaan. Geneettisesti manipuloidun dynastian kolme keisaria, hallitsijan eri ikäiset kloonit, päätyvät karkottamaan Seldonin seuralaisineen tähtikartan laidalle, Terminuksen köyhälle planeetalle., jottei väärää sanomaa julistavan professorin opit vaaranna galaksin rauhaa ja vuosisatoja kestänyttä diktatuuria. Siellä Sheldon seuraajineen alkaa tallentaa ihmiskunnan historiaa, kieliä ja kulttuurieita, jotta romahduksen jälkeinen aika jäisi mahdollisimman lyhyeksi. Säätiö on perustettu."
+      },
+      {
+        "language": {
+          "id": 17,
+          "name": "Turkish"
+        },
+        "title": "Vakıf",
+        "overview": "Foundation; insanların Samanyolu boyunca farklı gezegenlere yayıldığı bir gelecekte geçiyor. Hikâyenin merkezinde ise matematiksel verileri kullanarak geleceği görme yeteneğine sahip bir tarihçi ve matematikçi olan Hari Seldon yer alıyor. Galaksinin dört bir köşesine saçılmış insanları bir arada tutan Galaktik İmparatorluk’un çökmek üzere olduğunu gören Seldon, insanlığın bilgisini ve tarihini yok olmaktan kurtarmak için zorlu bir yolculuğa atılıyor."
+      },
+      {
+        "language": {
+          "id": 39,
+          "name": "Croatian"
+        },
+        "title": "Zaklada",
+        "overview": "Zasnovana na nagrađivanim romanima Isaaca Asimova, FOUNDATION (Zaklada) prati grupu znanstvenika koji, nakon što su izračunali kada će biti kraj civilizacije, odlaze na putovanje kako bi izgradili i sačuvali znanje čovječanstva zbog obnove civilizacije uslijed pada Galaktičkog carstva."
+      },
+      {
+        "language": {
+          "id": 12,
+          "name": "Polish"
+        },
+        "title": "Fundacja",
+        "overview": "W opartym na bestsellerowych powieściach Isaaca Asimova serialu Fundacja grupa wyrzutków musi odbudować cywilizację i ocalić ludzkość w upadku Imperium Galaktycznego."
+      },
+      {
+        "language": {
+          "id": 38,
+          "name": "Catalan"
+        },
+        "title": "La Fundació",
+        "overview": "Lluny en el futur, l'Imperi està a punt d'enfrontar-se a un judici diferent de qualsevol altra cosa a la qual s'hagi enfrontat abans: el principal psico-historiador de la galàxia, Hari Seldon, ha predit diversos mil·lennis de caos. Però pot l'Imperi compensar el desastre abans que comenci?"
+      },
+      {
+        "language": {
+          "id": 26,
+          "name": "Arabic"
+        },
+        "title": "Foundation",
+        "overview": "يروي مسلسل Foundation، المستوحى من روايات Isaac Asimov، قصة مجموعة من المنفيين في رحلتهم لإنقاذ البشرية وإعادة بناء الحضارة في ظلّ سقوط الإمبراطورية المجرية."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Fundação",
+        "overview": "Um grupo de exilados está em uma jornada monumental para salvar a humanidade e reconstruir a civilização em meio à queda do Império Galáctico."
+      },
+      {
+        "language": {
+          "id": 40,
+          "name": "Serbian"
+        },
+        "title": "Задужбина",
+        "overview": "Главна радња серије се одвија у далекој будућности, када Галактичко царство, које обухвата читаву галаксију, почиње да слаби. Хари Селдон, математичар и стручњак за психоисторију, развија нову математичку методу која може предвидети будућност великих популација. Он открива да ће Царство неизбежно пропасти и да ће уследити дуго мрачно доба. \r\nКако би ублажио последице пада Царства и скратио период мрачног доба, Селдон развија план за оснивање Задужбине, групе научника и инжењера који ће чувати знање и културу човечанства. Задужбина је смештена на планети Терминус, далеко од утицаја Царства, и има задатак да очува цивилизацију и припреми је за поновни успон."
+      },
+      {
+        "language": {
+          "id": 14,
+          "name": "Swedish"
+        },
+        "title": "Foundation",
+        "overview": "Baserad på de prisbelönta romanerna av Isaac Asimov, skildrar \"Foundation\" en grupp exiler på deras monumentala resa för att rädda mänskligheten och återuppbygga civilisationen mitt under det Galaktiska Imperiets fall."
+      }
+    ],
+    "year": 2021,
+    "path": "/config/tv/Foundation (2021)",
+    "qualityProfileId": 1,
+    "seasonFolder": false,
+    "monitored": false,
+    "monitorNewItems": "all",
+    "useSceneNumbering": false,
+    "runtime": 53,
+    "tvdbId": 366972,
+    "tvRageId": 0,
+    "tvMazeId": 35951,
+    "tmdbId": 93740,
+    "firstAired": "2021-09-24T00:00:00Z",
+    "lastAired": "2025-09-12T00:00:00Z",
+    "seriesType": "standard",
+    "cleanTitle": "foundation2021",
+    "originalTitle": "Foundation (2021)",
+    "cleanOriginalTitle": "foundation2021",
+    "imdbId": "tt0804484",
+    "titleSlug": "foundation-2021",
+    "rootFolderPath": "/config/tv",
+    "certification": "TV-14",
+    "genres": [
+      "Drama",
+      "Science Fiction"
+    ],
+    "tags": [
+      1
+    ],
+    "added": "2026-11-25T01:00:03Z",
+    "ratings": {
+      "votes": 130659,
+      "value": 7.6
+    },
+    "statistics": {
+      "seasonCount": 4,
+      "episodeFileCount": 0,
+      "episodeCount": 0,
+      "totalEpisodeCount": 31,
+      "sizeOnDisk": 0,
+      "releaseGroups": [],
+      "percentOfEpisodes": 0
+    },
+    "languageProfileId": 1,
+    "id": 2
+  },
+  {
+    "title": "Silo",
+    "alternateTitles": [
+      {
+        "title": "Silos / Silo",
+        "seasonNumber": -1
+      }
+    ],
+    "sortTitle": "silo",
+    "status": "continuing",
+    "ended": false,
+    "overview": "In a ruined and toxic future, thousands live in a giant silo deep underground. After its sheriff breaks a cardinal rule and residents die mysteriously, engineer Juliette starts to uncover shocking secrets and the truth about the silo.",
+    "network": "Apple TV",
+    "airTime": "00:00",
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/3/banner.jpg?h=dc7e1e195f59046b76de",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/403245/banners/6449d56a60674.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/3/poster.jpg?h=5c63feb11ba102edcb87",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/403245/posters/64432dea72673.jpg"
+      },
+      {
+        "coverType": "fanart",
+        "url": "/MediaCover/3/fanart.jpg?h=a7708c38bbad71c79ed7",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/403245/backgrounds/640bc23f1fa80.jpg"
+      },
+      {
+        "coverType": "clearlogo",
+        "url": "/MediaCover/3/clearlogo.png?h=567dc6b5b9859da37e27",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/403245/clearlogo/6455710e48c96.png"
+      }
+    ],
+    "language": {
+      "id": 1,
+      "name": "English"
+    },
+    "originalLanguage": {
+      "id": 1,
+      "name": "English"
+    },
+    "seasonType": "official",
+    "seasons": [
+      {
+        "seasonNumber": 0,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 4,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 1,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 2,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 3,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 4,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 10,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      }
+    ],
+    "seasonTypes": [
+      {
+        "name": "Aired Order",
+        "type": "official",
+        "seasonNumbers": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "episodeCount": 40
+      },
+      {
+        "name": "DVD Order",
+        "type": "dvd",
+        "seasonNumbers": [
+          1,
+          2,
+          3
+        ],
+        "episodeCount": 30
+      }
+    ],
+    "translations": [
+      {
+        "language": {
+          "id": 1,
+          "name": "English"
+        },
+        "title": "Silo",
+        "overview": "In a ruined and toxic future, thousands live in a giant silo deep underground. After its sheriff breaks a cardinal rule and residents die mysteriously, engineer Juliette starts to uncover shocking secrets and the truth about the silo."
+      },
+      {
+        "language": {
+          "id": 3,
+          "name": "Spanish"
+        },
+        "title": "Silo",
+        "overview": "En un futuro ruinoso y tóxico, existe una comunidad en un gigantesco silo subterráneo que alcanza cientos de pisos de profundidad. Allí, las personas viven en una sociedad llena de normas que creen que están destinadas a protegerlas."
+      },
+      {
+        "language": {
+          "id": 2,
+          "name": "French"
+        },
+        "title": "Silo",
+        "overview": "Dans un monde futur dévasté et toxique, des milliers de survivants habitent un gigantesque silo souterrain. Après la transgression d'une règle d'or par leur shérif et la mort mystérieuse de plusieurs résidents, Juliette, une mécanicienne, perce peu à peu les terribles secrets du Silo."
+      },
+      {
+        "language": {
+          "id": 11,
+          "name": "Russian"
+        },
+        "title": "Укрытие",
+        "overview": "В недалёком будущем выжившие 10 тысяч человек живут в огромном бункере глубиной в 144 этажа. Люди верят, что мир мёртв, воздух снаружи отравлен и выходить на поверхность смертельно опасно. Всю информацию они получают с помощью огромных экранов, на которые транслируются изображения с внешних камер. День за днём глядя на безжизненный серый пейзаж, обитатели безропотно подчиняются устоявшимся правилам, главное из которых — никогда не выходить из бункера."
+      },
+      {
+        "language": {
+          "id": 7,
+          "name": "Dutch"
+        },
+        "title": "Silo",
+        "overview": "In een verwoeste en giftige toekomst bestaat er een gemeenschap die in een gigantische silo leeft die honderden verdiepingen diep onder de grond gevestigd is. In deze silo leven mannen en vrouwen in een samenleving vol regels die volgens hen bedoeld zijn om hen te beschermen. Nadat de sheriff een kardinale regel overtreedt en bewoners op mysterieuze wijze sterven, begint ingenieur Juliette schokkende geheimen en de waarheid over de silo te ontdekken."
+      },
+      {
+        "language": {
+          "id": 20,
+          "name": "Greek"
+        },
+        "title": "Silo",
+        "overview": "Η σειρά εξελίσσεται σε ένα τοξικό μέλλον, όπου ο κόσμος δεν είναι πλέον κατοικίσιμος και η μοναδική ελπίδα για τους εναπομείναντες 10.000 ανθρώπους είναι ένα τεράστιο σιλό, που εκτείνεται ένα μίλι μέσα στη γη. Όποιος προσπάθησε να μάθει το γιατί δημιουργήθηκε αυτή η εγκατάσταση, κατέληξε νεκρός."
+      },
+      {
+        "language": {
+          "id": 12,
+          "name": "Polish"
+        },
+        "title": "Silos",
+        "overview": "W zniszczonej i toksycznej przyszłości żyje społeczność zamieszkująca ogromny podziemny silos sięgający kilkaset pięter pod ziemię. Mężczyźni i kobiety żyją tam w społeczeństwie pełnym obostrzeń sądząc, że mają one ich chronić."
+      },
+      {
+        "language": {
+          "id": 30,
+          "name": "Ukrainian"
+        },
+        "title": "Таємниця бункера",
+        "overview": "У занапащеному й токсичному майбутньому група людей живе у велетенській силосній ямі на сотні ярусів углиб. Тамтешні чоловіки й жінки вірять, що всі правила та обмеження запроваджено, щоб їх захищати."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "末日地堡",
+        "overview": "该剧基于休·豪伊所著同名畅销科幻系列小说改编，在一个满目疮痍、有毒物质遍布的未来世界中，成千上万的人居住在深埋在地下的巨大筒仓里。在警长违反了一项基本规则以及有些居民神秘死亡后，工程师朱丽叶开始揭开惊人的秘密和筒仓的真相。"
+      },
+      {
+        "language": {
+          "id": 21,
+          "name": "Korean"
+        },
+        "title": "지하창고 사일로의 비밀",
+        "overview": "황폐해지고 유독한 물질로 가득한 미래, 수백 층 깊이의 지하 깊숙한 곳 거대한 저장고에 존재하는 공동체가 있고, 자기들을 지켜 준다고 믿는 규칙으로 가득한 그 사회에서 사는 남자들과 여자들이 있다."
+      },
+      {
+        "language": {
+          "id": 4,
+          "name": "German"
+        },
+        "title": "Silo",
+        "overview": "In einem gigantischen unterirdischen Bunker kämpft eine Ingenieurin gegen tödliche Lügen, um das Geheimnis über das Ende der Welt aufzudecken."
+      },
+      {
+        "language": {
+          "id": 23,
+          "name": "Hebrew"
+        },
+        "title": "סילו",
+        "overview": "דרמה דיסטופית מבית אפל-טיוי, בכיכוב רבקה פרגוסון (\"משימה בלתי אפשרית\"). בעתיד הרוס ורעיל, קהילה מתקיימת בממגורה תת-קרקעית ענקית שצוללת לעומק מאות קומות; שם, אנשים חיים בחברה מלאה ברגולציות שלדעתם נועדו להגן עליהם."
+      },
+      {
+        "language": {
+          "id": 5,
+          "name": "Italian"
+        },
+        "title": "Silo",
+        "overview": "In un futuro in rovina e tossico, migliaia di persone vivono in un gigantesco silo nel sottosuolo. Dopo che il suo sceriffo ha infranto una regola cardinale e i residenti muoiono misteriosamente, l'ingegnere Juliette inizia a scoprire segreti sconvolgenti e la verità sul silo."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "末日地堡",
+        "overview": "故事背景為一個破敗又充滿毒害的未來世界，使得全球僅存的 1 萬人被迫存於地底。在這個存於一座深入地下數百層樓的深淵的社區「末日地堡」裡，所有人都必須遵群各式各樣「被認為」是保護自己的規則，而其中最大的禁忌與死刑是試圖了解關於「末日地堡」的任何資訊，就會被流放飽受毒氣折磨致死。蕾貝卡飾演一名摯愛被謀殺的工程師茱麗葉，在她悄悄調查謀殺案的同時也將發現這座「末日地堡」背後真正的秘密。"
+      },
+      {
+        "language": {
+          "id": 17,
+          "name": "Turkish"
+        },
+        "title": "Silo",
+        "overview": "İnsanlar yer altında devasa bir siloda yaşamaktadır. Bu siloda onları yeryüzünün toksik ve mahvolmuş dünyasından koruyacağına inanılan pek çok sıkı kural bulunmaktadır."
+      },
+      {
+        "language": {
+          "id": 40,
+          "name": "Serbian"
+        },
+        "title": "Силос",
+        "overview": "У уништеној и токсичној будућности, последња људска заједница живи у огромном подземном силосу који се протеже стотинама спратова дубоко у земљу. Не знају ко је направио силос, колико деценија су под земљом и зашто више нема живота на површини земље. У таквој заједници у којој постоје строга правила која се наводно постављају да их заштите, једна жена и један мушкарац ће почети да сумњају да све није како изгледа и да је све једна велика лаж."
+      },
+      {
+        "language": {
+          "id": 26,
+          "name": "Arabic"
+        },
+        "title": "الصومعة",
+        "overview": "يعيش مجموعة من الأشخاص داخل صومعة عملاقة تحت الأرض، حيث يؤمن كل السكان هناك أن المكان هو الوحيد القادر على حمايتهم من العالم الملوث والمدمر على السطح."
+      },
+      {
+        "language": {
+          "id": 16,
+          "name": "Finnish"
+        },
+        "title": "Siilo",
+        "overview": "Tulevaisuuden myrkkyjen kyllästämässä maailmassa tuhannet ihmiset asuvat jättiläissiilossa maan syvyyksissä. Kun yhteisön seriffi rikkoo tärkeää sääntöä ja siilon asukkaat alkavat kuolla salaperäisesti, mekaanikko Juliette alkaa selvittää järkyttäviä salaisuuksia ja etsiä totuutta siilosta."
+      },
+      {
+        "language": {
+          "id": 13,
+          "name": "Vietnamese"
+        },
+        "title": "Hầm Silo",
+        "overview": "Silo kể về đàn ông và phụ nữ sống trong một silo khổng lồ dưới lòng đất với một số quy định mà họ tin rằng được áp dụng để bảo vệ họ khỏi thế giới độc hại và đổ nát trên bề mặt nơi tất cả các thây ma sinh sống."
+      },
+      {
+        "language": {
+          "id": 14,
+          "name": "Swedish"
+        },
+        "title": "Silo",
+        "overview": "I en framtid fylld av ruiner och giftig miljö, lever tusentals i en jättestor silo djupt under jorden. När deras sheriff bryter mot en kardinalregel och invånare mystiskt dör, börjar teknikern Juliette avslöja chockerande hemligheter samt sanningen om silon."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "O Silo",
+        "overview": "Num mundo futuro tóxico e em ruínas, milhares de pessoas vivem num gigantesco silo subterrâneo. Após a quebra de uma regra fundamental pelo xerife e a misteriosa morte de alguns residentes, a engenheira Juliette Nichols começa a desvendar segredos chocantes e a verdade sobre o silo."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Silo",
+        "overview": "Em um futuro arruinado e tóxico, milhares de pessoas vivem em um silo gigante no subsolo. Depois que seu xerife quebra uma regra fundamental e os moradores morrem misteriosamente, a engenheira Juliette começa a descobrir segredos chocantes e a verdade sobre o silo."
+      },
+      {
+        "language": {
+          "id": 22,
+          "name": "Hungarian"
+        },
+        "title": "A siló",
+        "overview": "Férfiak és nők egy hatalmas földalatti silóban élnek, ahol számos szabály van érvényben, amelyekről azt hiszik, hogy megvédik őket a felszínen lévő mérgező és tönkrement világtól."
+      },
+      {
+        "language": {
+          "id": 37,
+          "name": "Persian"
+        },
+        "title": "سیلو",
+        "overview": "در آینده‌ای ویران و مسموم، هزاران نفر در یک سیلوی غول‌پیکر در اعماق زمین زندگی می‌کنند. پس از اینکه کلانتر آنجا یک قانون اساسی را زیر پا می‌گذارد و ساکنان به طرز مرموزی می‌میرند، مهندس جولیت شروع به کشف اسرار تکان‌دهنده و حقیقت در مورد سیلو می‌کند."
+      },
+      {
+        "language": {
+          "id": 8,
+          "name": "Japanese"
+        },
+        "title": "サイロ",
+        "overview": "サイロと呼ばれる巨大な144階を超える建造物の中に1万人を超える人々が暮らす。科学技術は抑制され、歴史は改竄されている。外部は汚染されて危険であるとされ、人々は出ることはできるが戻ることは出来ない。"
+      },
+      {
+        "language": {
+          "id": 25,
+          "name": "Czech"
+        },
+        "title": "Silo",
+        "overview": "Ve zničené a toxické budoucnosti přebývá v obrovském podzemním silu společenství, které zabírá stovky podzemních podlaží. Muži a ženy tam žijí ve společnosti plné nařízení, o nichž věří, že je mají za úkol chránit."
+      }
+    ],
+    "year": 2023,
+    "path": "/config/tv/Silo",
+    "qualityProfileId": 1,
+    "seasonFolder": false,
+    "monitored": false,
+    "monitorNewItems": "all",
+    "useSceneNumbering": false,
+    "runtime": 51,
+    "tvdbId": 403245,
+    "tvRageId": 0,
+    "tvMazeId": 38052,
+    "tmdbId": 125988,
+    "firstAired": "2023-05-05T00:00:00Z",
+    "lastAired": "2027-09-10T00:00:00Z",
+    "seriesType": "standard",
+    "cleanTitle": "silo",
+    "originalTitle": "Silo",
+    "cleanOriginalTitle": "silo",
+    "imdbId": "tt14688458",
+    "titleSlug": "wool",
+    "rootFolderPath": "/config/tv",
+    "certification": "TV-MA",
+    "genres": [
+      "Drama",
+      "Science Fiction"
+    ],
+    "tags": [
+      2
+    ],
+    "added": "2026-11-25T01:00:04Z",
+    "ratings": {
+      "votes": 256116,
+      "value": 8.1
+    },
+    "statistics": {
+      "seasonCount": 4,
+      "episodeFileCount": 0,
+      "episodeCount": 0,
+      "totalEpisodeCount": 44,
+      "sizeOnDisk": 0,
+      "releaseGroups": [],
+      "percentOfEpisodes": 0
+    },
+    "languageProfileId": 1,
+    "id": 3
+  },
+  {
+    "title": "Breaking Bad",
+    "alternateTitles": [],
+    "sortTitle": "breaking bad",
+    "status": "ended",
+    "ended": true,
+    "overview": "When Walter White, a chemistry teacher, is diagnosed with Stage III cancer and given a prognosis of two years left to live, he chooses to enter a dangerous world of drugs and crime with the intent to secure his family's financial security.",
+    "network": "AMC",
+    "airTime": "21:00",
+    "images": [
+      {
+        "coverType": "banner",
+        "url": "/MediaCover/4/banner.jpg?h=11d8491574928723a7cb",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/graphical/81189-g21.jpg"
+      },
+      {
+        "coverType": "poster",
+        "url": "/MediaCover/4/poster.jpg?h=654177c109680f7222c3",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/posters/81189-10.jpg"
+      },
+      {
+        "coverType": "fanart",
+        "url": "/MediaCover/4/fanart.jpg?h=fedaca230f901f9e7472",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/fanart/original/81189-21.jpg"
+      },
+      {
+        "coverType": "clearlogo",
+        "url": "/MediaCover/4/clearlogo.png?h=3887baaeb0c812aec8ab",
+        "remoteUrl": "https://artworks.thetvdb.com/banners/v4/series/81189/clearlogo/611b4df33bac5.png"
+      }
+    ],
+    "language": {
+      "id": 1,
+      "name": "English"
+    },
+    "originalLanguage": {
+      "id": 1,
+      "name": "English"
+    },
+    "seasonType": "official",
+    "seasons": [
+      {
+        "seasonNumber": 0,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 18,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 1,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 7,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 2,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 3,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 4,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 13,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      },
+      {
+        "seasonNumber": 5,
+        "monitored": false,
+        "statistics": {
+          "episodeFileCount": 0,
+          "episodeCount": 0,
+          "totalEpisodeCount": 16,
+          "sizeOnDisk": 0,
+          "releaseGroups": [],
+          "percentOfEpisodes": 0
+        }
+      }
+    ],
+    "seasonTypes": [
+      {
+        "name": "Aired Order",
+        "type": "official",
+        "seasonNumbers": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "episodeCount": 62
+      },
+      {
+        "name": "DVD Order",
+        "type": "dvd",
+        "seasonNumbers": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "episodeCount": 62
+      }
+    ],
+    "translations": [
+      {
+        "language": {
+          "id": 25,
+          "name": "Czech"
+        },
+        "title": "Perníkový táta",
+        "overview": "Walter White žije spořádaný rodinný život. Všechno se změní, když se tento středoškolský učitel chemie dozví, že je smrtelně nemocný a zbývá mu jen kousek života...\r\n\r\nSeriál o středoškolském profesorovi, který tváří v tvář smrti sejde na šikmou plochu a začne vyrábět drogy, aby zabezpečil rodinu, pochází z dílny televize Sony Pictures. Stal se jedním z nejúspěšnějších seriálů poslední doby a skvěle ho hodnotí také kritika. Jeho atmosféra a žánrové spojení thrilleru, rodinného dramatu a černé komedie může některým divákům připomenout filmy Quentina Tarantina nebo bratří Coenů."
+      },
+      {
+        "language": {
+          "id": 6,
+          "name": "Danish"
+        },
+        "title": "Breaking Bad",
+        "overview": "Efter at være blevet diagnosticeret med kræft og givet blot to år tilbage at leve i forsøger kemilæreren Walter at sikre sin families fremtidige økonomiske situation ved at slå sig sammen med en tidligere studerende, Jesse (Aaron Paul), for at producere og sælge det ulovlige stof amfetamin. Mens Walter langsomt bygger sit imperium op, begynder hans kone at undre sig over hans uregelmæssige adfærd, og politiet sætter jagten ind på kvarterets nye bagmand."
+      },
+      {
+        "language": {
+          "id": 4,
+          "name": "German"
+        },
+        "title": "Breaking Bad",
+        "overview": "Walter White ist ein schlafwandelnd durchs Leben gehender Highschool Chemielehrer. An seinem 50sten Geburtstag wird bei ihm Krebs im Endstadium diagnostiziert. Um die finanzielle Zukunft für seine schwangere Frau und seinen behinderten Sohn zu sichern, und weil er an der Schwelle des Todes nichts mehr zu verlieren hat, beschließt er seine Fähigkeiten als Chemiker gewinnbringend einzusetzen. Gemeinsam mit seinem ehemaligen Schüler Jesse Pinkman beginnt er Methamphetamin zu kochen."
+      },
+      {
+        "language": {
+          "id": 20,
+          "name": "Greek"
+        },
+        "title": "Breaking Bad",
+        "overview": "Ένας καθηγητής χημείας γυμνασίου , ο οποίος πάσχει απο βαριάς μορφής καρκίνο, αποφασίζει να εξασφαλίσει οικονομικά την οικογένειά του παρασκευάζοντας ναρκωτικά. Ο πρωταγωνιστής είναι ο Bryan Cranston που σε συνέντευξή του δήλωσε πως η φράση “breaking bad” σημαίνει όταν κάποιος αποφασίζει να παρεκκλίνει απο τον ίσιο/σωστό δρόμο και να ακολουθήσει τον σκοτεινό. Η σειρά γυρίστηκε κοντά στο Albuquerque, στο Νέο Μεξικό των Η.Π.Α."
+      },
+      {
+        "language": {
+          "id": 1,
+          "name": "English"
+        },
+        "title": "Breaking Bad",
+        "overview": "When Walter White, a chemistry teacher, is diagnosed with Stage III cancer and given a prognosis of two years left to live, he chooses to enter a dangerous world of drugs and crime with the intent to secure his family's financial security."
+      },
+      {
+        "language": {
+          "id": 16,
+          "name": "Finnish"
+        },
+        "title": "Breaking Bad",
+        "overview": "Parhaan miespuolisen draamanäyttelijän Emmyn voittanut Bryan Cranston esittää Walter Whitea, taitavaa kemistiä, joka on päätynyt kohtalon oikuista opettajaksi ja osa-aikaiseksi autopesulatyöntekijäksi. Kaikki muuttuu, kun Walter kuulee sairastavansa parantumatonta syöpää. Hän miettii keinoja turvata perheensä toimeentulo jatkossakin ja keksii yllättävän ratkaisun: huumekaupan. Walter ottaa kemistintaitonsa käyttöön ja lähtee rikoksen poluille johtoajatuksenaan, ettei hänellä ole mitään hävittävää. Vaarallisiin huumekuvioihin sekaantuminen ei kuitenkaan tee kiltistä Walterista hirviötä, päinvastoin."
+      },
+      {
+        "language": {
+          "id": 2,
+          "name": "French"
+        },
+        "title": "Breaking Bad",
+        "overview": "La vie de Walter White, professeur de chimie dans un lycée, est bouleversée lorsqu'il apprend qu'il est atteint d'un cancer en phase terminale. Une nouvelle qui le sort de la torpeur de son quotidien et l'amène à prendre des mesures radicales pour anticiper l'avenir de sa famille."
+      },
+      {
+        "language": {
+          "id": 23,
+          "name": "Hebrew"
+        },
+        "title": "שובר שורות",
+        "overview": "סדרת דרמה המתמקדת בוולטר וויט (בריאן קראנסטון - מלקולם באמצע), מורה לכימיה בתיכון\r\nשסובל ממקרה חמור של משבר אמצע החיים, בנוסף הוא מתבשר שהינו גוסס ממחלה קשה.\r\nעל מנת לממן את הטיפולים היקרים ולדאוג לעתיד משפחתו הוא חובר לתלמיד לשעבר\r\nוהופך ליצרן וסוחר במתאמפטמין (קריסטל מת')."
+      },
+      {
+        "language": {
+          "id": 22,
+          "name": "Hungarian"
+        },
+        "title": "Totál szívás",
+        "overview": "Walter (Bryan Cranstom), a kémiatanár az 50. születésnapján tudja meg, hogy végső stádiumú tüdőrákban szenved és alig egy éve van hátra. Szereti a várandós feleségét és gondozásra szoruló tinédzser fiát, ezért úgy dönt, hátralevő idejében a lehető legtöbb pénzt gyűjti össze. Erre azonban csak a törvény másik oldalán van lehetősége, ezért szövetkezik egykori, drogdíler diákjával és belefognak a metamfetamin gyártásába. Hamar kiderül, hogy Walterrel ellentétben Jesse egy pancser, és már az első üzletkötésnél összehoz másfél hullát. Walter elindul a lejtőn, ahol nincs megállás."
+      },
+      {
+        "language": {
+          "id": 5,
+          "name": "Italian"
+        },
+        "title": "Breaking Bad",
+        "overview": "Un insegnante di chimica con un cancro allo stadio terminale comincia a produrre e spacciare metanfetamina con un suo ex studente per assicurare un futuro alla famiglia."
+      },
+      {
+        "language": {
+          "id": 21,
+          "name": "Korean"
+        },
+        "title": "브레이킹 배드"
+      },
+      {
+        "language": {
+          "id": 7,
+          "name": "Dutch"
+        },
+        "title": "Breaking Bad",
+        "overview": "Chemieleraar Walter White heeft een hectische privéleven. Alles verandert wanneer er vastgesteld wordt dat Walter longkanker heeft. Met nog maar een paar jaar te leven krijgt hij hulp van één van zijn chemiestudenten om methamfetamines te maken en te verkopen. Niets zal Walter nog stoppen om ervoor te zorgen dat zijn gezin het goed heeft als hij er niet meer is."
+      },
+      {
+        "language": {
+          "id": 12,
+          "name": "Polish"
+        },
+        "title": "Breaking Bad",
+        "overview": "Głównym bohaterem \"Breaking Bad\" jest Walter White (Bryan Cranston), nauczyciel chemii mieszkający w Nowym Meksyku wraz z żoną (Anna Gunn) oraz nastoletnim synem (RJ Mitte) cierpiącym na porażenie mózgowe. Kiedy u Waltera zostaje zdiagnozowany rak w trzecim stadium, lekarze rokują, że pozostały mu dwa lata życia. Dzięki tym prognozom Walter wyzbywa się wszelkich lęków i pragnąc zabezpieczyć swoją rodzinę finansowo decyduje się wkroczyć do niebezpiecznego świata narkotyków i zbrodni. Serial ukazuje jak śmiertelna diagnoza jaką postawiono White'owi, zwyczajnemu mężczyźnie z typowymi, codziennymi problemami zmienia go z łagodnego domatora w trzon narkotykowej branży."
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Breaking Bad: Ruptura Total",
+        "overview": "Um professor do secundário com cancro do pulmão terminal junta-se a um ex-aluno para fabricar e vender metanfetaminas como forma de garantir o futuro da sua família."
+      },
+      {
+        "language": {
+          "id": 11,
+          "name": "Russian"
+        },
+        "title": "Во все тяжкие",
+        "overview": "Знакомьтесь, Уолтер Уайт, преподаватель химии в университе. У него есть жена и сын-инвалид, жена ждет ещё одного ребенка. Уолт уже не молод и в этом возрасте часто бывают кризисы, тем более нужно кормить семью, а на зарплату преподавателя не разгуляешься, поэтому он вынужден подрабатывать на автомойке, где его же студенты над ним насмехаются. После того, как Уолту ставят диагноз - неоперабельный рак лёгких, вместе со своим бывшим учеником он решает открыть подпольную лабораторию по приготовлению наркотиков. Ему больше нечего терять, да и свояк постоянно говорит, что метамфетамин приносит огромные деньги. Кто ещё может приготовить чистейший метамфетамин, как не учитель химии?"
+      },
+      {
+        "language": {
+          "id": 3,
+          "name": "Spanish"
+        },
+        "title": "Breaking Bad",
+        "overview": "Tras cumplir 50 años, Walter White (Bryan Cranston), un profesor de química de un instituto de Albuquerque, Nuevo México, se entera de que tiene un cáncer de pulmón incurable. Casado con Skyler (Anna Gunn) y con un hijo discapacitado (RJ Mitte), la brutal noticia lo impulsa a dar un drástico cambio a su vida: decide, con la ayuda de un antiguo alumno (Aaron Paul), fabricar anfetaminas y ponerlas a la venta. Lo que pretende es liberar a su familia de problemas económicos cuando se produzca el fatal desenlace."
+      },
+      {
+        "language": {
+          "id": 14,
+          "name": "Swedish"
+        },
+        "title": "Breaking Bad",
+        "overview": "Walter White, en alldaglig high school-kemilärare i 50-årsåldern som även extraknäcker på en biltvätt  lever ett stillsamt liv, i ett oengagerat äktenskap med sin gravida, TV-shoppande fru Skyler  och deras tonårige son Walter Jr., som lider av en lätt CP-skada När Walt Senior blir diagnostiserad med lungcancer, bestämmer han sig för att slå sig in på den brottsliga banan, för att kunna få ihop ett kapital att lämna efter sig vid sin kommande död. Han sätter upp ett \"meth lab\" och kokar metamfetamin tillsammans med sin tidigare elev, Jesse Pinkman."
+      },
+      {
+        "language": {
+          "id": 17,
+          "name": "Turkish"
+        },
+        "title": "Breaking Bad",
+        "overview": "Walter, eşi ve engelli oğlu Jr. ile New Mexico'da tüm hayatını kurallara göre yaşayan kendi halinde bir kimya öğretmeniyken, ölümcül safhada akciğer kanseri olduğunu öğrenir. Yaşamak için iki senesi kalmıştır. Bu haberle sarsılan White, hayatının denklemini değiştirir. Tüm günlük endişelerden ve toplumun dayattığı sınırlamalardan sıyrılarak yeni bir adama dönüşür... Kimya bilgilerini farklı bir neden için, uyuşturucu üretip satmak için kullanan bir adam. Amacı ölümünden sonra ailesinin geçinebilmesini sağlayacak parayı kazanmaktır. Ancak işler kontrolden çıkar."
+      },
+      {
+        "language": {
+          "id": 10,
+          "name": "Chinese"
+        },
+        "title": "绝命毒师",
+        "overview": "《絕命毒師》（英語：Breaking Bad）是一部美國電視連續劇，由文斯·吉利根（Vince Gilligan）創作和製作[1]。本劇由美國及加拿大地區的有線電視頻道AMC原創和播映。最初首播於2008年1月20日，檔期處於夏季劇時段，至2013年9月29日播出大結局（第五季第16集），共播出五季62集。第五季，亦是本劇的最後一季，共16集，於2012年前半年開始製作[2]，分二為上下半季播放，下半季首播日期為2013年8月11日。\r\n絕命毒師的主要拍攝點為美國新墨西哥州阿布奎基（Albuquerque, New Mexico），講述高中化學教師瓦特·懷特（Walter White）的犯罪故事。他患上了末期肺癌，加上事業不如意，在化學的天份才能無法發揮之下而人生陷入低谷，絕望的他協同曾受教於他的傑西·平克曼（Jesse Pinkman）製作及販賣冰毒，希望在他死後留下金錢解決他家庭面對的迫切財務危機。\r\n該劇贏得黃金時段艾美獎十個獎項，包括主演布萊恩·科蘭斯頓（沃爾特·懷特）蟬聯三次最佳男主演，兩次最佳配角——亞倫·保爾（傑西·平克曼）最佳女配角，安娜·岡（斯凱勒）。 2013年9月，在歷經兩度提名卻鎩羽而歸後，《絕命毒師》終於贏得第65屆艾美獎最佳劇集獎項。"
+      },
+      {
+        "language": {
+          "id": 42,
+          "name": "Estonian"
+        },
+        "title": "Halvale teele"
+      },
+      {
+        "language": {
+          "id": 18,
+          "name": "Portuguese"
+        },
+        "title": "Breaking Bad",
+        "overview": "O drama \"Breaking Bad\" narra a história de Walter White (Bryan Cranston), um humilde professor de química que vê sua vida se transformar quando descobre ser portador de um câncer terminal. Com um passado brilhante como pesquisador, Walter amarga agora uma terrível situação financeira trabalhando como professor em uma escola de ensino médio. Com seu modesto salário sustenta a esposa Skyler (Anna Gunn) e seu filho Walter Jr. (RJ Mitte), que sofre de paralisia cerebral. Walter fica desesperado ao perceber que sua família irá passar necessidades após sua morte e decide que fará qualquer coisa para que eles não sofram com a falta de dinheiro. Impulsionado pelo medo e por desejo de oferecer dignidade à Skyler e Jr. ele começa a usar suas habilidades em química a favor do crime, montando um laboratório de drogas para financiar seus anseios. Com uma trama intensa e emocionante a série mostra que nesse enredo não existem vilões nem mocinhos."
+      },
+      {
+        "language": {
+          "id": 39,
+          "name": "Croatian"
+        },
+        "title": "Na putu prema dolje",
+        "overview": "Kad Walter White, učitelj kemije, sazna da ima rak u 3. stadiju i da mu je preostalo dvije godine života, on odluči ući u opasan svijet droge i kriminala s namjerom da osigura financijsku sigurnost svoje obitelji."
+      },
+      {
+        "language": {
+          "id": 24,
+          "name": "Lithuanian"
+        },
+        "title": "Breaking Bad",
+        "overview": "Chemijos mokytojui Walteriui White'ui diagnozavus III stadijos vėžį ir prognozavus, kad liko gyventi dveji metai, jis nusprendžia 5sivelti į pavojingą narkotikų ir nusikaltimų pasaulį, siekdamas užtikrinti savo šeimos finansinį saugumą."
+      },
+      {
+        "language": {
+          "id": 26,
+          "name": "Arabic"
+        },
+        "title": "اختلال ضال",
+        "overview": "مُدرس كيمياء يُشَخَّص بسرطان الرئة يلجأ لصنع وبيع المخدرات ليؤمِّن مستقبل عائلته."
+      },
+      {
+        "language": {
+          "id": 40,
+          "name": "Serbian"
+        },
+        "title": "Чиста хемија",
+        "overview": "Радња је смештена у Албукеркију, у Новом Мексику, САД. Главни лик, Волтер Вајт, је професор хемије у средњој школи, који се окреће другој страни закона да би прехранио трудну жену и сина са церебралном парализом, након што му је постављена дијагноза рака плућа у поодмаклој фази. Заједно са бившим учеником Џесијем Пинкменом почео је да производи и продаје метамфетамин, да би финансијски обезбедио породицу пре него што умре."
+      },
+      {
+        "language": {
+          "id": 30,
+          "name": "Ukrainian"
+        },
+        "title": "Пуститися берега",
+        "overview": "Шкільний учитель хімії Волтер Вайт дізнається, що хворий на рак легенів. З огляду на складний фінансовий стан справ сім'ї, а також перспективи, Волтер вирішує зайнятися виготовленням метамфетаміну. Для цього він залучає свого колишнього учня Джессі Пінкмана, колись виключеного зі школи за активного сприяння Вайта. Пінкман сам займався «варінням мету», але напередодні, в ході рейду УБН, він позбувся напарника і лабораторії."
+      },
+      {
+        "language": {
+          "id": 35,
+          "name": "Romanian"
+        },
+        "title": "Breaking Bad",
+        "overview": "Walter White, un profesor de chimie, este diagnosticat cu cancer în stadiul III și, după ce i se spune că mai are aproximativ doi ani de trăit, alege să intre într-o lume periculoasă a drogurilor și criminalității, cu intenția de a asigura stabilitatea financiară a familiei sale."
+      }
+    ],
+    "year": 2008,
+    "path": "/config/tv/Breaking Bad",
+    "qualityProfileId": 1,
+    "seasonFolder": false,
+    "monitored": false,
+    "monitorNewItems": "all",
+    "useSceneNumbering": false,
+    "runtime": 48,
+    "tvdbId": 81189,
+    "tvRageId": 18164,
+    "tvMazeId": 169,
+    "tmdbId": 1396,
+    "firstAired": "2008-01-20T00:00:00Z",
+    "lastAired": "2013-09-29T00:00:00Z",
+    "seriesType": "standard",
+    "cleanTitle": "breakingbad",
+    "originalTitle": "Breaking Bad",
+    "cleanOriginalTitle": "breakingbad",
+    "imdbId": "tt0903747",
+    "titleSlug": "breaking-bad",
+    "rootFolderPath": "/config/tv",
+    "certification": "TV-MA",
+    "genres": [
+      "Crime",
+      "Drama",
+      "Thriller",
+      "Western"
+    ],
+    "tags": [
+      2
+    ],
+    "added": "2026-11-25T01:00:05Z",
+    "ratings": {
+      "votes": 2708403,
+      "value": 9.5
+    },
+    "statistics": {
+      "seasonCount": 5,
+      "episodeFileCount": 0,
+      "episodeCount": 0,
+      "totalEpisodeCount": 80,
+      "sizeOnDisk": 0,
+      "releaseGroups": [],
+      "percentOfEpisodes": 0
+    },
+    "languageProfileId": 1,
+    "id": 4
+  }
+]
