@@ -1,0 +1,53 @@
+[
+  {
+    "id": 1,
+    "name": "NZBgeek",
+    "enable": true,
+    "protocol": "usenet",
+    "privacy": "private",
+    "capabilities": {
+      "limitsMax": 100,
+      "limitsDefault": 100,
+      "categories": [
+        {"id": 2000, "name": "Movies"},
+        {"id": 5000, "name": "TV"}
+      ],
+      "supportsRawSearch": true,
+      "searchParams": ["q"],
+      "tvSearchParams": ["q", "season", "ep", "imdbId", "tvdbId"],
+      "movieSearchParams": ["q", "imdbId", "tmdbId"]
+    }
+  },
+  {
+    "id": 2,
+    "name": "DrunkenSlug",
+    "enable": true,
+    "protocol": "usenet",
+    "privacy": "private",
+    "capabilities": {
+      "limitsMax": 200,
+      "limitsDefault": 100,
+      "categories": [{"id": 5000, "name": "TV"}],
+      "supportsRawSearch": false,
+      "searchParams": ["q"],
+      "tvSearchParams": ["q", "season", "ep", "tvdbId"],
+      "movieSearchParams": []
+    }
+  },
+  {
+    "id": 3,
+    "name": "SomeTracker",
+    "enable": true,
+    "protocol": "torrent",
+    "privacy": "public",
+    "capabilities": {"categories": [{"id": 5000, "name": "TV"}], "supportsRawSearch": true}
+  },
+  {
+    "id": 4,
+    "name": "DisabledNzb",
+    "enable": false,
+    "protocol": "usenet",
+    "privacy": "private",
+    "capabilities": {"categories": []}
+  }
+]
