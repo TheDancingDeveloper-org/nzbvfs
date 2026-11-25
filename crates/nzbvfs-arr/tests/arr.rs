@@ -54,9 +54,9 @@ fn mock(routes: Vec<(&str, u16, String)>) -> (String, Seen) {
     (url, seen)
 }
 
-fn fixture(name: &str) -> String {
+fn fixture_in(dir: &str, name: &str) -> String {
     let p = format!(
-        "{}/../../tools/arr-sync/tests/fixtures/sonarr_v4/{name}",
+        "{}/../../tools/arr-sync/tests/fixtures/{dir}/{name}",
         env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read_to_string(p).unwrap()
@@ -70,26 +70,63 @@ fn status(v: &str) -> String {
     json!({"appName": "Sonarr", "version": v}).to_string()
 }
 
-// T1
-#[test]
-fn t1_parses_v4_payloads() {
+fn t1_parses(dir: &str, episode_series: i64, series_count: usize, tags: usize) {
     let (url, _) = mock(vec![
-        ("GET /api/v3/series", 200, fixture("series_disk.json")),
-        ("GET /api/v3/tag", 200, fixture("tags_disk.json")),
-        ("GET /api/v3/episode", 200, fixture("episodes_disk.json")),
+        (
+            "GET /api/v3/series",
+            200,
+            fixture_in(dir, "series_disk.json"),
+        ),
+        ("GET /api/v3/tag", 200, fixture_in(dir, "tags_disk.json")),
+        (
+            "GET /api/v3/episode",
+            200,
+            fixture_in(dir, "episodes_disk.json"),
+        ),
         (
             "GET /api/v3/episodefile",
             200,
-            fixture("episodefiles_disk.json"),
+            fixture_in(dir, "episodefiles_disk.json"),
         ),
     ]);
     let c = SonarrV3::new(inst(&url, Side::Nzb));
     let series = c.list_series().unwrap();
-    assert_eq!(series.len(), 4);
+    assert_eq!(series.len(), series_count);
     assert_eq!(series[0]["title"], "Breaking Bad");
-    assert_eq!(c.list_tags().unwrap().len(), 3);
-    assert!(!c.list_episodes(1).unwrap().is_empty());
-    assert!(!c.list_episode_files(1).unwrap().is_empty());
+    assert_eq!(c.list_tags().unwrap().len(), tags);
+    assert!(!c.list_episodes(episode_series).unwrap().is_empty());
+    assert!(!c.list_episode_files(episode_series).unwrap().is_empty());
+}
+
+// T1
+#[test]
+fn t1_parses_v4_payloads() {
+    t1_parses("sonarr_v4", 1, 4, 3);
+}
+
+// T1 against the v5 recordings
+#[test]
+fn t1_parses_v5_payloads() {
+    t1_parses("sonarr_v5", 1, 4, 3);
+}
+
+#[test]
+fn t1_v5_nzb_payloads_parse() {
+    let (url, _) = mock(vec![
+        (
+            "GET /api/v3/series",
+            200,
+            fixture_in("sonarr_v5", "series_nzb.json"),
+        ),
+        (
+            "GET /api/v3/episode",
+            200,
+            fixture_in("sonarr_v5", "episodes_nzb.json"),
+        ),
+    ]);
+    let c = SonarrV3::new(inst(&url, Side::Nzb));
+    assert_eq!(c.list_series().unwrap().len(), 4);
+    assert!(!c.list_episodes(4).unwrap().is_empty());
 }
 
 #[test]
