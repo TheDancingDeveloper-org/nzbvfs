@@ -452,3 +452,34 @@ Result in the fake-source test: slowest stream ≥ 0.7× the mean, amp ≤ 1.3.
 Not yet measured on Node B (`nzbvfs-bench-ab12.sh nzb-nntp proxy 1 120`).
 Related: WI-4445 (fetch failures at 12 streams) is not addressed here beyond
 lower in-flight load per stream; the failure causes are not investigated.
+
+## nntp-proxy A/B: proxy vs direct, 2026-11-22
+
+Question: does routing article fetches through `nntp-proxy` cost throughput
+against direct provider connections? Sources: the handover pages
+[nntp-and-proxy.md](internal/handover/2026-11-23/nntp-and-proxy.md) and
+[performance-history.md](internal/handover/2026-11-23/performance-history.md)
+(timeline row "Controlled proxy vs direct"), and the current summary in
+[current/findings.md](current/findings.md) section 3.
+
+Method: Node B against the real providers (Frugal), on the throwaway bench
+instance (same image, empty cache, catalogue copy, auditor off). Equal
+connection counts on both paths (59 connections in the controlled re-run),
+fresh never-read offsets inside the files, variants alternated, cold reads
+through FUSE with `dd bs=1M`.
+
+Numbers, as recorded:
+
+| Comparison | Result |
+| --- | --- |
+| Proxy vs direct, equal connections | Proxy as fast or faster than direct (no per-run figures recorded in the handover pages) |
+| Client matrix through the proxy (12 readers x 32 MiB, cold, depth 1) | nzb-nntp 26.0 MiB/s delivered, a4f 17.7, Atlas 12.9 |
+| Controlled re-run through the proxy (59 connections, alternated) | nzb-nntp 17–23 MiB/s, a4f 17–20 MiB/s |
+| Warm proxy connections | About 200 TLS-authenticated idle connections, so no per-article TLS or AUTH |
+| Retracted figure | "Direct 26 MiB/s" was provider caching (re-read articles, about 4x faster), not direct throughput |
+
+Conclusion: the proxy is as fast or faster than direct connections. The
+proxy stays. Production runs nzb-nntp at depth 1 (ops #760, 63287433).
+
+Caveats: one source and one sample per row. The proxy-vs-direct run figures
+were not kept in the handover pages, so only the conclusion is recorded here.
