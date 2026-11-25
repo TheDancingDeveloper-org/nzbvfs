@@ -33,6 +33,12 @@ pub enum CatalogError {
     Corrupt(String),
     /// The database was written by a newer schema than this binary knows.
     SchemaTooNew { found: u32, supported: u32 },
+    /// Candidate sets are off: the `candidates.enabled` flag is off and no
+    /// candidate table exists.
+    CandidatesDisabled,
+    /// A slot or candidate id names nothing, or the candidate is not
+    /// eligible for the operation.
+    Candidate(String),
 }
 
 impl fmt::Display for CatalogError {
@@ -57,6 +63,8 @@ impl fmt::Display for CatalogError {
                 f,
                 "catalogue schema version {found} is newer than supported {supported}"
             ),
+            CatalogError::CandidatesDisabled => f.write_str("candidate sets are disabled"),
+            CatalogError::Candidate(detail) => write!(f, "candidate: {detail}"),
         }
     }
 }
