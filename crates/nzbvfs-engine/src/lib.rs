@@ -21,6 +21,8 @@ mod layout;
 mod member;
 mod open;
 mod prefetch;
+pub mod prewarm;
+mod prewarm_glue;
 pub mod probe;
 mod rar5_crypt;
 mod rar_layout;
@@ -43,6 +45,7 @@ pub use layout::{
 };
 pub use member::Member;
 pub use prefetch::{PrefetchStats, SCALING_BUCKET, StreamStat, TTFB_BUCKETS_S, WasteCause};
+pub use prewarm_glue::MemberFetcher;
 pub use recovery::{
     BACKGROUND_REPAIRS, Damage, NullRepairSink, ParityFileLayout, ParityLayout, RepairFailure,
     RepairOutcome, RepairPolicy, RepairSession, RepairState, RepairStatus, StreamSettings,

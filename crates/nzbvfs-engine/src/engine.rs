@@ -36,6 +36,7 @@ pub struct Engine<S: ByteSource> {
     repair: Option<RepairPolicy>,
     prefetch: Option<PrefetchPool>,
     probe: Option<Arc<ProbeStore>>,
+    prewarm: Option<crate::prewarm::Prewarmer>,
     probe_limit: Arc<Semaphore>,
     probe_jobs: Mutex<Vec<JoinHandle<()>>>,
     recheck: Arc<crate::suspect::RecheckQueue>,
@@ -133,6 +134,7 @@ impl<S: ByteSource> Engine<S> {
             repair: None,
             prefetch: None,
             probe: None,
+            prewarm: None,
             probe_limit: Arc::new(Semaphore::new(DEFAULT_PROBE_CONCURRENCY)),
             probe_jobs: Mutex::new(Vec::new()),
             recheck: Arc::default(),
@@ -150,6 +152,7 @@ impl<S: ByteSource> Engine<S> {
             repair: Some(repair),
             prefetch: None,
             probe: None,
+            prewarm: None,
             probe_limit: Arc::new(Semaphore::new(DEFAULT_PROBE_CONCURRENCY)),
             probe_jobs: Mutex::new(Vec::new()),
             recheck: Arc::default(),
@@ -229,6 +232,18 @@ impl<S: ByteSource> Engine<S> {
     pub fn with_probe_store(mut self, store: Arc<ProbeStore>) -> Self {
         self.probe = Some(store);
         self
+    }
+
+    /// Pre-warm the next member of each streamed member (WI-4491). Call
+    /// before any release is opened.
+    pub fn with_prewarm(mut self, prewarmer: crate::prewarm::Prewarmer) -> Self {
+        self.prewarm = Some(prewarmer);
+        self
+    }
+
+    /// The pre-warm, for its `nzbvfs_prewarm_total` metric.
+    pub fn prewarm(&self) -> Option<&crate::prewarm::Prewarmer> {
+        self.prewarm.as_ref()
     }
 
     /// Probe at most `n` members at once in the background intake pass
@@ -462,6 +477,10 @@ impl<S: ByteSource> Engine<S> {
     fn attach_probe_sync(&self, release_id: &str, members: &[Arc<Member<S>>]) {
         for member in members {
             member.attach_recheck(self.recheck.clone(), release_id.to_string());
+            if let Some(prewarmer) = &self.prewarm {
+                let key = crate::prewarm::MemberKey::new(release_id, member.name());
+                member.attach_prewarm(prewarmer.clone(), key);
+            }
         }
         if let Some(store) = &self.probe {
             for (index, member) in members.iter().enumerate() {

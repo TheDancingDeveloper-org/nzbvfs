@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::ReadError;
 use crate::layout::{Chunk, MemberLayout};
+use crate::prewarm::{MemberKey, Prewarmer};
 use crate::probe::ProbeStore;
 use crate::rar5_crypt::{self, BLOCK};
 use crate::source::ByteSource;
@@ -18,6 +19,8 @@ pub struct Member<S: ByteSource> {
     probe: OnceLock<(Arc<ProbeStore>, String)>,
     /// The engine's re-check queue and this member's release id, once attached.
     suspect: OnceLock<(Arc<crate::suspect::RecheckQueue>, String)>,
+    /// The next-member pre-warm and this member's key in it, once attached.
+    prewarm: OnceLock<(Prewarmer, MemberKey)>,
 }
 
 impl<S: ByteSource> Member<S> {
@@ -43,6 +46,7 @@ impl<S: ByteSource> Member<S> {
             key,
             probe: OnceLock::new(),
             suspect: OnceLock::new(),
+            prewarm: OnceLock::new(),
         }
     }
 
@@ -54,6 +58,11 @@ impl<S: ByteSource> Member<S> {
     /// Queue the release for a full re-check when a read proves it incomplete.
     pub(crate) fn attach_recheck(&self, queue: Arc<crate::suspect::RecheckQueue>, release: String) {
         let _ = self.suspect.set((queue, release));
+    }
+
+    /// Pre-warm the member after this one while it is being streamed.
+    pub(crate) fn attach_prewarm(&self, prewarmer: Prewarmer, key: MemberKey) {
+        let _ = self.prewarm.set((prewarmer, key));
     }
 
     pub fn name(&self) -> &str {
@@ -74,6 +83,9 @@ impl<S: ByteSource> Member<S> {
     /// round-robin turns from live streams (WI-4442). Reads still work and
     /// start a fresh run.
     pub fn stop_prefetch(&self) {
+        if let Some((prewarmer, key)) = self.prewarm.get() {
+            prewarmer.stream_stopped(key);
+        }
         for volume in &self.volumes {
             volume.stop_prefetch();
         }
@@ -98,6 +110,9 @@ impl<S: ByteSource> Member<S> {
             }
         }
         let result = self.read_uncached(offset, buf).await;
+        if let (Ok(read), Some((prewarmer, key))) = (&result, self.prewarm.get()) {
+            prewarmer.note_read(key, offset, *read as u64);
+        }
         if let (Err(error), Some((queue, release))) = (&result, self.suspect.get())
             && crate::suspect::is_suspect_failure(error)
         {
