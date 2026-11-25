@@ -46,7 +46,7 @@ the flag wins.
 | `--buffer-ahead` | 30s | Buffer kept ahead of playback |
 | `--startup` | 4s | Startup burst |
 | `--resume` | 2s | Buffer needed to resume after a stall |
-| `--seek` | none | `none`, `scrub` (2 or 3 seeded jumps) or `back` (30 s back, once) |
+| `--seek` | none | `none`, `scrub` (2 or 3 seeded jumps), `back` (30 s back, once) or `back-random` (cold rewind, below) |
 | `--stagger` | 1s | Delay between stream starts |
 | `--api` | `$NZBVFS_BENCH_API`, else off | The nzbvfs API (e.g. `http://<host>:<port>`) for `/health` and `/metrics`; `""` turns it off |
 | `--metrics-interval` | 10s | How often `/metrics` is scraped during the run |
@@ -177,6 +177,12 @@ The harness deadline is the stream duration plus 120 s.
   stream. ENOTCONN aborts the run with exit code 3.
 - Seeks are user actions. A seek discards the buffer and measures startup again;
   the seek latency is recorded.
+- `--seek back-random` (WI-4444) is the cold rewind. Each stream's ledger window grows
+  by a lead of 1800 s of content. Playback starts after the lead, and 2 or 3 seeded
+  jumps land 120 s to 1800 s of content behind the origin, inside the lead that nothing
+  has read, so the target is outside the cache. A jump never re-reads a chunk. The
+  report gives each seek `latency_s` (seek until playback resumes), `distance_s`, and
+  `underruns_after` / `underrun_s_after` (stalls up to the next seek).
 - Reads wrap to a random unread chunk at end of file.
 
 ## Safety

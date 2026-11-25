@@ -231,3 +231,13 @@ def test_t10_an_explicit_file_with_no_room_is_refused(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="no cold range left"):
         prepare(args, commit=False)
+
+
+def test_back_random_window_is_larger_by_the_lead() -> None:
+    from nzbvfs_bench.player import PlayConfig
+
+    cfg = PlayConfig(
+        bitrate_bps=1000.0, duration_s=100.0, seek="back-random", back_min_s=10.0, back_max_s=40.0
+    )
+    assert cfg.lead_bytes_for(2000.0) == 80_000
+    assert window_bytes(100.0, 2000.0) + cfg.lead_bytes_for(2000.0) > window_bytes(100.0, 2000.0)

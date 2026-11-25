@@ -131,6 +131,9 @@ def stream_record(
                 "from_offset": seek.from_offset,
                 "to_offset": seek.to_offset,
                 "latency_s": seek.latency_s,
+                "distance_s": seek.distance_s,
+                "underruns_after": seek.underruns_after,
+                "underrun_s_after": seek.underrun_s_after,
             }
             for seek in result.seeks
         ],
