@@ -15,7 +15,7 @@ use nzbvfs_article::telemetry::Phase;
 
 use crate::error::{OpenError, ReadError, invalid};
 use crate::layout::{SegmentRef, VolumeLayout};
-use crate::prefetch::{Lane, PrefetchPool, WasteCause};
+use crate::prefetch::{Landed, Lane, PrefetchPool, WasteCause, lock_landed};
 use crate::recovery::{RepairFailure, RepairSession};
 use crate::source::{ByteSource, Decoded, MessageId, SizeHint};
 
@@ -120,6 +120,10 @@ struct Prefetch {
     /// Queued or started articles no reader has read yet: each is either
     /// counted useful when read or wasted when the run is abandoned.
     pending: HashMap<usize, u64>,
+    /// The articles of `pending` whose background fetch has completed. Only
+    /// these were fetched, so only these can be wasted: a planned fetch that
+    /// was dropped before it started cost nothing (WI-4681).
+    landed: Landed,
     /// The members of `pending` queued as open burst, to count apart.
     burst_pending: HashSet<usize>,
     /// The open-time burst has been queued for this volume.
@@ -142,10 +146,15 @@ impl Prefetch {
 
     /// Articles prefetched and never read, when their run is abandoned.
     fn abandon_pending(&mut self, cause: WasteCause) {
-        let wasted = self.pending.len() as u64;
+        let landed = std::mem::take(&mut *lock_landed(&self.landed));
         let burst = std::mem::take(&mut self.burst_pending);
-        let (mut burst_bytes, mut other_bytes) = (0u64, 0u64);
+        let (mut wasted, mut burst_bytes, mut other_bytes) = (0u64, 0u64, 0u64);
         for (index, bytes) in self.pending.drain() {
+            // Never fetched: it was dropped from the queue before it started.
+            if !landed.contains(&index) {
+                continue;
+            }
+            wasted += 1;
             if burst.contains(&index) {
                 burst_bytes += bytes;
             } else {
@@ -237,12 +246,15 @@ impl<S: ByteSource> Volume<S> {
     /// when the source keeps what it fetches (the segment cache); without one
     /// the prefetched bytes would be discarded.
     pub fn attach_prefetch(&self, pool: &PrefetchPool) {
+        let lane = pool.lane();
+        let landed = lane.landed();
         let _ = self.prefetch.set(Mutex::new(Prefetch {
-            lane: pool.lane(),
+            lane,
             runs: Vec::new(),
             tick: 0,
             started: HashSet::new(),
             pending: HashMap::new(),
+            landed,
             burst_pending: HashSet::new(),
             burst_done: false,
             max_window: pool.max_window(),
@@ -461,6 +473,7 @@ impl<S: ByteSource> Volume<S> {
                     };
                     let hint = SizeHint::encoded(segment.encoded_bytes);
                     prefetch.pending.insert(index, segment.encoded_bytes);
+                    lock_landed(&prefetch.landed).remove(&index);
                     prefetch.burst_pending.insert(index);
                     prefetch
                         .lane
@@ -481,6 +494,7 @@ impl<S: ByteSource> Volume<S> {
             };
             let hint = SizeHint::encoded(segment.encoded_bytes);
             prefetch.pending.insert(index, segment.encoded_bytes);
+            lock_landed(&prefetch.landed).remove(&index);
             prefetch.lane.push(index, (id, hint), &self.source, &handle);
         }
         // A long sequential run must not grow the set without bound; losing
@@ -928,6 +942,7 @@ impl<S: ByteSource> Volume<S> {
             && prefetch.pending.remove(&index).is_some()
         {
             prefetch.burst_pending.remove(&index);
+            lock_landed(&prefetch.landed).remove(&index);
             nzbvfs_article::telemetry::global().prefetch_useful();
         }
     }
@@ -1059,6 +1074,8 @@ mod prefetch_tests {
     #[derive(Default)]
     struct SlowSource {
         calls: AtomicUsize,
+        /// Fetches that ran to completion: an aborted one never counts.
+        completed: AtomicUsize,
         in_flight: AtomicUsize,
         peak: AtomicUsize,
         /// Message-ids in the order their fetches started.
@@ -1073,6 +1090,7 @@ mod prefetch_tests {
             self.peak.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(30)).await;
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            self.completed.fetch_add(1, Ordering::SeqCst);
             let n: u64 = id
                 .as_str()
                 .trim_start_matches(|c: char| !c.is_ascii_digit())
@@ -1458,6 +1476,57 @@ mod prefetch_tests {
         volume.read_at(ARTICLE, &mut buf).await.unwrap();
         assert_eq!(buf[0], 1);
         assert_eq!(runs(&volume).len(), 1);
+    }
+
+    /// WI-4681: waste counts only articles fetched and then discarded. Every
+    /// wasted byte must be one the source served, across a seek and a close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wasted_bytes_never_exceed_fetched_bytes() {
+        let source = Arc::new(SlowSource::default());
+        let volume = sized_volume(source.clone(), 'a', 200);
+        let pool = PrefetchPool::new(4);
+        volume.attach_prefetch(&pool);
+        let mut buf = [0u8; 16];
+        volume.read_at(0, &mut buf).await.unwrap();
+        // Let some of the window land unread, then seek far outside it.
+        settle(&source, 4).await;
+        volume.read_at(150 * ARTICLE, &mut buf).await.unwrap();
+        volume.stop_prefetch();
+        let stats = idle(&pool).await;
+        let fetched = source.completed.load(Ordering::SeqCst) as u64 * ARTICLE;
+        assert!(stats.wasted_bytes > 0, "{stats:?}");
+        assert!(
+            stats.wasted_bytes <= fetched,
+            "wasted {} > fetched {fetched}: {stats:?}",
+            stats.wasted_bytes
+        );
+        assert_eq!(stats.wasted_bytes % ARTICLE, 0, "{stats:?}");
+    }
+
+    /// WI-4681: a planned fetch dropped before it started was never fetched,
+    /// so it is not wasted, however many of them there were.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn planned_but_unfetched_bytes_are_not_wasted() {
+        let source = Arc::new(SlowSource::default());
+        let volume = sized_volume(source.clone(), 'a', 200);
+        // One permit: the window's other articles queue behind the one in flight.
+        let pool = PrefetchPool::new(1);
+        volume.attach_prefetch(&pool);
+        let mut buf = [0u8; 16];
+        volume.read_at(0, &mut buf).await.unwrap();
+        volume.stop_prefetch();
+        let stats = idle(&pool).await;
+        let fetched = source.completed.load(Ordering::SeqCst) as u64 * ARTICLE;
+        assert!(stats.dropped >= 8, "the window never queued: {stats:?}");
+        assert!(
+            stats.wasted_bytes <= fetched,
+            "wasted {} > fetched {fetched}: {stats:?}",
+            stats.wasted_bytes
+        );
+        assert!(
+            stats.wasted_bytes < stats.dropped * ARTICLE,
+            "dropped, unfetched fetches were counted as wasted: {stats:?}"
+        );
     }
 
     /// Articles whose decoded sizes differ from their (uniform) encoded
