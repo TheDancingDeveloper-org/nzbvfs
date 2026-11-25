@@ -1,0 +1,50 @@
+[
+  {
+    "guid": "https://nzbgeek.example/details/aaa111",
+    "indexerId": 1,
+    "indexer": "NZBgeek",
+    "title": "Show.Name.S01E02.1080p.WEB-DL.DDP5.1.H.264-GRP",
+    "size": 3221225472,
+    "age": 12,
+    "publishDate": "2026-11-13T08:30:15Z",
+    "protocol": "usenet",
+    "grabs": 42,
+    "categories": [{"id": 5000, "name": "TV"}, {"id": 5040, "name": "TV/HD"}],
+    "infoUrl": "https://nzbgeek.example/details/aaa111",
+    "downloadUrl": "http://PROWLARR_HOST/1/download?apikey=SECRETINDEXERKEY&link=aaa111&file=Show.Name.S01E02"
+  },
+  {
+    "guid": "https://slug.example/details/bbb222",
+    "indexerId": 2,
+    "indexer": "DrunkenSlug",
+    "title": "Show.Name.S01E02.720p.HDTV.x264-OTHER",
+    "size": 1073741824,
+    "age": 400,
+    "publishDate": "2025-10-21T23:59:59.123+02:00",
+    "protocol": "usenet",
+    "categories": [{"id": 5030, "name": "TV/SD"}],
+    "downloadUrl": "http://PROWLARR_HOST/2/download?apikey=SECRETINDEXERKEY&link=bbb222&file=Show.Name.S01E02"
+  },
+  {
+    "guid": "magnet:?xt=urn:btih:ccc333",
+    "indexerId": 3,
+    "indexer": "SomeTracker",
+    "title": "Show.Name.S01E02.1080p.WEB.x265-TOR",
+    "size": 900000000,
+    "age": 3,
+    "publishDate": "2026-11-22T10:00:00Z",
+    "protocol": "torrent",
+    "seeders": 10,
+    "leechers": 2,
+    "categories": [{"id": 5000, "name": "TV"}],
+    "downloadUrl": "http://PROWLARR_HOST/3/download?apikey=SECRETINDEXERKEY&link=ccc333"
+  },
+  {
+    "guid": "https://nzbgeek.example/details/ddd444",
+    "indexerId": 1,
+    "indexer": "NZBgeek",
+    "title": "Broken row without a download url",
+    "size": 1,
+    "protocol": "usenet"
+  }
+]
