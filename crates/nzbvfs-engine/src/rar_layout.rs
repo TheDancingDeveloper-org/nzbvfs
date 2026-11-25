@@ -203,10 +203,17 @@ fn parse4(head: &[u8]) -> Result<ParsedHead, OpenError> {
                     .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                     .unwrap_or_default();
                 let data_len = u64::from(pack_low) | (u64::from(high_pack) << 32);
+                let unpacked = u64::from(unp_low) | (u64::from(high_unp) << 32);
                 if data_len == 0 {
+                    if unpacked == 0 {
+                        // An empty file carries no data: step over it, as for
+                        // a directory, and keep looking for the member.
+                        pos = header_end;
+                        continue;
+                    }
                     return Err(invalid(format!("RAR4 member {name:?} has no data")));
                 }
-                let member_size = Some(u64::from(unp_low) | (u64::from(high_unp) << 32));
+                let member_size = Some(unpacked);
                 return Ok(ParsedHead::Complete(RarFileHead {
                     format: RarFormat::Rar4,
                     name,
@@ -1155,10 +1162,29 @@ mod tests {
     }
 
     #[test]
-    fn a_rar4_file_with_no_data_is_still_refused() {
+    fn a_rar4_empty_file_is_skipped_not_refused() {
+        // A zero-length, non-directory file before the real member.
         let mut volume = MARK4.to_vec();
         volume.extend(main4());
         volume.extend(file4("empty.bin", 0, 0, 0, false));
+        volume.extend(file4("movie.mkv", 0, 4, 4, false));
+        let data_at = volume.len() as u64;
+        volume.extend_from_slice(b"data");
+        let ParsedHead::Complete(head) =
+            parse_head(&volume, RarFormat::Rar4, &Password::new(None)).unwrap()
+        else {
+            panic!("a whole volume must parse");
+        };
+        assert_eq!(head.name, "movie.mkv");
+        assert_eq!(head.data_start, data_at);
+        assert_eq!(head.data_len, 4);
+    }
+
+    #[test]
+    fn a_rar4_file_declaring_size_but_no_data_is_still_refused() {
+        let mut volume = MARK4.to_vec();
+        volume.extend(main4());
+        volume.extend(file4("lost.bin", 0, 0, 9, false));
         let error = parse_head(&volume, RarFormat::Rar4, &Password::new(None)).unwrap_err();
         assert!(error.to_string().contains("has no data"), "{error}");
     }
