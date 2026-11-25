@@ -37,3 +37,29 @@ impl Catalog {
         Ok(())
     }
 }
+
+/// The settings key of the candidate-sets flag (WI-4576). Default off, and off
+/// means absent: no candidate table exists until the app, seeing the flag on,
+/// calls [`Catalog::enable_candidates_schema`].
+pub const CANDIDATES_ENABLED_KEY: &str = "candidates.enabled";
+
+impl Catalog {
+    /// Whether the stored `candidates.enabled` setting is on. A missing or
+    /// unrecognised value is off. Environment and config sources are the
+    /// caller's business, as for every setting.
+    pub fn candidates_flag(&self) -> Result<bool> {
+        let connection = self.lock()?;
+        let value: Option<String> = connection
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![CANDIDATES_ENABLED_KEY],
+                |row| row.get(0),
+            )
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })?;
+        Ok(value.is_some_and(|v| matches!(v.trim(), "true" | "1" | "on" | "yes")))
+    }
+}
