@@ -554,7 +554,18 @@ async fn run() -> io::Result<()> {
             "nzbvfs: fetch priority on (NZBVFS_FETCH_PRIORITY=1): urgent before read-ahead, \
              {slots} client slots"
         );
-        let priority = PriorityArticleSource::new(backend, slots);
+        // WI-4678: hedge an urgent fetch that outlasts MULTIPLIER x the median
+        // article latency, at most CAP_PCT percent of fetches. MULTIPLIER=0 off.
+        let hedge = nzbvfs_article::HedgeConfig {
+            multiplier: env_f64("NZBVFS_HEDGE_MULTIPLIER", 2.0)?,
+            cap: env_f64("NZBVFS_HEDGE_CAP_PCT", 5.0)? / 100.0,
+        };
+        log::info!(
+            "nzbvfs: hedged fetch: multiplier={} cap={:.1}% (NZBVFS_HEDGE_MULTIPLIER, NZBVFS_HEDGE_CAP_PCT)",
+            hedge.multiplier,
+            hedge.cap * 100.0
+        );
+        let priority = PriorityArticleSource::new(backend, slots).with_hedge(hedge);
         let (slots, reserve, intake_min) = priority.limits();
         log::info!(
             "nzbvfs: fetch priority limits: slots={slots} reserve={reserve} intake_min={intake_min}"
@@ -1027,6 +1038,16 @@ fn env_u32(name: &str, default: u32) -> io::Result<u32> {
             .trim()
             .parse()
             .map_err(|error| invalid(format!("{name}: {error}"))),
+        Err(_) => Ok(default),
+    }
+}
+
+fn env_f64(name: &str, default: f64) -> io::Result<f64> {
+    match env::var(name) {
+        Ok(value) => match value.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => Ok(v),
+            _ => Err(invalid(format!("{name}: expected a number >= 0"))),
+        },
         Err(_) => Ok(default),
     }
 }

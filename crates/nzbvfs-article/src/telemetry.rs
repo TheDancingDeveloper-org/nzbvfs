@@ -226,6 +226,8 @@ pub struct Telemetry {
     startup_wait: [WaitHist; 2],
     priority_promotions: AtomicU64,
     priority_cancellations: AtomicU64,
+    /// WI-4678: hedged fetches issued, won by the hedge, and skipped by the cap.
+    hedges: [AtomicU64; 3],
     pipeline_depths: Mutex<BTreeMap<u64, (String, usize)>>,
     /// WI-4524: size of the last STAT batch each lane sent.
     stat_batches: Mutex<BTreeMap<u64, (String, usize)>>,
@@ -275,6 +277,7 @@ impl Telemetry {
             startup_wait: [WaitHist::new(), WaitHist::new()],
             priority_promotions: AtomicU64::new(0),
             priority_cancellations: AtomicU64::new(0),
+            hedges: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
             pipeline_depths: Mutex::new(BTreeMap::new()),
             stat_batches: Mutex::new(BTreeMap::new()),
             cache_hits: AtomicU64::new(0),
@@ -465,6 +468,30 @@ impl Telemetry {
     /// A read-ahead request left the queue without being fetched.
     pub fn priority_cancellation(&self) {
         self.priority_cancellations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// WI-4678: a second fetch of a blocked article was issued.
+    pub fn hedge_issued(&self) {
+        self.hedges[0].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// WI-4678: the hedge answered before the original fetch.
+    pub fn hedge_won(&self) {
+        self.hedges[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// WI-4678: a hedge was due but the rate cap refused it.
+    pub fn hedge_capped(&self) {
+        self.hedges[2].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `(issued, won, capped)` hedges since start.
+    pub fn hedge_counts(&self) -> (u64, u64, u64) {
+        (
+            self.hedges[0].load(Ordering::Relaxed),
+            self.hedges[1].load(Ordering::Relaxed),
+            self.hedges[2].load(Ordering::Relaxed),
+        )
     }
 
     /// `(promotions, cancellations)` since start.
@@ -900,6 +927,16 @@ impl Telemetry {
              nzbvfs_fetch_priority_cancellations_total {}\n",
             self.priority_promotions.load(Ordering::Relaxed),
             self.priority_cancellations.load(Ordering::Relaxed),
+        );
+        let (hedge_issued, hedge_won, hedge_capped) = self.hedge_counts();
+        let _ = write!(
+            out,
+            "# TYPE nzbvfs_hedge_issued_total counter\n\
+             nzbvfs_hedge_issued_total {hedge_issued}\n\
+             # TYPE nzbvfs_hedge_won_total counter\n\
+             nzbvfs_hedge_won_total {hedge_won}\n\
+             # TYPE nzbvfs_hedge_capped_total counter\n\
+             nzbvfs_hedge_capped_total {hedge_capped}\n",
         );
 
         out.push_str(
