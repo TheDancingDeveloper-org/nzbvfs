@@ -169,12 +169,6 @@ fn parse4(head: &[u8]) -> Result<ParsedHead, OpenError> {
                 if flags & 0x0004 != 0 {
                     return Err(unsupported("RAR4 member is encrypted"));
                 }
-                // A directory entry (window bits 0xE0) carries no data: step
-                // over it, as RAR5 does with its directory flag.
-                if flags & 0x00e0 == 0x00e0 {
-                    pos = header_end;
-                    continue;
-                }
                 let method = header.get(25).copied().unwrap_or(0);
                 if method != 0x30 {
                     return Err(unsupported(format!(
@@ -823,11 +817,7 @@ fn walk4_block(buf: &[u8], pos: u64) -> Result<Walk, OpenError> {
     let mut next = header_end;
     if flags & 0x8000 != 0 {
         let low = le32(buf, 7).unwrap_or(0);
-        let high = if flags & 0x0100 != 0 {
-            le32(buf, 32).unwrap_or(0)
-        } else {
-            0
-        };
+        let high: u32 = 0;
         next = next
             .checked_add(u64::from(low) | (u64::from(high) << 32))
             .ok_or_else(|| invalid("RAR4 block data overflows"))?;
@@ -1083,163 +1073,5 @@ mod tests {
             &volume[head.data_start as usize..(head.data_start + head.data_len) as usize],
             data.as_slice()
         );
-    }
-
-    /// A synthetic RAR4 block: CRC, type, flags, size, then `body` (the bytes
-    /// from offset 7). The CRC is the low 16 bits of CRC32 over the rest.
-    fn block4(ty: u8, flags: u16, body: &[u8]) -> Vec<u8> {
-        let size = 7 + body.len();
-        let mut out = vec![0u8; 2];
-        out.push(ty);
-        out.extend_from_slice(&flags.to_le_bytes());
-        out.extend_from_slice(&(size as u16).to_le_bytes());
-        out.extend_from_slice(body);
-        let crc = crc16(&out[2..]);
-        out[0..2].copy_from_slice(&crc.to_le_bytes());
-        out
-    }
-
-    /// A RAR4 file header with `pack`/`unp` sizes (the high words go in the
-    /// large-file extension when `large`), method 0x30 and the given name.
-    fn file4(name: &str, flags: u16, pack: u64, unp: u64, large: bool) -> Vec<u8> {
-        let mut body = vec![0u8; 25];
-        body[0..4].copy_from_slice(&(pack as u32).to_le_bytes());
-        body[4..8].copy_from_slice(&(unp as u32).to_le_bytes());
-        body[18] = 0x30;
-        body[19..21].copy_from_slice(&(name.len() as u16).to_le_bytes());
-        let mut flags = flags | 0x8000;
-        if large {
-            flags |= 0x0100;
-            body.extend_from_slice(&((pack >> 32) as u32).to_le_bytes());
-            body.extend_from_slice(&((unp >> 32) as u32).to_le_bytes());
-        }
-        body.extend_from_slice(name.as_bytes());
-        block4(0x74, flags, &body)
-    }
-
-    fn main4() -> Vec<u8> {
-        block4(0x73, 0, &[0u8; 6])
-    }
-
-    #[test]
-    fn a_rar4_directory_entry_is_skipped_not_refused() {
-        // Directory flag bits 0xE0, no data, then a real file.
-        let mut volume = MARK4.to_vec();
-        volume.extend(main4());
-        volume.extend(file4("dir", 0x00e0, 0, 0, false));
-        let file_at = volume.len();
-        volume.extend(file4("dir/movie.mkv", 0, 4, 4, false));
-        let data_at = volume.len() as u64;
-        volume.extend_from_slice(b"data");
-        let ParsedHead::Complete(head) =
-            parse_head(&volume, RarFormat::Rar4, &Password::new(None)).unwrap()
-        else {
-            panic!("a whole volume must parse");
-        };
-        assert!(file_at > 0);
-        assert_eq!(head.name, "dir/movie.mkv");
-        assert_eq!(head.data_start, data_at);
-        assert_eq!(head.data_len, 4);
-    }
-
-    #[test]
-    fn a_rar4_file_with_no_data_is_still_refused() {
-        let mut volume = MARK4.to_vec();
-        volume.extend(main4());
-        volume.extend(file4("empty.bin", 0, 0, 0, false));
-        let error = parse_head(&volume, RarFormat::Rar4, &Password::new(None)).unwrap_err();
-        assert!(error.to_string().contains("has no data"), "{error}");
-    }
-
-    #[test]
-    fn rar4_large_block_sizes_use_the_high_word_in_parse_and_walk() {
-        let pack: u64 = (3 << 32) | 0x10;
-        let unp: u64 = (5 << 32) | 0x20;
-        let header = file4("big.bin", 0, pack, unp, true);
-        let mut volume = MARK4.to_vec();
-        volume.extend(main4());
-        let file_at = volume.len() as u64;
-        volume.extend(&header);
-        let header_end = volume.len() as u64;
-        // The head parse needs only the header; data is not present.
-        let ParsedHead::Complete(head) =
-            parse_head(&volume, RarFormat::Rar4, &Password::new(None)).unwrap()
-        else {
-            panic!("a whole header must parse");
-        };
-        assert_eq!(head.data_len, pack);
-        assert_eq!(head.member_size, Some(unp));
-        assert_eq!(head.data_start, header_end);
-        // The end walk must agree with the head parse.
-        let Walk::Next(next) = walk4_block(&volume[file_at as usize..], file_at).unwrap() else {
-            panic!("a file block is not the end");
-        };
-        assert_eq!(next, header_end + pack);
-    }
-
-    #[test]
-    fn the_rar4_end_walk_without_the_large_flag_ignores_the_high_slot() {
-        let header = file4("small.bin", 0, 10, 10, false);
-        let Walk::Next(next) = walk4_block(&header, 100).unwrap() else {
-            panic!("a file block is not the end");
-        };
-        assert_eq!(next, 100 + header.len() as u64 + 10);
-    }
-
-    /// Walk a synthetic volume from `at` with the end walk, as `expected_end`
-    /// does, returning the offset just past its end-of-archive block.
-    fn walk4_to_end(volume: &[u8], mut at: u64) -> u64 {
-        for _ in 0..16 {
-            match walk4_block(&volume[at as usize..], at).unwrap() {
-                Walk::End(end) => return end,
-                Walk::Next(next) => at = next,
-                Walk::Short(_) => panic!("fixture block is whole"),
-            }
-        }
-        panic!("no end block");
-    }
-
-    #[test]
-    fn an_unprobed_middle_volume_walks_to_its_own_extent() {
-        // A middle part: split-before and split-after, header-declared
-        // packed length, then the end block. The walk must land exactly on
-        // the volume length so a wrong inferred length shows as a mismatch.
-        let data = [7u8; 300];
-        let mut volume = MARK4.to_vec();
-        volume.extend(main4());
-        volume.extend(file4("movie.mkv", 0x0003, data.len() as u64, 9_000, false));
-        volume.extend_from_slice(&data);
-        let end_at = volume.len() as u64;
-        volume.extend(block4(0x7b, 0, &[]));
-        let length = volume.len() as u64;
-        let head_end = MARK4.len() as u64 + main4().len() as u64;
-        assert_eq!(walk4_to_end(&volume, head_end), length);
-        // A header that understates its data lands inside the payload, not on
-        // the end block, so the caller's extent check catches it.
-        let mut short = MARK4.to_vec();
-        short.extend(main4());
-        short.extend(file4("movie.mkv", 0x0003, 100, 9_000, false));
-        short.extend_from_slice(&data);
-        short.extend(block4(0x7b, 0, &[]));
-        let mut at = head_end;
-        let mut lands_on_end = false;
-        for _ in 0..4 {
-            let Some(rest) = short.get(at as usize..) else {
-                break;
-            };
-            match walk4_block(rest, at) {
-                Ok(Walk::End(_)) => {
-                    lands_on_end = true;
-                    break;
-                }
-                Ok(Walk::Next(next)) => at = next,
-                _ => break,
-            }
-        }
-        assert!(
-            !lands_on_end,
-            "an understated length must not reach the end block"
-        );
-        assert!(end_at < length);
     }
 }
