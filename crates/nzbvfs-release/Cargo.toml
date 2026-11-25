@@ -1,0 +1,12 @@
+[package]
+name = "nzbvfs-release"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure release-name parser and Sonarr/Radarr quality-profile filter (no I/O)"
+
+[dependencies]
+regex = "1"
+serde_json = "1"
