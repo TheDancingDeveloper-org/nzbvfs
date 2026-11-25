@@ -5,10 +5,15 @@
 //! legacy ("disk") instance unless the caller opens its gate; the gate is
 //! closed by default and lives in one place, [`SonarrV3::send`].
 
+mod copy;
 mod radarr;
 mod transport;
 mod version;
 
+pub use copy::{
+    CopyOptions, CopyReport, Kind, Outcome, ReportItem, SettingsApi, copy_settings,
+    indexer_for_target, naming_for_target, profile_for_target,
+};
 pub use radarr::{RadarrApi, RadarrV3, RadarrVersion, detect_radarr_version, parse_radarr_version};
 use transport::{Request, Transport, UreqTransport};
 pub use version::{ArrVersion, detect_pair, detect_version, parse_version, read_version_string};
@@ -310,6 +315,24 @@ impl SonarrV3 {
         )? {
             Some(v @ Value::Object(_)) => Ok(v),
             _ => Err(self.shape("/parse", "a JSON object")),
+        }
+    }
+
+    /// `GET /api/v3/customformat`: raw custom formats. A read.
+    pub fn custom_formats(&self) -> Result<Vec<Value>, ArrError> {
+        self.list("/customformat", "")
+    }
+
+    /// `GET /api/v3/indexer`: raw indexers (secret fields come back masked). A read.
+    pub fn indexers(&self) -> Result<Vec<Value>, ArrError> {
+        self.list("/indexer", "")
+    }
+
+    /// `GET /api/v3/config/naming`: the naming config object. A read.
+    pub fn naming(&self) -> Result<Value, ArrError> {
+        match self.send("GET", "/config/naming", "", None)? {
+            Some(v @ Value::Object(_)) => Ok(v),
+            _ => Err(self.shape("/config/naming", "a JSON object")),
         }
     }
 
