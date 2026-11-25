@@ -13,6 +13,7 @@ members = [
     "crates/nzbvfs-http",
     "crates/nzbvfs-sab",
     "crates/nzbvfs-arr",
+    "crates/nzbvfs-indexer",
     "crates/nzbvfs-sync",
     "crates/nzbvfs",
     "crates/nzbvfs-fixture",
