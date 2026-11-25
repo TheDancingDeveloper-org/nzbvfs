@@ -60,8 +60,8 @@ fn plan(
         nzb,
         &tags(),
         &tags(),
-        "owner:disk",
-        "owner:nzb",
+        "owner-disk",
+        "owner-nzb",
         episodes,
         probes,
     )
@@ -100,8 +100,8 @@ fn syncer(disk: Fake, nzb: Fake, probes: &[i64]) -> (PairSyncer, Arc<Metrics>) {
             disk: Box::new(disk),
             nzb: Box::new(nzb),
             metrics: metrics.clone(),
-            tag_disk: "owner:disk".into(),
-            tag_nzb: "owner:nzb".into(),
+            tag_disk: "owner-disk".into(),
+            tag_nzb: "owner-nzb".into(),
             probes: probes.iter().copied().collect(),
             catalog: None,
             probe_preview: None,
@@ -231,27 +231,28 @@ fn one_sided_series_get_owner_tags() {
             .find(|a| a.key == format!("tvdb:{t}"))
             .unwrap()
     };
-    // expanse: disk, tagged owner:nzb -> add owner:disk, remove owner:nzb.
+    // Fixture tags are the legacy colon labels (v4 data). Writes are hyphen.
+    // expanse: disk, tagged owner:nzb -> add owner-disk, remove owner:nzb.
     let a = by_tvdb(280619);
     assert_eq!(
         (a.side, a.add_tags.clone(), a.remove_tags.clone()),
         (
             "disk",
-            vec!["owner:disk".to_string()],
+            vec!["owner-disk".to_string()],
             vec!["owner:nzb".to_string()]
         )
     );
-    // fringe: disk, tagged tv only -> add owner:disk.
+    // fringe: disk, tagged tv only -> add owner-disk.
     let a = by_tvdb(82066);
     assert_eq!(
         (a.add_tags.clone(), a.remove_tags.clone()),
-        (vec!["owner:disk".to_string()], vec![])
+        (vec!["owner-disk".to_string()], vec![])
     );
-    // dark: disk, already owner:disk -> nothing planned.
+    // dark: disk, already owner:disk (legacy) -> nothing planned.
     assert!(p.actions.iter().all(|a| a.key != "tvdb:334824"));
     let a = by_tvdb(371980);
     assert_eq!(a.side, "nzb");
-    assert_eq!(a.add_tags, vec!["owner:nzb".to_string()]);
+    assert_eq!(a.add_tags, vec!["owner-nzb".to_string()]);
     let _ = (TAG_OWNER_DISK, TAG_OWNER_NZB, TAG_TV);
 }
 
@@ -264,13 +265,13 @@ fn missing_owner_tags_plan_without_error_and_without_writes() {
         &[],
         &bare,
         &bare,
-        "owner:disk",
-        "owner:nzb",
+        "owner-disk",
+        "owner-nzb",
         &EpisodeLists::new(),
         &BTreeSet::new(),
     )
     .unwrap();
-    assert_eq!(p.actions[0].add_tags, vec!["owner:disk".to_string()]);
+    assert_eq!(p.actions[0].add_tags, vec!["owner-disk".to_string()]);
 }
 
 #[test]
@@ -450,5 +451,115 @@ fn fixture_files_are_the_recorded_shapes() {
     assert_eq!(
         ids("series_nzb.json"),
         BTreeSet::from([TVDB_SHARED, 371980, 366972, 403245])
+    );
+}
+
+fn load_v5(name: &str) -> Vec<Value> {
+    let p = format!(
+        "{}/../../tools/arr-sync/tests/fixtures/sonarr_v5/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+fn plan_v5() -> Plan {
+    plan_cycle(
+        &load_v5("series_disk.json"),
+        &load_v5("series_nzb.json"),
+        &load_v5("tags_disk.json"),
+        &load_v5("tags_nzb.json"),
+        "owner-disk",
+        "owner-nzb",
+        &EpisodeLists::new(),
+        &BTreeSet::new(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn v5_hyphen_tags_plan_hyphen_labels() {
+    let p = plan_v5();
+    let by_tvdb = |t: i64| p.actions.iter().find(|a| a.key == format!("tvdb:{t}"));
+    // expanse: disk, tagged owner-nzb -> add owner-disk, remove owner-nzb.
+    let a = by_tvdb(280619).unwrap();
+    assert_eq!(
+        (a.side, a.add_tags.clone(), a.remove_tags.clone()),
+        (
+            "disk",
+            vec!["owner-disk".to_string()],
+            vec!["owner-nzb".to_string()]
+        )
+    );
+    // fringe: disk, tagged tv only -> add owner-disk.
+    let a = by_tvdb(82066).unwrap();
+    assert_eq!(
+        (a.add_tags.clone(), a.remove_tags.clone()),
+        (vec!["owner-disk".to_string()], vec![])
+    );
+    // dark: disk, already owner-disk -> nothing planned.
+    assert!(by_tvdb(334824).is_none());
+    // severance: nzb, tagged tv only -> add owner-nzb.
+    let a = by_tvdb(371980).unwrap();
+    assert_eq!(
+        (a.side, a.add_tags.clone()),
+        ("nzb", vec!["owner-nzb".to_string()])
+    );
+    // foundation: nzb, tagged owner-disk -> add owner-nzb, remove owner-disk.
+    let a = by_tvdb(366972).unwrap();
+    assert_eq!(
+        (a.add_tags.clone(), a.remove_tags.clone()),
+        (
+            vec!["owner-nzb".to_string()],
+            vec!["owner-disk".to_string()]
+        )
+    );
+    // silo: nzb, already owner-nzb -> nothing planned.
+    assert!(by_tvdb(403245).is_none());
+    // No colon label is ever planned for writing.
+    assert!(
+        p.actions
+            .iter()
+            .flat_map(|a| a.add_tags.iter())
+            .all(|l| !l.contains(':'))
+    );
+}
+
+#[test]
+fn legacy_colon_label_counts_as_owned_and_is_removed_from_the_other_side() {
+    // v4 data: disk series carrying the colon owner label is already owned.
+    let disk = vec![series(1, Some(1), &[TAG_OWNER_DISK])];
+    let p = plan_cycle(
+        &disk,
+        &[],
+        &tags(),
+        &tags(),
+        "owner-disk",
+        "owner-nzb",
+        &EpisodeLists::new(),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert!(p.actions.is_empty());
+    // A disk series with both the hyphen and colon nzb labels sheds both.
+    let both = vec![
+        json!({"id": 1, "label": "owner-disk"}),
+        json!({"id": 2, "label": "owner-nzb"}),
+        json!({"id": 4, "label": "owner:nzb"}),
+    ];
+    let p = plan_cycle(
+        &[series(1, Some(1), &[1, 2, 4])],
+        &[],
+        &both,
+        &both,
+        "owner-disk",
+        "owner-nzb",
+        &EpisodeLists::new(),
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    assert!(p.actions[0].add_tags.is_empty());
+    assert_eq!(
+        p.actions[0].remove_tags,
+        vec!["owner-nzb".to_string(), "owner:nzb".to_string()]
     );
 }
