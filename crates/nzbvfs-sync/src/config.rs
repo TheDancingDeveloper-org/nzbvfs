@@ -12,8 +12,8 @@ use std::time::Duration;
 pub const WRITES_IMPLEMENTED: bool = false;
 
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
-pub const DEFAULT_TAG_DISK: &str = "owner:disk";
-pub const DEFAULT_TAG_NZB: &str = "owner:nzb";
+pub const DEFAULT_TAG_DISK: &str = "owner-disk";
+pub const DEFAULT_TAG_NZB: &str = "owner-nzb";
 
 /// One arr instance's address. The key stays out of `Debug`.
 #[derive(Clone, PartialEq, Eq)]
