@@ -297,3 +297,65 @@ fn t9_radarr_nzb_writes_full_resource() {
     );
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
+
+fn profile_json() -> Value {
+    json!([{
+        "id": 1, "name": "HD", "upgradeAllowed": true, "cutoff": 3,
+        "items": [
+            {"quality": {"id": 4, "name": "HDTV-720p"}, "items": [], "allowed": false},
+            {"id": 1000, "name": "WEB 1080p", "allowed": true, "items": [
+                {"quality": {"id": 15, "name": "WEBRip-1080p"}, "items": [], "allowed": true},
+                {"quality": {"id": 3, "name": "WEBDL-1080p"}, "items": [], "allowed": true}
+            ]}
+        ]
+    }])
+}
+
+#[test]
+fn quality_reads_are_gets_and_work_through_a_closed_gate() {
+    let defs = json!([{"id": 3, "quality": {"id": 3, "name": "WEBDL-1080p"},
+        "minSize": 2.0, "maxSize": 20.0, "preferredSize": 10.0}]);
+    let parse = json!({"title": "Show.S01E02.1080p.WEB-DL-GRP",
+        "parsedEpisodeInfo": {"seriesTitle": "Show", "seasonNumber": 1, "episodeNumbers": [2]}});
+    let (url, seen) = mock(vec![
+        (
+            "GET /api/v3/qualityprofile",
+            200,
+            profile_json().to_string(),
+        ),
+        ("GET /api/v3/qualitydefinition", 200, defs.to_string()),
+        ("GET /api/v3/parse", 200, parse.to_string()),
+    ]);
+    // Disk side: writes are closed, reads still work.
+    let c = SonarrV3::new(inst(&url, Side::Disk));
+    assert!(!c.writes_allowed());
+    assert_eq!(c.quality_profiles().unwrap()[0]["name"], "HD");
+    assert_eq!(c.quality_definitions().unwrap()[0]["maxSize"], 20.0);
+    let p = c.parse_title("Show.S01E02 1080p WEB-DL-GRP").unwrap();
+    assert_eq!(p["parsedEpisodeInfo"]["seriesTitle"], "Show");
+    let seen = seen.lock().unwrap();
+    assert!(seen.iter().all(|(m, _)| m == "GET"));
+    // The title is percent-encoded in the query.
+    assert!(
+        seen.iter()
+            .any(|(_, t)| t.starts_with("/api/v3/parse?title=Show.S01E02%201080p"))
+    );
+    assert_eq!(c.skipped_writes(), 0);
+}
+
+#[test]
+fn radarr_quality_reads_and_non_object_parse_is_a_shape_error() {
+    let (url, _) = mock(vec![
+        (
+            "GET /api/v3/qualityprofile",
+            200,
+            profile_json().to_string(),
+        ),
+        ("GET /api/v3/qualitydefinition", 200, "[]".into()),
+        ("GET /api/v3/parse", 200, "[]".into()),
+    ]);
+    let c = RadarrV3::new(inst(&url, Side::Nzb));
+    assert_eq!(c.quality_profiles().unwrap().len(), 1);
+    assert!(c.quality_definitions().unwrap().is_empty());
+    assert!(matches!(c.parse_title("x"), Err(ArrError::Shape { .. })));
+}

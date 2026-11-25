@@ -288,6 +288,31 @@ impl SonarrV3 {
         })
     }
 
+    /// `GET /api/v3/qualityprofile`: raw profile resources (Sonarr and Radarr).
+    pub fn quality_profiles(&self) -> Result<Vec<Value>, ArrError> {
+        self.list("/qualityprofile", "")
+    }
+
+    /// `GET /api/v3/qualitydefinition`: per-quality size limits (MB per minute
+    /// of runtime), raw. A read; the gate does not apply.
+    pub fn quality_definitions(&self) -> Result<Vec<Value>, ArrError> {
+        self.list("/qualitydefinition", "")
+    }
+
+    /// `GET /api/v3/parse?title=`: what the arr itself parses from a release
+    /// title. A read, used to measure the parser against the arr.
+    pub fn parse_title(&self, title: &str) -> Result<Value, ArrError> {
+        match self.send(
+            "GET",
+            "/parse",
+            &format!("title={}", encode_query(title)),
+            None,
+        )? {
+            Some(v @ Value::Object(_)) => Ok(v),
+            _ => Err(self.shape("/parse", "a JSON object")),
+        }
+    }
+
     fn shape(&self, path: &str, expected: &'static str) -> ArrError {
         ArrError::Shape {
             instance: self.instance.name.clone(),
