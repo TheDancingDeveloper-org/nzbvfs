@@ -746,6 +746,19 @@ struct LaneState {
     ready: Arc<AtomicU64>,
     /// The stream's in-flight target from the buffer loop (0 = not seeded).
     ctl: Arc<AtomicU64>,
+    /// Articles whose background fetch completed. Only these were fetched, so
+    /// only these can be wasted when the volume abandons them (WI-4681).
+    landed: Landed,
+}
+
+/// The indices of a lane's articles whose background fetch completed.
+pub(crate) type Landed = Arc<Mutex<BTreeSet<usize>>>;
+
+/// Lock a landed set; the set is valid after any partial update.
+pub(crate) fn lock_landed(landed: &Landed) -> MutexGuard<'_, BTreeSet<usize>> {
+    landed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Counts a lane's startup-set fetches so the open-to-complete time is
@@ -861,6 +874,11 @@ impl Lane {
         }
         let ctl = lock(&self.state).ctl.clone();
         self.pool.lane_cap(&ctl) * ARTICLE_ESTIMATE
+    }
+
+    /// The indices of this lane's articles whose background fetch completed.
+    pub fn landed(&self) -> Landed {
+        lock(&self.state).landed.clone()
     }
 
     /// Queue `job`, starting the lane's feeder on `runtime` if it is idle.
@@ -1077,10 +1095,10 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
             Some(permit) => state
                 .jobs
                 .pop_first()
-                .map(|(key, job)| (key.0, job, permit)),
+                .map(|(key, job)| (key.0, key.1, job, permit)),
             None => None,
         };
-        let Some((class, (id, hint), permit)) = job else {
+        let Some((class, index, (id, hint), permit)) = job else {
             let left = state.jobs.len() as u64;
             state.jobs.clear();
             pool.settle_startup(&mut state);
@@ -1104,6 +1122,7 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
         let source = source.clone();
         let timing = pool.clone();
         let track = (class == CLASS_STARTUP).then(|| state.startup.clone());
+        let landed = state.landed.clone();
         let (lane_rate, lane_ready, lane_ctl) =
             (state.rate.clone(), state.ready.clone(), state.ctl.clone());
         let handle = tokio::spawn(async move {
@@ -1125,6 +1144,7 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
             let fetched =
                 nzbvfs_article::priority::with_class(class, source.fetch(&id, hint)).await;
             if let Ok(decoded) = fetched {
+                lock_landed(&landed).insert(index);
                 timing.record_latency(started.elapsed());
                 let ready = lane_ready.fetch_add(decoded.data.len() as u64, Ordering::Relaxed)
                     + decoded.data.len() as u64;
