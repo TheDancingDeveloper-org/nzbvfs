@@ -247,6 +247,15 @@ pub fn tag_ids(tags: &[Value]) -> BTreeMap<String, i64> {
         .collect()
 }
 
+/// The colon label older syncs wrote for a hyphen label: `owner-disk` is
+/// `owner:disk`. Sonarr v5 rejects the colon on create, so new tags are
+/// hyphenated; the colon form is still read so v4 data migrates.
+fn legacy_label(label: &str) -> Option<String> {
+    label
+        .strip_prefix("owner-")
+        .map(|rest| format!("owner:{rest}"))
+}
+
 fn tag_actions(
     side: &'static str,
     series: &Value,
@@ -259,10 +268,15 @@ fn tag_actions(
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_i64).collect())
         .unwrap_or_default();
-    let has = |label: &str| ids.get(label).is_some_and(|id| current.contains(id));
+    let has_exact = |label: &str| ids.get(label).is_some_and(|id| current.contains(id));
+    // The legacy colon label still counts as present (WI-4676).
+    let has = |label: &str| has_exact(label) || legacy_label(label).is_some_and(|l| has_exact(&l));
     let add = (!has(owner_label)).then(|| owner_label.to_string());
-    let remove = has(other_label).then(|| other_label.to_string());
-    if add.is_none() && remove.is_none() {
+    let remove: Vec<String> = std::iter::once(other_label.to_string())
+        .chain(legacy_label(other_label))
+        .filter(|l| has_exact(l))
+        .collect();
+    if add.is_none() && remove.is_empty() {
         return None;
     }
     Some(Action {
@@ -271,6 +285,6 @@ fn tag_actions(
         title: text(series, "title").to_string(),
         series: series.clone(),
         add_tags: add.into_iter().collect(),
-        remove_tags: remove.into_iter().collect(),
+        remove_tags: remove,
     })
 }
