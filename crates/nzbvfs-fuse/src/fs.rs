@@ -1480,7 +1480,9 @@ fn catalog_errno(error: &CatalogError) -> i32 {
         | CatalogError::Poisoned
         | CatalogError::Layout(_)
         | CatalogError::Corrupt(_)
-        | CatalogError::SchemaTooNew { .. } => libc::EIO,
+        | CatalogError::SchemaTooNew { .. }
+        | CatalogError::CandidatesDisabled
+        | CatalogError::Candidate(_) => libc::EIO,
     }
 }
 
@@ -1498,6 +1500,15 @@ mod tests {
         inodes.remap_subtree("/complete/tv/Show", "/complete/tv/Other");
         assert_eq!(inodes.path(first), Some("/complete/tv/Other/ep.mkv"));
         assert_eq!(inodes.ino("/complete/tv/Other/ep.mkv"), first);
+    }
+
+    #[test]
+    fn candidate_errors_map_to_eio() {
+        assert_eq!(catalog_errno(&CatalogError::CandidatesDisabled), libc::EIO);
+        assert_eq!(
+            catalog_errno(&CatalogError::Candidate("slot 3".to_owned())),
+            libc::EIO
+        );
     }
 
     #[test]
