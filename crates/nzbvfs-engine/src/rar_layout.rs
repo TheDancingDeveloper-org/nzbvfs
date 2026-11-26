@@ -1264,10 +1264,12 @@ mod tests {
     }
 
     #[test]
-    fn an_unprobed_middle_volume_walks_to_its_own_extent() {
-        // A middle part: split-before and split-after, header-declared
-        // packed length, then the end block. The walk must land exactly on
-        // the volume length so a wrong inferred length shows as a mismatch.
+    fn walk4_lands_on_the_volume_end_for_a_middle_part() {
+        // Unit check of the RAR4 block walker only: a middle part with
+        // split-before and split-after, a header-declared packed length, then
+        // the end block. The walk must land exactly on the volume length.
+        // It does not exercise `open` or `read_at`; the unprobed-middle
+        // exactness check (gh#24 item 3) is a separate item.
         let data = [7u8; 300];
         let mut volume = MARK4.to_vec();
         volume.extend(main4());
