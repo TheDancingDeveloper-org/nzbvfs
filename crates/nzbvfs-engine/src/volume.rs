@@ -1147,7 +1147,11 @@ mod prefetch_tests {
     }
 
     /// A volume of `articles` articles, tagged like [`named_volume`].
-    fn sized_volume(source: Arc<SlowSource>, tag: char, articles: usize) -> Volume<SlowSource> {
+    fn sized_volume<S: ArticleSource + 'static>(
+        source: Arc<S>,
+        tag: char,
+        articles: usize,
+    ) -> Volume<S> {
         let segments = (0..articles)
             .map(|n| SegmentRef {
                 message_id: format!("<{tag}{n}@prefetch.test>"),
@@ -1583,6 +1587,64 @@ mod prefetch_tests {
         assert!(
             stats.wasted_bytes < stats.dropped * ARTICLE,
             "dropped, unfetched fetches were counted as wasted: {stats:?}"
+        );
+    }
+
+    /// Every fetch but the first never completes, so the window's prefetches
+    /// are planned, queued or started, and none lands.
+    #[derive(Default)]
+    struct StalledSource {
+        calls: AtomicUsize,
+    }
+
+    impl ArticleSource for StalledSource {
+        async fn fetch(&self, id: &MessageId, _hint: SizeHint) -> Result<Decoded, ArticleError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if !id.as_str().starts_with("<a0@") {
+                std::future::pending::<()>().await;
+            }
+            Ok(Decoded {
+                begin: 0,
+                end: ARTICLE,
+                data: Bytes::from(vec![0u8; ARTICLE as usize]),
+                crc_ok: Some(true),
+                meta: Default::default(),
+            })
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
+        }
+    }
+
+    /// WI-4681: planned prefetches that never complete were never fetched, so
+    /// none is wasted, however many the window planned. Removing the
+    /// landed-only check in `abandon_pending` makes this fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stalled_prefetches_are_not_wasted() {
+        let source = Arc::new(StalledSource::default());
+        let volume = sized_volume(source.clone(), 'a', 200);
+        // One permit: the first prefetch stalls holding it, the rest queue.
+        let pool = PrefetchPool::new(1);
+        volume.attach_prefetch(&pool);
+        let mut buf = [0u8; 16];
+        volume.read_at(0, &mut buf).await.unwrap();
+        for _ in 0..200 {
+            if source.calls.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            source.calls.load(Ordering::SeqCst) >= 2,
+            "no prefetch started"
+        );
+        volume.stop_prefetch();
+        let stats = idle(&pool).await;
+        assert!(stats.dropped >= 8, "the window never queued: {stats:?}");
+        assert_eq!(
+            stats.wasted_bytes, 0,
+            "never-completed prefetches counted as wasted: {stats:?}"
         );
     }
 
