@@ -35,6 +35,10 @@ impl CacheConfig {
     }
 }
 
+// The store does sync sqlite and fs work and is called from async code. That
+// is accepted for MVP1 (gh#24 N3). Move it to spawn_blocking if the reactor
+// shows stalls under load.
+
 /// A durable store of decoded segments.
 ///
 /// Every operation is synchronous: the files are small, the index is local,
