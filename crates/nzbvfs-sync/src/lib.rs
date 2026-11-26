@@ -5,6 +5,7 @@
 //! cannot write: it is built on [`ReadApi`], which has no write methods.
 
 mod config;
+mod copy;
 mod diskswap;
 mod health;
 mod metrics;
@@ -20,6 +21,7 @@ mod view;
 pub use config::{
     ConfigError, InstanceSettings, Ladder, SyncConfig, SyncSettings, WRITES_IMPLEMENTED,
 };
+pub use copy::{CopyRequestError, copy_clients, request_copy};
 pub use diskswap::{
     DIR_FAIL_BACK, DIR_TO_DISK, LOCK_SECS, REGRAB_WINDOW_SECS, SwapCycle, SwapError, SwapResult,
     SwapSettings,
