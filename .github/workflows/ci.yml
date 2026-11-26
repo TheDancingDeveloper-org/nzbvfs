@@ -65,7 +65,7 @@ jobs:
             cargo install --locked cargo-nextest --version 0.9.103 --force
           fi
       - name: Test
-        run: cargo nextest run --workspace --locked --no-tests=pass
+        run: cargo nextest run --workspace --locked
 
   fuse:
     name: fuse
