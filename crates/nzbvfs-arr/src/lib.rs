@@ -11,8 +11,9 @@ mod transport;
 mod version;
 
 pub use copy::{
-    CopyOptions, CopyReport, Kind, Outcome, ReportItem, SettingsApi, copy_settings,
-    indexer_for_target, naming_for_target, profile_for_target,
+    CopyOptions, CopyReport, IndexerSecrets, Kind, NeedsSecrets, Outcome, ReportItem, SettingsApi,
+    copy_settings, copy_settings_with_secrets, indexer_for_target, naming_for_target,
+    profile_for_target,
 };
 pub use radarr::{RadarrApi, RadarrV3, RadarrVersion, detect_radarr_version, parse_radarr_version};
 use transport::{Request, Transport, UreqTransport};
