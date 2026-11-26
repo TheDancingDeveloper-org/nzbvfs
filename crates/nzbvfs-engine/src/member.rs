@@ -127,6 +127,22 @@ impl<S: ByteSource> Member<S> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, ReadError> {
+        self.read_chunks(offset, buf, false).await
+    }
+
+    /// The pre-warm read (WI-4491): reads like [`Self::read_uncached`], but
+    /// it neither counts as stream activity nor starts any readahead (see
+    /// [`Volume::read_span`]).
+    pub(crate) async fn read_warm(&self, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+        self.read_chunks(offset, buf, true).await
+    }
+
+    async fn read_chunks(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        warm: bool,
+    ) -> Result<usize, ReadError> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -134,7 +150,9 @@ impl<S: ByteSource> Member<S> {
             return Ok(0);
         }
         // A stream is reading: the playability auditor pauses for a while.
-        crate::audit::READ_ACTIVITY.touch(crate::audit::now_millis());
+        if !warm {
+            crate::audit::READ_ACTIVITY.touch(crate::audit::now_millis());
+        }
         let want = (self.layout.size - offset).min(buf.len() as u64);
         let want = usize::try_from(want).map_err(|_| ReadError::OutOfRange {
             offset,
@@ -174,8 +192,11 @@ impl<S: ByteSource> Member<S> {
                     detail: "read buffer is too short".into(),
                 })?;
             match chunk.iv {
-                None => volume.read_at(volume_offset, room).await?,
-                Some(iv) => self.read_sealed(volume, chunk, &iv, within, room).await?,
+                None => volume.read_span(volume_offset, room, warm).await?,
+                Some(iv) => {
+                    self.read_sealed(volume, chunk, &iv, within, room, warm)
+                        .await?
+                }
             }
             done += take;
             at += take as u64;
@@ -196,6 +217,7 @@ impl<S: ByteSource> Member<S> {
         iv: &[u8; 16],
         within: u64,
         room: &mut [u8],
+        warm: bool,
     ) -> Result<(), ReadError> {
         let key = self.key.as_ref().ok_or_else(|| ReadError::InvalidLayout {
             detail: format!("member {:?} is encrypted but has no key", self.layout.name),
@@ -214,12 +236,12 @@ impl<S: ByteSource> Member<S> {
                 .data_start
                 .checked_add(first - BLOCK as u64)
                 .ok_or_else(overflow)?;
-            volume.read_at(at, &mut prev).await?;
+            volume.read_span(at, &mut prev, warm).await?;
         }
         let len = usize::try_from(end - first).map_err(|_| overflow())?;
         let mut sealed = vec![0u8; len];
         let at = chunk.data_start.checked_add(first).ok_or_else(overflow)?;
-        volume.read_at(at, &mut sealed).await?;
+        volume.read_span(at, &mut sealed, warm).await?;
         rar5_crypt::decrypt(key, &prev, &mut sealed);
         let skip = usize::try_from(within - first).map_err(|_| overflow())?;
         let plain = sealed.get(skip..skip + room.len()).ok_or_else(overflow)?;

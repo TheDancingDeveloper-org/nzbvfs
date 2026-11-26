@@ -46,7 +46,7 @@ where
                 while at < range.end {
                     let want = ((range.end - at) as usize).min(CHUNK);
                     let n = member
-                        .read_uncached(at, &mut buf[..want])
+                        .read_warm(at, &mut buf[..want])
                         .await
                         .map_err(|error| FetchError(error.to_string()))?;
                     if n == 0 {
