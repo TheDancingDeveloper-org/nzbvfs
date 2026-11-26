@@ -104,7 +104,7 @@ jobs:
       # on a FUSE-capable runner. The runner has none today: the step after this one
       # warns about the skip, and WI-4492 adds a capable runner and fails on a skip.
       - name: T11 FUSE mount
-        run: cargo nextest run -p nzbvfs-fuse -E 'test(t11) | binary(ttl_and_threads) | binary(mount_entry)' --no-tests=pass
+        run: cargo nextest run -p nzbvfs-fuse -E 'test(t11) | binary(ttl_and_threads) | binary(mount_entry)'
       - name: Report /dev/fuse presence
         if: always()
         run: |
