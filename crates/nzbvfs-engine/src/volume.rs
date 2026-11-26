@@ -590,7 +590,20 @@ impl<S: ByteSource> Volume<S> {
 
     /// Read `buf.len()` bytes at `offset`. Every byte comes from an article's
     /// authoritative `=ypart` extent.
-    pub async fn read_at(&self, mut offset: u64, buf: &mut [u8]) -> Result<(), ReadError> {
+    pub async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ReadError> {
+        self.read_span(offset, buf, false).await
+    }
+
+    /// [`Self::read_at`] for the pre-warm (WI-4491), when `warm` is set. A
+    /// warm read plans no readahead and no open burst, takes no read
+    /// priority from the lane and records nothing in the prefetch runs, so
+    /// the warm-up cannot reset a run a stream is reading.
+    pub(crate) async fn read_span(
+        &self,
+        mut offset: u64,
+        buf: &mut [u8],
+        warm: bool,
+    ) -> Result<(), ReadError> {
         if buf.is_empty() {
             return Ok(());
         }
@@ -607,7 +620,11 @@ impl<S: ByteSource> Volume<S> {
         // its own article is in hand: the window must not take connections
         // from the article the reader is waiting for.
         let opened = tokio::time::Instant::now();
-        let plan = self.plan_readahead(offset, end);
+        let plan = if warm {
+            None
+        } else {
+            self.plan_readahead(offset, end)
+        };
         let first_read = plan.as_ref().is_some_and(|plan| plan.burst.is_some());
         // The open burst starts at once, beside the read's own article.
         let plan = plan.map(|mut plan| {
@@ -632,13 +649,15 @@ impl<S: ByteSource> Volume<S> {
         let mut filled = 0usize;
         while offset < end {
             let located = tokio::time::Instant::now();
-            let (index, span, decoded) = self.locate(offset).await?;
+            let (index, span, decoded) = self.locate(offset, warm).await?;
             nzbvfs_article::telemetry::global().phase(Phase::Locate, located.elapsed());
             nzbvfs_article::telemetry::global().read_wait(located.elapsed());
             if let Some(plan) = deferred.take() {
                 self.queue_readahead(plan);
             }
-            self.note_read(index);
+            if !warm {
+                self.note_read(index);
+            }
             let from = offset.max(span.begin);
             let to = end.min(span.end);
             if to <= from {
@@ -873,7 +892,7 @@ impl<S: ByteSource> Volume<S> {
     /// the estimate is off, neighbouring articles are ordered by extent, so
     /// stepping one index toward the offset converges without re-guessing the
     /// same article forever (the failure mode at an article boundary).
-    async fn locate(&self, offset: u64) -> Result<(usize, Span, Decoded), ReadError> {
+    async fn locate(&self, offset: u64, warm: bool) -> Result<(usize, Span, Decoded), ReadError> {
         if let Some(hit) = self.hot_article(offset) {
             return Ok(hit);
         }
@@ -893,7 +912,11 @@ impl<S: ByteSource> Volume<S> {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // An article no prefetch has started is fetched by this read
             // alone: it goes ahead of new prefetches until it arrives.
-            let _priority = self.read_priority(index);
+            let _priority = if warm {
+                None
+            } else {
+                self.read_priority(index)
+            };
             let (span, decoded) = self.fetch_with_repair(index).await?;
             if span.begin <= offset && offset < span.end {
                 self.remember_hot(index, span, &decoded);
@@ -1476,6 +1499,40 @@ mod prefetch_tests {
         volume.read_at(ARTICLE, &mut buf).await.unwrap();
         assert_eq!(buf[0], 1);
         assert_eq!(runs(&volume).len(), 1);
+    }
+
+    /// WI-4491 review: a pre-warm read runs at Background and leaves the
+    /// volume's prefetch state as it was: no run, no open burst, nothing
+    /// queued. It returns the bytes a foreground read returns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_warm_read_leaves_the_prefetch_state_unchanged() {
+        let source = Arc::new(SlowSource::default());
+        let volume = sized_volume(source.clone(), 'a', 200);
+        let pool = PrefetchPool::new(4);
+        volume.attach_prefetch(&pool);
+        let mut warmed = [0u8; 16];
+        nzbvfs_article::priority::with_class(
+            nzbvfs_article::priority::FetchClass::Background,
+            volume.read_span(150 * ARTICLE, &mut warmed, true),
+        )
+        .await
+        .unwrap();
+        let mut expected = [0u8; 16];
+        sized_volume(source.clone(), 'a', 200)
+            .read_at(150 * ARTICLE, &mut expected)
+            .await
+            .unwrap();
+        assert_eq!(warmed, expected);
+        {
+            let prefetch = volume.prefetch.get().unwrap().lock().unwrap();
+            assert!(prefetch.runs.is_empty(), "{:?}", prefetch.runs);
+            assert!(!prefetch.burst_done);
+            assert!(prefetch.started.is_empty());
+            assert!(prefetch.pending.is_empty());
+        }
+        let stats = idle(&pool).await;
+        assert_eq!((stats.queued, stats.streams), (0, 0), "{stats:?}");
+        assert_eq!(stats.wasted_bytes, 0, "{stats:?}");
     }
 
     /// WI-4681: waste counts only articles fetched and then discarded. Every
