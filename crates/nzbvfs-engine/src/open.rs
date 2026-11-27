@@ -259,7 +259,9 @@ async fn open_rar<S: ByteSource>(
         let length = starts[index]
             .saturating_add(lens[index])
             .saturating_add(end_overhead);
-        volume.set_length(length).map_err(OpenError::from)?;
+        volume
+            .set_inferred_length(length)
+            .map_err(OpenError::from)?;
     }
 
     let mut volume_layouts = Vec::with_capacity(count);

@@ -637,6 +637,34 @@ async fn five_uniform_rar4_volumes_assume_the_unprobed_middles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unprobed_middle_volume_with_extra_extent_bytes_is_refused_on_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = media_bytes(300 * 1024);
+    let mut volumes = nzbvfs_fixture::rar::rar4_volumes(MEDIA, &data, 5);
+    // Volume 2 is never probed: its length is inferred from its neighbours.
+    // Give it trailing bytes its inferred length does not account for.
+    volumes[2].extend_from_slice(&[0u8; 7]);
+    let files = volumes
+        .into_iter()
+        .enumerate()
+        .map(|(index, bytes)| (format!("Episode.S01E01.part{}.rar", index + 1), bytes))
+        .collect();
+    let (source, server, nzb) = post_set(tmp.path(), files).await;
+
+    let release = Engine::with_default_capacity(source)
+        .open("five-bad-middle", &nzb)
+        .await
+        .unwrap();
+    let mut got = vec![0u8; data.len()];
+    let result = release.member(0).unwrap().read_at(0, &mut got).await;
+    assert!(
+        matches!(&result, Err(nzbvfs_engine::ReadError::InvalidLayout { detail }) if detail.contains("inferred length")),
+        "{result:?}"
+    );
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn five_rar5_volumes_fall_back_to_walking_every_head() {
     let tmp = tempfile::tempdir().unwrap();
     let data = media_bytes(300 * 1024);
