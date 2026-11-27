@@ -26,9 +26,10 @@ is read-only in the container.
 
 - A cold article takes about **1.0–1.8 s to first byte**, the same with every
   client and path. A re-read (provider-cached) article takes **0.4–0.6 s**.
-- Connections are already warm: the proxy keeps about 200 TLS-authenticated idle
-  connections, so there is no per-article TLS or AUTH. In direct mode each new
-  instance pays it, which partly explains why direct once looked slower.
+- Connections are warm once open: nzb-nntp keeps its lanes open, so there is no
+  per-article TLS or AUTH. Each new instance pays it once at start. (Measured
+  through the proxy, 2026-11, the proxy's roughly 200 idle connections avoided
+  that cost, which partly explained why direct once looked slower.)
 - Scaling past about 60 connections bought little with the schedulers we had.
 - Provider caching fooled us once: "direct 26 MiB/s" was re-read articles. Hence
   fresh offsets.
@@ -51,13 +52,13 @@ Providers from Node B in Australia (Frugal):
 
 First byte is **not driven by distance**; it is server-side lookup time. All four
 backends sit in one tier, so about a third of bytes come from EU and US servers.
-Distance probably lengthens each article's transfer instead, but the proxy has
-no per-backend total-time metric, so that is unconfirmed. We do not hand-tier
+Distance probably lengthens each article's transfer instead, but the retired proxy
+had no per-backend total-time metric, so that is unconfirmed. We do not hand-tier
 servers by region (the app must work out of the box); weighting by measured
 delivered rate is an open question.
 
 Client comparison (12 cold readers, 32 MiB each, depth 1 unless noted, through
-the proxy with 120 connections):
+the proxy with 120 connections, measured 2026-11, before direct mode):
 
 | Client | 1 reader | 12 readers, total | Slowest | Per article |
 | --- | --- | --- | --- | --- |
@@ -74,7 +75,7 @@ latency and remains a credible choice.
 ## 4. Pipelining is slower
 
 Per-article time grows with pipeline depth, through the proxy and direct alike
-(nzb-nntp, 12 readers, proxy 120 connections):
+(nzb-nntp, 12 readers, measured through the proxy with 120 connections, 2026-11):
 
 | Depth | 1 reader | 12 readers, total | Slowest | Per article |
 | --- | --- | --- | --- | --- |
