@@ -35,6 +35,9 @@ struct State {
     length: u64,
     spans: BTreeMap<usize, Span>,
     ratio: Option<f64>,
+    /// The length was inferred from neighbouring volumes, not read from the
+    /// last article's extent; the first read checks it.
+    inferred: bool,
 }
 
 /// The window a fresh, or freshly seeked, reader prefetches.
@@ -221,6 +224,7 @@ impl<S: ByteSource> Volume<S> {
                 length: 0,
                 spans: BTreeMap::new(),
                 ratio: None,
+                inferred: false,
             }),
             repair: OnceLock::new(),
             repaired: Arc::new(Mutex::new(HashMap::new())),
@@ -543,6 +547,37 @@ impl<S: ByteSource> Volume<S> {
         Ok(())
     }
 
+    /// Set a length that was inferred rather than read. The first read of the
+    /// volume verifies it against the last article's own extent.
+    pub fn set_inferred_length(&self, length: u64) -> Result<(), ReadError> {
+        self.set_length(length)?;
+        self.lock_state()?.inferred = true;
+        Ok(())
+    }
+
+    /// Check an inferred length against the last article's extent, once.
+    async fn verify_inferred(&self) -> Result<(), ReadError> {
+        let (length, inferred) = {
+            let state = self.lock_state()?;
+            (state.length, state.inferred)
+        };
+        if !inferred {
+            return Ok(());
+        }
+        let last_index = self.segments.len().saturating_sub(1);
+        let (span, _) = self.fetch_with_repair(last_index).await?;
+        if span.end != length {
+            return Err(ReadError::InvalidLayout {
+                detail: format!(
+                    "volume {:?} inferred length {length} disagrees with its yEnc extents ({})",
+                    self.name, span.end
+                ),
+            });
+        }
+        self.lock_state()?.inferred = false;
+        Ok(())
+    }
+
     pub fn length(&self) -> Result<u64, ReadError> {
         Ok(self.lock_state()?.length)
     }
@@ -607,6 +642,7 @@ impl<S: ByteSource> Volume<S> {
         if buf.is_empty() {
             return Ok(());
         }
+        self.verify_inferred().await?;
         let length = self.length()?;
         let end = offset
             .checked_add(buf.len() as u64)
