@@ -26,9 +26,15 @@ jobs:
   check:
     name: check
     runs-on: [self-hosted]
-    timeout-minutes: 45
+    # Backstop only (WI-4843). PRs build the touched crates, so they finish well
+    # inside 30; the merge queue builds the whole workspace and also saves the
+    # cache, so it gets more. See docs/ci.md.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 60 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # The PR diff against its base picks the crates to build.
+          fetch-depth: 0
       - name: Appz4Fun read credential for git dependencies
         env:
           APPZ4FUN_CI_READ_TOKEN: ${{ secrets.APPZ4FUN_CI_READ_TOKEN }}
@@ -49,23 +55,49 @@ jobs:
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           components: rustfmt, clippy
+      # Only the merge queue and manual runs save the cache. A PR run restores it
+      # but never saves, so a cold PR build does not spend its time budget on the
+      # post-job cache upload (the batch-98 timeout, WI-4843).
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      # pull_request: the crates the PR touches plus their reverse dependencies.
+      # merge_group and workflow_dispatch: always the whole workspace.
+      - name: Select packages
+        id: pkgs
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ]; then
+            sel=$(ci/changed-crates.sh "$BASE_SHA" HEAD)
+          else
+            sel="--workspace"
+          fi
+          echo "selection: ${sel:-<none>}"
+          echo "sel=$sel" >> "$GITHUB_OUTPUT"
+          if [ -z "$sel" ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; fi
       - name: Format
         run: cargo fmt --all -- --check
       - name: Check
-        run: cargo check --workspace --all-targets --locked
+        if: steps.pkgs.outputs.skip != 'true'
+        run: cargo check ${{ steps.pkgs.outputs.sel }} --all-targets --locked
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: steps.pkgs.outputs.skip != 'true'
+        run: cargo clippy ${{ steps.pkgs.outputs.sel }} --all-targets --locked -- -D warnings
       # No third-party installer action: the runner image persists between
       # runs, so this installs once and is a version check afterwards.
       - name: Ensure cargo-nextest
+        if: steps.pkgs.outputs.skip != 'true'
         run: |
           set -euo pipefail
           if ! cargo nextest --version 2>/dev/null | grep -Fx 'cargo-nextest 0.9.103'; then
             cargo install --locked cargo-nextest --version 0.9.103 --force
           fi
       - name: Test
-        run: cargo nextest run --workspace --locked
+        if: steps.pkgs.outputs.skip != 'true'
+        run: cargo nextest run ${{ steps.pkgs.outputs.sel }} --locked
 
   fuse:
     name: fuse
