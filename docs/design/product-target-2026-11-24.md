@@ -33,7 +33,7 @@ Options discussed and rejected: a single Sonarr with a symlink library (D3); a s
 - Upstream Sonarr on 2026-11-24: latest stable v4.0.20; v5 is pre-release (v5.0.0.3041). The v5 source carries both `Sonarr.Api.V3` and `Sonarr.Api.V5`. `/api/v3` is the one API both versions have.
 - arr-sync has only run in dry-run in production. Its write paths have never made a real change. Radarr ownership is a stub (`arr_sync/radarr.py`, issue #14).
 - A failed intake already reports `Failed` through the SAB API, so Sonarr blocklists and re-grabs (WI-4506, WI-4533).
-- Production reaches Usenet through nntp-proxy. Direct provider mode exists but is off (WI-4522); retiring the proxy is #114.
+- Production reaches Usenet through direct provider mode (WI-4522), each provider capped at 80% of its allowance. nntp-proxy is retired (2026-11-27).
 - The zipfast source (7z support, WI-4516) is private, and par-rs upstream moved to a private repository (WI-4458). The project licence is GPL-3.0-only.
 
 Not verified when this was written: that every `/api/v3` call arr-sync makes behaves the same on Sonarr v5; Radarr's current versions; where the GUI's HTTP routes best live in the crate layout.
@@ -97,7 +97,7 @@ A web UI embedded in the nzbvfs binary; no extra container. See [`gui-2026-11-24
 - One compose file. The second arr instances are an optional profile, already wired to nzbvfs as their download client.
 - The stack comes up fully working from an env file alone; the wizard is optional.
 - At setup, quality profiles, indexers and naming can be copied from the existing arr to the nzb arr, so the user gives one URL and API key per existing arr.
-- Direct provider mode is the product default; nntp-proxy stays an estate detail (WI-4522, #114).
+- Direct provider mode is the product default and production; nntp-proxy is retired (WI-4522, WI-4871).
 
 ### 4.7 Open-source readiness
 
