@@ -33,11 +33,12 @@ is read-only in the container.
 - Provider caching fooled us once: "direct 26 MiB/s" was re-read articles. Hence
   fresh offsets.
 
-## 3. The proxy is not slower; regions
+## 3. Direct provider mode; regions
 
-Controlled comparison (equal connections, fresh offsets, alternated): the proxy
-(`nntp-proxy`, hybrid mode, 236 connections at 80% of each provider's allowance)
-was **as fast or faster than direct**. It stays.
+Production reaches the providers directly (WI-4522), each capped at 80% of its
+allowance. The earlier proxy comparison (equal connections, fresh offsets,
+alternated, 2026-11-22; see perf.md) found `nntp-proxy` as fast or faster than
+direct. The operator retired it anyway, so nzbvfs neither uses nor requires it (2026-11-27).
 
 Providers from Node B in Australia (Frugal):
 

@@ -36,7 +36,7 @@ flowchart LR
     AUD --> CAT
   end
   Plex -- "read(path, off, len)" --> FUSE
-  CLI --> PROXY[nntp-proxy\nhybrid, ~236 conns] --> PROV[Usenet providers]
+  CLI -- "direct, 80% of each allowance" --> PROV[Usenet providers]
   ARR[arr-sync] -- "GET /api/health/members" --> SAB
   ARR --> Sonarr
   ARR --> SonarrDisk[legacy Sonarr disk]
@@ -191,7 +191,7 @@ flowchart TB
     Q[read-ahead queue] -->|admitted under cap| B
   end
   B[Backend: Fetcher with segment cache] --> CL[nzb-nntp lanes]
-  CL --> PX[nntp-proxy] --> PR[providers]
+  CL -- direct --> PR[providers]
 ```
 
 - **`ArticleSource`** has `fetch(id, hint)` and `exists(id)` (STAT).
@@ -219,14 +219,18 @@ flowchart TB
   rebuilt by PAR2 (section 6), and the rebuilt block is written back through the
   cache as a `RepairSink`.
 
-### 3.5 NNTP proxy and providers
+### 3.5 Providers (direct mode)
 
-Production's client talks to `xbmc4lyfe/nntp-proxy` (pinned commit, built by our
-CI, mode `hybrid`), which holds about 236 warm authenticated connections, at
-80% of each provider's allowance (80, 80, 40, 36). All four Frugal backends
+Production runs nzb-nntp in direct provider mode (WI-4522): the client dials
+each provider itself, with `NZBVFS_USENET_SERVERS` set and
+`NZBVFS_USENET_SERVERS_VIA_PROXY` unset. Each provider is capped at 80% of its
+`connections` allowance (`max(1, connections*80/100)`), the same cap the retired
+nntp-proxy applied (80, 80, 40, 36 across the four Frugal backends). All four
 are in one tier, so articles spread by connection cap. Measured first byte is
-about 0.7–0.9 s on every backend whatever the distance. The proxy is not
-slower than direct connections (findings.md section 3).
+about 0.7–0.9 s on every backend whatever the distance. Startup logs one
+`direct provider ... cap` line per provider and `provider mode: direct`.
+nntp-proxy is retired; nzbvfs neither uses nor requires it (findings.md
+section 3 has the history).
 
 ## 4. Archives
 

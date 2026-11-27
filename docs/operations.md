@@ -106,10 +106,8 @@ echo 4096 > /sys/class/bdi/$dev/read_ahead_kb
 image's runtime user before anything is pushed: `nzbvfs` must run as `abc`
 (`--reset-audit-breaker` exits 0), `arr-sync` must answer `--version` as 65532,
 and `nzbvfs-bench` must answer `--help` as 1000. A failed smoke test fails the
-job and nothing reaches GHCR. The `nntp-proxy` job builds the third-party
-xbmc4lyfe/nntp-proxy at its pinned commit (`UPSTREAM_REF` in `image.yml`), must
-answer `--version` as 1000, and pushes `nntp-proxy:<short commit>` and
-`nntp-proxy:sha-<12-char commit>`.
+job and nothing reaches GHCR. nzbvfs does not build or use an
+nntp-proxy image; production dials the providers directly.
 
 An ops pin to a new `sha-<commit>` is made only after that smoke test has
 passed for the commit. A tag that exists on GHCR is not proof the image starts;
