@@ -14,6 +14,8 @@ pub const WRITES_IMPLEMENTED: bool = false;
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
 pub const DEFAULT_TAG_DISK: &str = "owner-disk";
 pub const DEFAULT_TAG_NZB: &str = "owner-nzb";
+/// Library-import searches started per UTC day, per nzb arr (WI-4944, L4).
+pub const DEFAULT_IMPORT_SEARCH_CAP: u32 = 25;
 
 /// One arr instance's address. The key stays out of `Debug`.
 #[derive(Clone, PartialEq, Eq)]
@@ -85,6 +87,10 @@ pub struct SyncSettings {
     pub nzb_quality_profile_id: Option<i64>,
     /// Refuse the disk delete when sonarr-disk has no recycle bin.
     pub require_recycle_bin: bool,
+    /// Mirror-set searches started per UTC day on the nzb Sonarr.
+    pub import_search_cap_sonarr: u32,
+    /// Mirror-set searches started per UTC day on the nzb Radarr.
+    pub import_search_cap_radarr: u32,
 }
 
 impl SyncSettings {
@@ -240,8 +246,18 @@ impl SyncConfig {
                 _ => None,
             };
         let nzb_root_folder = opt("NZBVFS_SYNC_NZB_ROOT_FOLDER");
+        let import_search_cap_sonarr = count(
+            "NZBVFS_SYNC_IMPORT_SEARCH_CAP_SONARR",
+            DEFAULT_IMPORT_SEARCH_CAP,
+        )?;
+        let import_search_cap_radarr = count(
+            "NZBVFS_SYNC_IMPORT_SEARCH_CAP_RADARR",
+            DEFAULT_IMPORT_SEARCH_CAP,
+        )?;
 
         Ok(SyncConfig::On(Box::new(SyncSettings {
+            import_search_cap_sonarr,
+            import_search_cap_radarr,
             max_swaps_per_day,
             disk_root_folder: opt("NZBVFS_SYNC_DISK_ROOT_FOLDER"),
             disk_quality_profile_id,
