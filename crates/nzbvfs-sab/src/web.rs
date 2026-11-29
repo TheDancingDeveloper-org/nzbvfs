@@ -688,7 +688,13 @@ A value set by environment variable or config file wins and is locked.</p>",
             )
         };
         let counts = table(
-            &["Arr", "Waiting for search", "Searched today", "Daily cap", "Room today"],
+            &[
+                "Arr",
+                "Waiting for search",
+                "Searched today",
+                "Daily cap",
+                "Room today",
+            ],
             vec![arr_row("sonarr", "Sonarr"), arr_row("radarr", "Radarr")],
             "No import counts yet.",
         );

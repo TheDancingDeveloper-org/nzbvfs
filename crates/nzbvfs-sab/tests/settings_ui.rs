@@ -451,7 +451,10 @@ fn import_settings_show_only_with_sync_and_are_validated() {
         "sync.import_search_cap_radarr",
         "sync.import_follow_new",
     ] {
-        assert!(page.contains(&format!("name=\"{key}\"")), "{key} on the page");
+        assert!(
+            page.contains(&format!("name=\"{key}\"")),
+            "{key} on the page"
+        );
     }
 
     for bad in ["-1", "abc", "10001"] {

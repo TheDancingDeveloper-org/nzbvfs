@@ -181,8 +181,7 @@ pub fn plan_cycle_mirrored(
                 let (de, ne) = episodes.get(key).unwrap_or(&empty);
                 let tvdb = int(nzb, "tvdbId");
                 let is_mirrored = tvdb != 0 && mirrored.contains(&tvdb);
-                let (actions, skipped) =
-                    plan_episodes(key, title, de, ne, probes, is_mirrored)?;
+                let (actions, skipped) = plan_episodes(key, title, de, ne, probes, is_mirrored)?;
                 plan.episode_actions.extend(actions);
                 plan.mirrored.extend(skipped);
             }

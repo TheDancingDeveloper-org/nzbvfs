@@ -247,7 +247,10 @@ impl fmt::Display for BlockReason {
                 write!(f, "no nzb quality profile named {disk_profile}")
             }
             BlockReason::UnknownDiskProfile { disk_profile_id } => {
-                write!(f, "disk profile {disk_profile_id} is not listed by the disk")
+                write!(
+                    f,
+                    "disk profile {disk_profile_id} is not listed by the disk"
+                )
             }
             BlockReason::NoId => write!(f, "neither a tvdb nor a tmdb id is set"),
         }
