@@ -1,13 +1,31 @@
 //! Library import planner: a pure diff of the disk library against the nzb
 //! library (WI-4942, design `library-import-2026-11-29.md` §3 step 1).
 //!
-//! No I/O. The caller lists both instances and both quality-profile sets and
-//! passes them in. The planner returns what to add, what is already present,
-//! and what is blocked. It writes nothing and calls nothing.
+//! The planner (`plan_import`) does no I/O. The caller lists both instances and
+//! both quality-profile sets and passes them in. The planner returns what to
+//! add, what is already present, and what is blocked. It writes nothing and
+//! calls nothing.
+//!
+//! The executor (WI-4943, I3a, design §3 step 2) runs that plan on request.
+//! [`request_import_series`] is the entry point: with the sync flag off it
+//! returns [`ImportError::SyncOff`] before any arr is built or contacted. In
+//! dry-run it returns the plan only. On apply, each `to_add` title is created on
+//! nzb, monitored and without a search, and recorded in the mirror set before
+//! the next title is added. Already-present titles that are not yet mirrored
+//! are recorded too. The first arr error stops the run and is returned. A rerun
+//! plans again from the arrs, so titles already added are found present and
+//! only the rest are added. The disk side is only read.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use nzbvfs_arr::{ArrError, RadarrApi, SonarrApi, Written, mirror_series_body};
+use nzbvfs_catalog::{Catalog, CatalogError, ExternalSource, MirrorArr};
 use serde_json::Value;
+
+use crate::config::SyncConfig;
+use crate::copy::copy_clients;
 
 /// One disk title to create on the nzb arr, monitored and without a search.
 #[derive(Debug, Clone, PartialEq)]
@@ -156,6 +174,306 @@ pub fn plan_import(
         }
     }
     plan
+}
+
+/// Which arr a kind of title is mirrored onto. The mirror set is keyed by the
+/// arr's own external id: tvdb for series, tmdb for movies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirrorKind {
+    Series,
+    Movie,
+}
+
+impl MirrorKind {
+    fn arr(self) -> MirrorArr {
+        match self {
+            MirrorKind::Series => MirrorArr::Sonarr,
+            MirrorKind::Movie => MirrorArr::Radarr,
+        }
+    }
+
+    fn source(self) -> ExternalSource {
+        match self {
+            MirrorKind::Series => ExternalSource::Tvdb,
+            MirrorKind::Movie => ExternalSource::Tmdb,
+        }
+    }
+
+    /// The record field that carries the external id.
+    fn id_field(self) -> &'static str {
+        match self {
+            MirrorKind::Series => "tvdbId",
+            MirrorKind::Movie => "tmdbId",
+        }
+    }
+
+    /// The external id of a title for this kind, or `None` when it is zero or
+    /// does not fit the mirror set's `u32` column.
+    fn external_id(self, tvdb_id: i64, tmdb_id: i64) -> Option<u32> {
+        let id = match self {
+            MirrorKind::Series => tvdb_id,
+            MirrorKind::Movie => tmdb_id,
+        };
+        u32::try_from(id).ok().filter(|&i| i != 0)
+    }
+}
+
+/// Dry-run plans and returns. Apply also adds on nzb and records the mirror set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportMode {
+    DryRun,
+    Apply,
+}
+
+/// One title recorded in the mirror set by a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub title: String,
+    pub external_id: u32,
+    pub nzb_arr_id: u32,
+}
+
+/// What one run did. A dry-run has an empty `added` and `mirrored_existing`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ImportReport {
+    pub plan: ImportPlan,
+    /// Titles this run created on nzb, in the order they were added.
+    pub added: Vec<Recorded>,
+    /// Titles nzb already held that this run newly put in the mirror set.
+    pub mirrored_existing: Vec<Recorded>,
+}
+
+/// Why an import run did not finish.
+#[derive(Debug)]
+pub enum ImportError {
+    /// The sync master flag is off. Nothing was built, read or written.
+    SyncOff,
+    /// No nzb library root folder is configured, so nothing can be added.
+    NoRootFolder,
+    /// An arr call failed. The run stopped here; titles recorded so far stay.
+    Arr(ArrError),
+    /// The mirror set refused a row.
+    Catalog(CatalogError),
+    /// The data does not line up: a planned title is missing from its arr
+    /// list, has no usable id, or nzb skipped a write it should have applied.
+    Mismatch(String),
+}
+
+impl fmt::Display for ImportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ImportError::SyncOff => write!(f, "sync is off; nothing imported"),
+            ImportError::NoRootFolder => {
+                write!(f, "no nzb library root folder is set; nothing imported")
+            }
+            ImportError::Arr(e) => write!(f, "import stopped by an arr error: {e}"),
+            ImportError::Catalog(e) => write!(f, "mirror set: {e}"),
+            ImportError::Mismatch(m) => write!(f, "import data mismatch: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for ImportError {}
+
+impl From<ArrError> for ImportError {
+    fn from(e: ArrError) -> Self {
+        ImportError::Arr(e)
+    }
+}
+
+impl From<CatalogError> for ImportError {
+    fn from(e: CatalogError) -> Self {
+        ImportError::Catalog(e)
+    }
+}
+
+/// Creates one planned title on nzb: monitored, no search. The disk record is
+/// the source of the body. Returns the arr's reply, which carries the new id.
+pub trait ImportWrite {
+    fn add(
+        &self,
+        kind: MirrorKind,
+        disk: &Value,
+        to_add: &ToAdd,
+    ) -> Result<Written<Value>, ArrError>;
+}
+
+/// Adds a series on nzb with [`mirror_series_body`] and `POST /series`.
+pub struct SonarrWriter<'a, A: SonarrApi>(pub &'a A);
+
+impl<A: SonarrApi> ImportWrite for SonarrWriter<'_, A> {
+    fn add(
+        &self,
+        _kind: MirrorKind,
+        disk: &Value,
+        to_add: &ToAdd,
+    ) -> Result<Written<Value>, ArrError> {
+        let body = mirror_series_body(disk, to_add.profile_id, &to_add.root_folder)?;
+        self.0.add_series_mirrored(&body)
+    }
+}
+
+/// Adds a movie on nzb with `POST /api/v3/movie`, monitored and without a
+/// search (the add-movie call of WI-4938).
+pub struct RadarrWriter<'a, R: RadarrApi>(pub &'a R);
+
+impl<R: RadarrApi> ImportWrite for RadarrWriter<'_, R> {
+    fn add(
+        &self,
+        _kind: MirrorKind,
+        disk: &Value,
+        to_add: &ToAdd,
+    ) -> Result<Written<Value>, ArrError> {
+        self.0
+            .add_movie(disk, to_add.profile_id, &to_add.root_folder)
+    }
+}
+
+/// Run one import over lists the caller has already read. Plans first, then in
+/// apply mode adds and records each `to_add` title before the next, and records
+/// each already-present title that is not yet in the mirror set. Stops at the
+/// first error, which the caller gets back. Records made before it stay.
+#[allow(clippy::too_many_arguments)] // mirrors plan_import's inputs plus the run's
+pub fn run_import(
+    kind: MirrorKind,
+    disk: &[Value],
+    nzb: &[Value],
+    disk_profiles: &[Value],
+    nzb_profiles: &[Value],
+    nzb_root: &str,
+    mode: ImportMode,
+    catalog: &Catalog,
+    writer: &impl ImportWrite,
+) -> Result<ImportReport, ImportError> {
+    let plan = plan_import(disk, nzb, disk_profiles, nzb_profiles, nzb_root);
+    if mode == ImportMode::DryRun {
+        return Ok(ImportReport {
+            plan,
+            ..ImportReport::default()
+        });
+    }
+
+    let id_field = kind.id_field();
+    let mut added = Vec::new();
+    for item in &plan.to_add {
+        let external_id = kind
+            .external_id(item.tvdb_id, item.tmdb_id)
+            .ok_or_else(|| ImportError::Mismatch(format!("{}: no usable id", item.title)))?;
+        let disk_record = find_by_id(disk, id_field, i64::from(external_id)).ok_or_else(|| {
+            ImportError::Mismatch(format!("{}: not in the disk list", item.title))
+        })?;
+
+        let created = match writer.add(kind, disk_record, item)? {
+            Written::Applied(v) => v,
+            Written::Skipped => {
+                return Err(ImportError::Mismatch(format!(
+                    "{}: nzb skipped the add",
+                    item.title
+                )));
+            }
+        };
+        let nzb_arr_id = record_id(&created, &item.title)?;
+        // Record before the next title is added, so a failure after this point
+        // leaves the title in the mirror set.
+        kind.record(catalog, external_id, nzb_arr_id)?;
+        added.push(Recorded {
+            title: item.title.clone(),
+            external_id,
+            nzb_arr_id,
+        });
+    }
+
+    let mut mirrored_existing = Vec::new();
+    for present in &plan.already_present {
+        let Some(external_id) = kind.external_id(present.tvdb_id, present.tmdb_id) else {
+            // Matched only by the other id, which this kind cannot mirror.
+            continue;
+        };
+        let Some(nzb_record) = find_by_id(nzb, id_field, i64::from(external_id)) else {
+            continue;
+        };
+        let nzb_arr_id = record_id(nzb_record, &present.title)?;
+        if kind.record(catalog, external_id, nzb_arr_id)? {
+            mirrored_existing.push(Recorded {
+                title: present.title.clone(),
+                external_id,
+                nzb_arr_id,
+            });
+        }
+    }
+
+    Ok(ImportReport {
+        plan,
+        added,
+        mirrored_existing,
+    })
+}
+
+impl MirrorKind {
+    /// Put one title in the mirror set. True when a row was added.
+    fn record(
+        self,
+        catalog: &Catalog,
+        external_id: u32,
+        nzb_arr_id: u32,
+    ) -> Result<bool, ImportError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        Ok(catalog.add_mirror_item(self.arr(), self.source(), external_id, nzb_arr_id, now)?)
+    }
+}
+
+fn find_by_id<'a>(records: &'a [Value], field: &str, id: i64) -> Option<&'a Value> {
+    records.iter().find(|r| int(r, field) == id)
+}
+
+fn record_id(record: &Value, title: &str) -> Result<u32, ImportError> {
+    record
+        .get("id")
+        .and_then(Value::as_i64)
+        .and_then(|i| u32::try_from(i).ok())
+        .filter(|&i| i != 0)
+        .ok_or_else(|| ImportError::Mismatch(format!("{title}: the arr reply has no id")))
+}
+
+/// Run one series import on request (WI-4943, I3a), as `copy::request_copy`
+/// does for settings. Reads the disk and nzb series and quality profiles, plans
+/// with [`plan_import`], and in apply mode adds each missing series on nzb and
+/// records it in `catalog`. Call `Catalog::enable_sync_schema` first.
+///
+/// Returns [`ImportError::SyncOff`] without building or contacting either arr
+/// when the sync flag is off. Disk is only read: the disk client's gate is closed.
+pub fn request_import_series(
+    config: &SyncConfig,
+    catalog: &Catalog,
+    mode: ImportMode,
+) -> Result<ImportReport, ImportError> {
+    let SyncConfig::On(settings) = config else {
+        return Err(ImportError::SyncOff);
+    };
+    let nzb_root = settings
+        .nzb_root_folder
+        .as_deref()
+        .ok_or(ImportError::NoRootFolder)?;
+    let (disk, nzb) = copy_clients(settings);
+
+    let disk_series = disk.list_series()?;
+    let disk_profiles = disk.list_quality_profiles()?;
+    let nzb_series = nzb.list_series()?;
+    let nzb_profiles = nzb.list_quality_profiles()?;
+
+    run_import(
+        MirrorKind::Series,
+        &disk_series,
+        &nzb_series,
+        &disk_profiles,
+        &nzb_profiles,
+        nzb_root,
+        mode,
+        catalog,
+        &SonarrWriter(&nzb),
+    )
 }
 
 /// Match key for profile names: trimmed and lowercased, as `copy.rs` does.
@@ -313,6 +631,270 @@ mod tests {
         assert_eq!(
             plan_import(&[], &[], &disk_profiles, &nzb_profiles, "/lib"),
             ImportPlan::default()
+        );
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use std::cell::RefCell;
+
+    use serde_json::json;
+
+    use super::*;
+
+    /// A fake nzb write API. Each add stores the created record in `store`,
+    /// so a rerun can plan against what the fake holds. Before each add it
+    /// checks that every earlier stored title is already in the mirror set.
+    /// The call numbered `fail_on` (0-based) fails instead.
+    struct FakeWriter<'a> {
+        catalog: &'a Catalog,
+        store: RefCell<Vec<Value>>,
+        calls: RefCell<Vec<String>>,
+        fail_on: Option<usize>,
+    }
+
+    impl<'a> FakeWriter<'a> {
+        fn new(catalog: &'a Catalog, fail_on: Option<usize>) -> Self {
+            Self {
+                catalog,
+                store: RefCell::new(Vec::new()),
+                calls: RefCell::new(Vec::new()),
+                fail_on,
+            }
+        }
+    }
+
+    impl ImportWrite for FakeWriter<'_> {
+        fn add(
+            &self,
+            kind: MirrorKind,
+            disk: &Value,
+            to_add: &ToAdd,
+        ) -> Result<Written<Value>, ArrError> {
+            let n = self.calls.borrow().len();
+            for earlier in self.store.borrow().iter() {
+                let ext = int(earlier, kind.id_field());
+                let recorded = self
+                    .catalog
+                    .is_mirrored(kind.arr(), ext as u32)
+                    .expect("catalog read");
+                assert!(
+                    recorded,
+                    "earlier title {ext} must be recorded before add {n}"
+                );
+            }
+            self.calls.borrow_mut().push(to_add.title.clone());
+            if self.fail_on == Some(n) {
+                return Err(ArrError::Transport("fake failure".into()));
+            }
+            let mut rec = disk.clone();
+            rec.as_object_mut()
+                .expect("object")
+                .insert("id".into(), json!(1000 + n as i64));
+            self.store.borrow_mut().push(rec.clone());
+            Ok(Written::Applied(rec))
+        }
+    }
+
+    fn series(title: &str, tvdb: i64) -> Value {
+        json!({
+            "title": title,
+            "tvdbId": tvdb,
+            "tmdbId": 0,
+            "qualityProfileId": 1,
+            "seasons": [{"seasonNumber": 1, "monitored": true}],
+        })
+    }
+
+    fn profiles() -> (Vec<Value>, Vec<Value>) {
+        (
+            vec![json!({"id": 1, "name": "HD-1080p"})],
+            vec![json!({"id": 10, "name": "HD-1080p"})],
+        )
+    }
+
+    fn disk_three() -> Vec<Value> {
+        vec![
+            series("Alpha", 100),
+            series("Beta", 200),
+            series("Gamma", 300),
+        ]
+    }
+
+    fn catalog() -> Catalog {
+        let c = Catalog::open_in_memory().expect("open");
+        c.enable_sync_schema().expect("schema");
+        c
+    }
+
+    fn run(
+        kind: MirrorKind,
+        disk: &[Value],
+        nzb: &[Value],
+        mode: ImportMode,
+        catalog: &Catalog,
+        writer: &FakeWriter<'_>,
+    ) -> Result<ImportReport, ImportError> {
+        let (dp, np) = profiles();
+        run_import(kind, disk, nzb, &dp, &np, "/lib", mode, catalog, writer)
+    }
+
+    #[test]
+    fn dry_run_plans_and_writes_nothing() {
+        let c = catalog();
+        let w = FakeWriter::new(&c, None);
+        let report = run(
+            MirrorKind::Series,
+            &disk_three(),
+            &[],
+            ImportMode::DryRun,
+            &c,
+            &w,
+        )
+        .expect("dry run");
+        assert_eq!(report.plan.to_add.len(), 3);
+        assert!(report.added.is_empty());
+        assert!(w.calls.borrow().is_empty());
+        assert!(!c.is_mirrored(MirrorArr::Sonarr, 100).unwrap());
+    }
+
+    #[test]
+    fn apply_adds_each_title_and_records_it_before_the_next() {
+        let c = catalog();
+        let w = FakeWriter::new(&c, None);
+        let report = run(
+            MirrorKind::Series,
+            &disk_three(),
+            &[],
+            ImportMode::Apply,
+            &c,
+            &w,
+        )
+        .expect("apply");
+        assert_eq!(*w.calls.borrow(), ["Alpha", "Beta", "Gamma"]);
+        assert_eq!(report.added.len(), 3);
+        assert_eq!(report.added[0].nzb_arr_id, 1000);
+        for tvdb in [100, 200, 300] {
+            assert!(c.is_mirrored(MirrorArr::Sonarr, tvdb).unwrap());
+        }
+    }
+
+    #[test]
+    fn rerun_after_success_adds_nothing() {
+        let c = catalog();
+        let w = FakeWriter::new(&c, None);
+        run(
+            MirrorKind::Series,
+            &disk_three(),
+            &[],
+            ImportMode::Apply,
+            &c,
+            &w,
+        )
+        .expect("first");
+        let nzb_now = w.store.borrow().clone();
+
+        let w2 = FakeWriter::new(&c, None);
+        let report = run(
+            MirrorKind::Series,
+            &disk_three(),
+            &nzb_now,
+            ImportMode::Apply,
+            &c,
+            &w2,
+        )
+        .expect("rerun");
+        assert!(w2.calls.borrow().is_empty(), "no add on rerun");
+        assert!(report.added.is_empty());
+        assert!(
+            report.mirrored_existing.is_empty(),
+            "already recorded, nothing new"
+        );
+        assert_eq!(
+            c.pending_mirror_items(MirrorArr::Sonarr, 100)
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn error_mid_way_stops_and_a_rerun_continues() {
+        let c = catalog();
+        let w = FakeWriter::new(&c, Some(1));
+        let err = run(
+            MirrorKind::Series,
+            &disk_three(),
+            &[],
+            ImportMode::Apply,
+            &c,
+            &w,
+        )
+        .expect_err("second add fails");
+        assert!(matches!(err, ImportError::Arr(_)));
+        assert_eq!(*w.calls.borrow(), ["Alpha", "Beta"]);
+        assert!(c.is_mirrored(MirrorArr::Sonarr, 100).unwrap());
+        assert!(!c.is_mirrored(MirrorArr::Sonarr, 200).unwrap());
+        assert!(!c.is_mirrored(MirrorArr::Sonarr, 300).unwrap());
+
+        // The rerun sees Alpha on nzb (already recorded) and adds the rest.
+        let nzb_now = w.store.borrow().clone();
+        let w2 = FakeWriter::new(&c, None);
+        let report = run(
+            MirrorKind::Series,
+            &disk_three(),
+            &nzb_now,
+            ImportMode::Apply,
+            &c,
+            &w2,
+        )
+        .expect("rerun");
+        assert_eq!(*w2.calls.borrow(), ["Beta", "Gamma"]);
+        assert_eq!(report.added.len(), 2);
+        assert!(report.mirrored_existing.is_empty());
+        assert_eq!(
+            c.pending_mirror_items(MirrorArr::Sonarr, 100)
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn present_but_unmirrored_is_recorded_without_an_add() {
+        let c = catalog();
+        let w = FakeWriter::new(&c, None);
+        let nzb = [json!({"id": 7, "title": "Alpha", "tvdbId": 100, "tmdbId": 0})];
+        let disk = [series("Alpha", 100), series("Beta", 200)];
+        let report =
+            run(MirrorKind::Series, &disk, &nzb, ImportMode::Apply, &c, &w).expect("apply");
+        assert_eq!(*w.calls.borrow(), ["Beta"]);
+        assert_eq!(report.mirrored_existing.len(), 1);
+        assert_eq!(report.mirrored_existing[0].nzb_arr_id, 7);
+        assert!(c.is_mirrored(MirrorArr::Sonarr, 100).unwrap());
+    }
+
+    #[test]
+    fn movies_are_recorded_under_radarr_by_tmdb_id() {
+        let c = catalog();
+        let w = FakeWriter::new(&c, None);
+        let disk = [json!({"title": "Film", "tvdbId": 0, "tmdbId": 555, "qualityProfileId": 1})];
+        run(MirrorKind::Movie, &disk, &[], ImportMode::Apply, &c, &w).expect("apply");
+        assert!(c.is_mirrored(MirrorArr::Radarr, 555).unwrap());
+        assert!(!c.is_mirrored(MirrorArr::Sonarr, 555).unwrap());
+    }
+
+    #[test]
+    fn flag_off_returns_sync_off_before_any_call() {
+        let c = catalog();
+        let err =
+            request_import_series(&SyncConfig::Off, &c, ImportMode::Apply).expect_err("flag off");
+        assert!(matches!(err, ImportError::SyncOff));
+        assert!(
+            c.pending_mirror_items(MirrorArr::Sonarr, 10)
+                .unwrap()
+                .is_empty()
         );
     }
 }

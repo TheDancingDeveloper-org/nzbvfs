@@ -8,8 +8,6 @@ mod config;
 mod copy;
 mod diskswap;
 mod health;
-// Planner has no caller until WI-4936's I2 wires it in; drop this allow then.
-#[allow(dead_code)]
 mod import;
 mod metrics;
 mod movies;
@@ -32,6 +30,10 @@ pub use diskswap::{
 pub use health::{
     CatalogHealth, HealthError, HealthSource, Member, PROBE_MIN_CLEAN_FULL_AUDITS,
     PROBE_MIN_CLEAN_SPAN_SECS, Snapshot,
+};
+pub use import::{
+    ImportError, ImportMode, ImportReport, ImportWrite, MirrorKind, RadarrWriter, Recorded,
+    SonarrWriter, request_import_series, run_import,
 };
 pub use metrics::{Metrics, PREFIX};
 pub use movies::{
