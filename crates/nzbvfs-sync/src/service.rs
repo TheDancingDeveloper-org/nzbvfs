@@ -13,7 +13,7 @@ use nzbvfs_catalog::{Catalog, CatalogError};
 use crate::config::{SyncConfig, SyncSettings};
 use crate::diskswap::{SwapCycle, SwapSettings};
 use crate::health::CatalogHealth;
-use crate::import::{ImportMode, request_import_series};
+use crate::import::request_follow_new;
 use crate::metrics::Metrics;
 use crate::probe::{ProbeCycle, ProbeSettings};
 use crate::syncer::{FollowNew, PairSyncer, ProbePreview, spawn_dry_run_with};
@@ -342,7 +342,5 @@ fn follow_new(s: &SyncSettings, catalog: &Catalog) -> Option<FollowNew> {
     }
     let config = SyncConfig::On(Box::new(s.clone()));
     let catalog = catalog.clone();
-    Some(Box::new(move || {
-        request_import_series(&config, &catalog, ImportMode::Apply)
-    }))
+    Some(Box::new(move || request_follow_new(&config, &catalog)))
 }

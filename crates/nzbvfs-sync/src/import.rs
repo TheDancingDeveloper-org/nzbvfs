@@ -225,6 +225,31 @@ pub enum ImportMode {
     Apply,
 }
 
+/// Which titles a run may add to the mirror set (WI-4953, B4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportScope {
+    /// The operator's import. Adds every disk title the planner places, and
+    /// records the already-present ones. An apply run sets the follow-new
+    /// baseline on first use.
+    Manual,
+    /// The per-cycle follow-new step. Adds only disk titles that were not on
+    /// disk when the baseline was set, and never records an already-present
+    /// series. Does nothing until a manual apply has set the baseline.
+    FollowNew,
+}
+
+/// Titles removed from the mirror set stay out: the import never adds or
+/// records one again.
+fn tombstoned(catalog: &Catalog, kind: MirrorKind, external_id: u32) -> Result<bool, ImportError> {
+    Ok(catalog.is_tombstoned(kind.arr(), external_id)?)
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 /// One title recorded in the mirror set by a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recorded {
@@ -342,6 +367,7 @@ pub fn run_import(
     nzb_profiles: &[Value],
     nzb_root: &str,
     mode: ImportMode,
+    scope: ImportScope,
     catalog: &Catalog,
     writer: &impl ImportWrite,
 ) -> Result<ImportReport, ImportError> {
@@ -354,11 +380,43 @@ pub fn run_import(
     }
 
     let id_field = kind.id_field();
+    // The titles on disk before this run's first add. Follow-new adds only
+    // titles outside this set; a manual apply sets it once, on first use.
+    let baseline = match scope {
+        ImportScope::Manual => {
+            let disk_ids: Vec<u32> = disk
+                .iter()
+                .filter_map(|d| kind.external_id(int(d, "tvdbId"), int(d, "tmdbId")))
+                .collect();
+            catalog.establish_import_baseline(kind.arr(), &disk_ids, now_secs())?;
+            None
+        }
+        ImportScope::FollowNew => match catalog.import_baseline_ids(kind.arr())? {
+            Some(ids) => Some(ids),
+            // No manual import has run yet, so there is no baseline to follow.
+            None => {
+                return Ok(ImportReport {
+                    plan,
+                    ..ImportReport::default()
+                });
+            }
+        },
+    };
+
     let mut added = Vec::new();
     for item in &plan.to_add {
         let external_id = kind
             .external_id(item.tvdb_id, item.tmdb_id)
             .ok_or_else(|| ImportError::Mismatch(format!("{}: no usable id", item.title)))?;
+        if tombstoned(catalog, kind, external_id)? {
+            continue;
+        }
+        if baseline
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&external_id))
+        {
+            continue;
+        }
         let disk_record = find_by_id(disk, id_field, i64::from(external_id)).ok_or_else(|| {
             ImportError::Mismatch(format!("{}: not in the disk list", item.title))
         })?;
@@ -383,12 +441,21 @@ pub fn run_import(
         });
     }
 
+    // Follow-new never sweeps an existing series into the mirror set: that
+    // would end the one-owner rule for it (WI-4953).
+    let present_titles: &[AlreadyPresent] = match scope {
+        ImportScope::Manual => &plan.already_present,
+        ImportScope::FollowNew => &[],
+    };
     let mut mirrored_existing = Vec::new();
-    for present in &plan.already_present {
+    for present in present_titles {
         let Some(external_id) = kind.external_id(present.tvdb_id, present.tmdb_id) else {
             // Matched only by the other id, which this kind cannot mirror.
             continue;
         };
+        if tombstoned(catalog, kind, external_id)? {
+            continue;
+        }
         let Some(nzb_record) = find_by_id(nzb, id_field, i64::from(external_id)) else {
             continue;
         };
@@ -417,10 +484,13 @@ impl MirrorKind {
         external_id: u32,
         nzb_arr_id: u32,
     ) -> Result<bool, ImportError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        Ok(catalog.add_mirror_item(self.arr(), self.source(), external_id, nzb_arr_id, now)?)
+        Ok(catalog.add_mirror_item(
+            self.arr(),
+            self.source(),
+            external_id,
+            nzb_arr_id,
+            now_secs(),
+        )?)
     }
 }
 
@@ -449,6 +519,26 @@ pub fn request_import_series(
     catalog: &Catalog,
     mode: ImportMode,
 ) -> Result<ImportReport, ImportError> {
+    request_series(config, catalog, mode, ImportScope::Manual)
+}
+
+/// The follow-new step (WI-4953, B4): adds only series that appeared on disk
+/// after the import's baseline, and never records an already-present series.
+/// Apply only. Returns an empty report until a manual apply has set the
+/// baseline. The per-cycle caller runs it with the sync flag on.
+pub fn request_follow_new(
+    config: &SyncConfig,
+    catalog: &Catalog,
+) -> Result<ImportReport, ImportError> {
+    request_series(config, catalog, ImportMode::Apply, ImportScope::FollowNew)
+}
+
+fn request_series(
+    config: &SyncConfig,
+    catalog: &Catalog,
+    mode: ImportMode,
+    scope: ImportScope,
+) -> Result<ImportReport, ImportError> {
     let SyncConfig::On(settings) = config else {
         return Err(ImportError::SyncOff);
     };
@@ -471,6 +561,7 @@ pub fn request_import_series(
         &nzb_profiles,
         nzb_root,
         mode,
+        scope,
         catalog,
         &SonarrWriter(&nzb),
     )
@@ -837,7 +928,175 @@ mod executor_tests {
         writer: &FakeWriter<'_>,
     ) -> Result<ImportReport, ImportError> {
         let (dp, np) = profiles();
-        run_import(kind, disk, nzb, &dp, &np, "/lib", mode, catalog, writer)
+        run_import(
+            kind,
+            disk,
+            nzb,
+            &dp,
+            &np,
+            "/lib",
+            mode,
+            ImportScope::Manual,
+            catalog,
+            writer,
+        )
+    }
+
+    /// One follow-new step: apply, scope FollowNew.
+    fn follow(
+        disk: &[Value],
+        nzb: &[Value],
+        catalog: &Catalog,
+        writer: &FakeWriter<'_>,
+    ) -> Result<ImportReport, ImportError> {
+        let (dp, np) = profiles();
+        run_import(
+            MirrorKind::Series,
+            disk,
+            nzb,
+            &dp,
+            &np,
+            "/lib",
+            ImportMode::Apply,
+            ImportScope::FollowNew,
+            catalog,
+            writer,
+        )
+    }
+
+    /// The nzb records a fake writer stored, minus the ones for `tvdb`.
+    fn nzb_without(w: &FakeWriter<'_>, tvdb: i64) -> Vec<Value> {
+        w.store
+            .borrow()
+            .iter()
+            .filter(|r| int(r, "tvdbId") != tvdb)
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn removed_title_stays_out_of_the_set_across_cycles() {
+        let c = catalog();
+        let w = FakeWriter::new(&c, None);
+        run(
+            MirrorKind::Series,
+            &disk_three(),
+            &[],
+            ImportMode::Apply,
+            &c,
+            &w,
+        )
+        .expect("first import");
+        assert!(c.remove_mirror_item(MirrorArr::Sonarr, 200).unwrap());
+        assert!(c.is_tombstoned(MirrorArr::Sonarr, 200).unwrap());
+
+        // A follow-new cycle with Beta still on nzb: Beta is not re-recorded,
+        // so the one-owner rule applies to it again.
+        let w2 = FakeWriter::new(&c, None);
+        let nzb_now = w.store.borrow().clone();
+        follow(&disk_three(), &nzb_now, &c, &w2).expect("follow-new cycle");
+        assert!(w2.calls.borrow().is_empty(), "follow-new re-adds nothing");
+        assert!(!c.is_mirrored(MirrorArr::Sonarr, 200).unwrap());
+
+        // A manual rerun with Beta gone from nzb does not add it back either.
+        let w3 = FakeWriter::new(&c, None);
+        let nzb_gone = nzb_without(&w, 200);
+        run(
+            MirrorKind::Series,
+            &disk_three(),
+            &nzb_gone,
+            ImportMode::Apply,
+            &c,
+            &w3,
+        )
+        .expect("manual rerun");
+        assert!(!w3.calls.borrow().contains(&"Beta".to_string()));
+        assert!(!c.is_mirrored(MirrorArr::Sonarr, 200).unwrap());
+        assert!(
+            c.is_mirrored(MirrorArr::Sonarr, 100).unwrap(),
+            "others stay"
+        );
+    }
+
+    #[test]
+    fn follow_new_adds_only_titles_after_the_baseline() {
+        let c = catalog();
+        let w = FakeWriter::new(&c, None);
+        // The manual import sets the baseline with Alpha on disk.
+        run(
+            MirrorKind::Series,
+            &[series("Alpha", 100)],
+            &[],
+            ImportMode::Apply,
+            &c,
+            &w,
+        )
+        .expect("baseline import");
+
+        // Beta is already on nzb (a shared series, not mirrored); Gamma is new.
+        let disk = [
+            series("Alpha", 100),
+            series("Beta", 200),
+            series("Gamma", 300),
+        ];
+        let mut nzb = nzb_without(&w, 0);
+        nzb.push(json!({"id": 7, "title": "Beta", "tvdbId": 200, "tmdbId": 0}));
+        let w2 = FakeWriter::new(&c, None);
+        let report = follow(&disk, &nzb, &c, &w2).expect("follow-new");
+
+        assert_eq!(
+            *w2.calls.borrow(),
+            ["Gamma"],
+            "only the title after the baseline"
+        );
+        assert!(report.mirrored_existing.is_empty());
+        assert!(
+            !c.is_mirrored(MirrorArr::Sonarr, 200).unwrap(),
+            "a pre-existing shared series is not swept in"
+        );
+        assert!(c.is_mirrored(MirrorArr::Sonarr, 300).unwrap());
+    }
+
+    #[test]
+    fn follow_new_does_nothing_before_a_baseline() {
+        let c = catalog();
+        let w = FakeWriter::new(&c, None);
+        let report = follow(&disk_three(), &[], &c, &w).expect("follow-new");
+        assert!(w.calls.borrow().is_empty());
+        assert!(report.added.is_empty());
+        assert!(
+            c.pending_mirror_items(MirrorArr::Sonarr, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn title_follow_new_added_then_removed_is_not_re_added() {
+        let c = catalog();
+        let w = FakeWriter::new(&c, None);
+        run(
+            MirrorKind::Series,
+            &[series("Alpha", 100)],
+            &[],
+            ImportMode::Apply,
+            &c,
+            &w,
+        )
+        .expect("baseline import");
+
+        // Gamma appears after the baseline and follow-new adds it.
+        let disk = [series("Alpha", 100), series("Gamma", 300)];
+        let w2 = FakeWriter::new(&c, None);
+        follow(&disk, &nzb_without(&w, 0), &c, &w2).expect("follow-new adds Gamma");
+        assert_eq!(*w2.calls.borrow(), ["Gamma"]);
+        assert!(c.remove_mirror_item(MirrorArr::Sonarr, 300).unwrap());
+
+        // Gamma is gone from nzb too; the next cycle must not add it again.
+        let w3 = FakeWriter::new(&c, None);
+        follow(&disk, &nzb_without(&w, 0), &c, &w3).expect("next cycle");
+        assert!(w3.calls.borrow().is_empty(), "tombstone holds");
+        assert!(!c.is_mirrored(MirrorArr::Sonarr, 300).unwrap());
     }
 
     #[test]
