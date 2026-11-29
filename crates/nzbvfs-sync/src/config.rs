@@ -91,6 +91,9 @@ pub struct SyncSettings {
     pub import_search_cap_sonarr: u32,
     /// Mirror-set searches started per UTC day on the nzb Radarr.
     pub import_search_cap_radarr: u32,
+    /// Each apply cycle plans and adds disk series not yet mirrored (WI-4945,
+    /// L3). Off by default: no import call is made.
+    pub import_follow_new: bool,
 }
 
 impl SyncSettings {
@@ -254,8 +257,10 @@ impl SyncConfig {
             "NZBVFS_SYNC_IMPORT_SEARCH_CAP_RADARR",
             DEFAULT_IMPORT_SEARCH_CAP,
         )?;
+        let import_follow_new = flag(&get, "NZBVFS_SYNC_IMPORT_FOLLOW_NEW", false)?;
 
         Ok(SyncConfig::On(Box::new(SyncSettings {
+            import_follow_new,
             import_search_cap_sonarr,
             import_search_cap_radarr,
             max_swaps_per_day,
@@ -281,6 +286,50 @@ impl SyncConfig {
             tag_disk,
             tag_nzb,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A valid sync-on environment; `extra` is added on top.
+    fn env(extra: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let mut map: std::collections::HashMap<String, String> = [
+            ("NZBVFS_SYNC", "1"),
+            ("NZBVFS_SYNC_DRY_RUN", "0"),
+            ("NZBVFS_SYNC_APPLY", "1"),
+            ("NZBVFS_SYNC_SONARR_DISK_URL", "http://127.0.0.1:8989"),
+            ("NZBVFS_SYNC_SONARR_DISK_API_KEY", "disk-key"),
+            ("NZBVFS_SYNC_SONARR_NZB_URL", "http://127.0.0.1:8990"),
+            ("NZBVFS_SYNC_SONARR_NZB_API_KEY", "nzb-key"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        for (k, v) in extra {
+            map.insert(k.to_string(), v.to_string());
+        }
+        move |name: &str| map.get(name).cloned()
+    }
+
+    fn follow_new(extra: &[(&str, &str)]) -> bool {
+        match SyncConfig::from_lookup(env(extra)).expect("valid config") {
+            SyncConfig::On(s) => s.import_follow_new,
+            SyncConfig::Off => panic!("sync is on"),
+        }
+    }
+
+    #[test]
+    fn import_follow_new_defaults_off() {
+        assert!(!follow_new(&[]));
+    }
+
+    #[test]
+    fn import_follow_new_turns_on_and_rejects_bad_values() {
+        assert!(follow_new(&[("NZBVFS_SYNC_IMPORT_FOLLOW_NEW", "1")]));
+        let bad = SyncConfig::from_lookup(env(&[("NZBVFS_SYNC_IMPORT_FOLLOW_NEW", "maybe")]));
+        assert!(bad.is_err());
     }
 }
 

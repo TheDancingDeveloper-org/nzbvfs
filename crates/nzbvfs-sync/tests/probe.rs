@@ -1142,6 +1142,7 @@ fn pair(w: &World, with_catalog: bool, preview: bool) -> nzbvfs_sync::PairSyncer
             probes_per_day: 3,
             nzb_root_folder: Some("/mnt/nzbvfs/library".into()),
         }),
+        follow_new: None,
     }
 }
 

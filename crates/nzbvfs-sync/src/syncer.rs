@@ -10,6 +10,7 @@ use nzbvfs_catalog::{Catalog, CatalogError, MirrorArr};
 use serde_json::Value;
 
 use crate::diskswap::SwapError;
+use crate::import::{ImportError, ImportReport};
 use crate::metrics::Metrics;
 use crate::plan::{EpisodeLists, Plan, PlanningError, plan_cycle_mirrored, series_key};
 use crate::probe::{open_probe_episode_ids, preview_probes};
@@ -90,6 +91,10 @@ pub struct ProbePreview {
     pub nzb_root_folder: Option<String>,
 }
 
+/// The follow-new step (WI-4945): one import run over the disk series, called
+/// once per cycle.
+pub type FollowNew = Box<dyn Fn() -> Result<ImportReport, ImportError> + Send + Sync>;
+
 /// One Sonarr disk/nzb pair, dry-run only.
 pub struct PairSyncer {
     pub disk: Box<dyn ReadApi + Send + Sync>,
@@ -103,6 +108,9 @@ pub struct PairSyncer {
     pub catalog: Option<Catalog>,
     /// When set (with `catalog`), log the probes a live cycle would start.
     pub probe_preview: Option<ProbePreview>,
+    /// When set, run once per cycle after planning (WI-4945). `None` when the
+    /// setting is off or the ladder is not at apply, so no import call is made.
+    pub follow_new: Option<FollowNew>,
 }
 
 /// Keep one log record on one line even when a title carries controls.
@@ -211,6 +219,19 @@ impl PairSyncer {
                 log::warn!("dry-run probe preview failed: {e}");
             }
         }
+        if let Some(follow) = &self.follow_new {
+            // A failed import is logged and retried next cycle; it does not
+            // fail planning.
+            match follow() {
+                Ok(report) => log::info!(
+                    "follow-new import added={} mirrored_existing={} blocked={}",
+                    report.added.len(),
+                    report.mirrored_existing.len(),
+                    report.plan.blocked.len()
+                ),
+                Err(e) => log::warn!("follow-new import failed: {e}"),
+            }
+        }
         let result = CycleResult {
             shared: plan.shared.len(),
             actions: plan.actions.len() + plan.episode_actions.len(),
@@ -312,4 +333,67 @@ pub fn spawn_dry_run_with(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    /// Reads nothing: both instances are empty.
+    struct Empty;
+
+    impl ReadApi for Empty {
+        fn list_series(&self) -> Result<Vec<Value>, ArrError> {
+            Ok(vec![])
+        }
+        fn list_tags(&self) -> Result<Vec<Value>, ArrError> {
+            Ok(vec![])
+        }
+        fn list_episodes(&self, _series_id: i64) -> Result<Vec<Value>, ArrError> {
+            Ok(vec![])
+        }
+    }
+
+    fn syncer(follow_new: Option<FollowNew>) -> PairSyncer {
+        PairSyncer {
+            disk: Box::new(Empty),
+            nzb: Box::new(Empty),
+            metrics: Arc::new(Metrics::new()),
+            tag_disk: "owner-disk".into(),
+            tag_nzb: "owner-nzb".into(),
+            probes: BTreeSet::new(),
+            catalog: None,
+            probe_preview: None,
+            follow_new,
+        }
+    }
+
+    #[test]
+    fn follow_new_off_makes_no_import_call() {
+        // No hook (setting off or not at apply): the cycle plans and succeeds.
+        let s = syncer(None);
+        s.run_cycle().expect("cycle without the import step");
+    }
+
+    #[test]
+    fn follow_new_runs_once_per_cycle() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let s = syncer(Some(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(ImportReport::default())
+        })));
+        s.run_cycle().expect("first cycle");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        s.run_cycle().expect("second cycle");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn follow_new_error_does_not_fail_the_cycle() {
+        let s = syncer(Some(Box::new(|| Err(ImportError::SyncOff))));
+        s.run_cycle().expect("an import error is logged, not returned");
+    }
 }
