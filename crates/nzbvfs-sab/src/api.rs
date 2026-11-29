@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nzbvfs_catalog::{Catalog, Member, NewMember, RepairJobState, State};
+use nzbvfs_catalog::{Catalog, Member, MirrorArr, NewMember, RepairJobState, State};
 use nzbvfs_engine::audit::{self, AuditStore, HealthState};
 use nzbvfs_engine::completeness::{self, Verdict};
 use nzbvfs_engine::{ByteSource, Engine, OpenError, Release, RepairFailure, RepairState};
@@ -304,6 +304,10 @@ struct Inner<S: ByteSource> {
     paused: AtomicBool,
     sync_enabled: OnceLock<bool>,
     sync_view: OnceLock<ui::SyncViewFn>,
+    /// The library import behind the Sync API (WI-4946); unset answers 503.
+    sync_import: OnceLock<Arc<dyn SyncImport>>,
+    /// True while an import run is in flight, so two runs never overlap.
+    import_running: AtomicBool,
     settings: OnceLock<crate::settings::SettingsResolver>,
     history_update: AtomicI64,
     cache_probe: OnceLock<Arc<dyn Fn() -> CacheHealth + Send + Sync>>,
@@ -351,6 +355,8 @@ impl<S: ByteSource + 'static> SabService<S> {
                 paused: AtomicBool::new(false),
                 sync_enabled: OnceLock::new(),
                 sync_view: OnceLock::new(),
+                sync_import: OnceLock::new(),
+                import_running: AtomicBool::new(false),
                 settings: OnceLock::new(),
                 history_update: AtomicI64::new(1),
                 cache_probe: OnceLock::new(),
@@ -2254,6 +2260,149 @@ impl<S: ByteSource + 'static> Handler for SabService<S> {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + 'a>> {
         Box::pin(async move { self.dispatch(&request).await })
     }
+}
+
+// ------------------------------------------------------ library import (I4)
+
+/// A disk title the import planner held back, with the reason in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedTitle {
+    pub title: String,
+    pub reason: String,
+}
+
+/// What the Sync API cannot read from the catalogue: the last plan's blocked
+/// titles and the daily search caps from the sync settings.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImportView {
+    pub blocked: Vec<BlockedTitle>,
+    pub cap_sonarr: u32,
+    pub cap_radarr: u32,
+}
+
+/// The library import as the Sync API drives it. The binary implements it:
+/// only the binary holds the sync settings and the arr clients, and this crate
+/// does not depend on `nzbvfs-sync`.
+pub trait SyncImport: Send + Sync {
+    /// Run one import. `dry_run` plans only; otherwise it adds on nzb and
+    /// records the mirror set. Returns the report as JSON. This blocks on arr
+    /// calls, so the caller runs it off the async runtime. Errors are fixed
+    /// wording and never carry a key or a value.
+    fn start(&self, dry_run: bool) -> Result<Value, String>;
+    /// The blocked titles and caps as last known.
+    fn view(&self) -> ImportView;
+}
+
+/// Holds the single import run; released on drop, including on a panic.
+struct ImportClaim<'a>(&'a AtomicBool);
+
+impl Drop for ImportClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl<S: ByteSource + 'static> SabService<S> {
+    /// Turn on the library import behind the Sync API (default: none, so the
+    /// import routes answer 503 while the sync routes are on).
+    pub fn with_sync_import(self, import: Arc<dyn SyncImport>) -> Self {
+        let _ = self.inner.sync_import.set(import);
+        self
+    }
+
+    /// `POST /api/ui/sync/import?dry_run=…`. Dry-run unless `dry_run` is
+    /// `false`, `0`, `no` or `off`, so a bare POST only plans. One run at a
+    /// time: a second one answers 409.
+    pub(super) async fn sync_import_start(&self, request: &Request) -> Response {
+        let Some(import) = self.inner.sync_import.get().cloned() else {
+            return import_unavailable();
+        };
+        let dry_run = !matches!(
+            request
+                .param("dry_run")
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "false" | "no" | "off")
+        );
+        let running = &self.inner.import_running;
+        if running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Response::json(409, &json!({"error": "an import is already running"}));
+        }
+        let _claim = ImportClaim(running);
+        match tokio::task::spawn_blocking(move || import.start(dry_run)).await {
+            Ok(Ok(report)) => Response::json(200, &report),
+            Ok(Err(message)) => Response::json(500, &json!({"error": message})),
+            Err(_) => Response::json(500, &json!({"error": "import task failed"})),
+        }
+    }
+
+    /// `GET /api/ui/sync/import`: per arr, the mirror titles still waiting for
+    /// their search, the searches counted today against the cap, and the
+    /// blocked titles with their reasons. Read-only.
+    pub(super) fn sync_import_progress(&self) -> Response {
+        let now = unix_now();
+        let view = self
+            .inner
+            .sync_import
+            .get()
+            .map(|import| import.view())
+            .unwrap_or_default();
+        let mut arrs = serde_json::Map::new();
+        for (arr, cap) in [
+            (MirrorArr::Sonarr, view.cap_sonarr),
+            (MirrorArr::Radarr, view.cap_radarr),
+        ] {
+            // Only the count is needed, so the full pending list is read.
+            let pending = self.inner.catalog.pending_mirror_items(arr, u32::MAX);
+            let used = self.inner.catalog.mirror_searches_today(arr, now);
+            let (Ok(pending), Ok(used)) = (pending, used) else {
+                return Response::json(500, &json!({"error": "mirror state unreadable"}));
+            };
+            arrs.insert(
+                arr.as_str().into(),
+                json!({
+                    "pending": pending.len(),
+                    "searched_today": used,
+                    "cap": cap,
+                    "room": cap.saturating_sub(used),
+                }),
+            );
+        }
+        let blocked: Vec<Value> = view
+            .blocked
+            .iter()
+            .map(|b| json!({"title": b.title, "reason": b.reason}))
+            .collect();
+        Response::json(200, &json!({"arrs": arrs, "blocked": blocked}))
+    }
+
+    /// `DELETE /api/ui/sync/import/mirror/{arr}/{external_id}`: drop a title
+    /// from the mirror set. Its ownership goes back to the one-owner rule on
+    /// the next cycle. 404 when the title is not in the set.
+    pub(super) fn sync_import_remove(&self, arr: &str, external_id: &str) -> Response {
+        let arr = match arr {
+            "sonarr" => MirrorArr::Sonarr,
+            "radarr" => MirrorArr::Radarr,
+            _ => {
+                return Response::json(400, &json!({"error": "arr must be sonarr or radarr"}));
+            }
+        };
+        let Ok(external_id) = external_id.parse::<u32>() else {
+            return Response::json(400, &json!({"error": "external id must be a number"}));
+        };
+        match self.inner.catalog.remove_mirror_item(arr, external_id) {
+            Ok(true) => Response::json(200, &json!({"removed": true})),
+            Ok(false) => Response::json(404, &json!({"error": "not in the mirror set"})),
+            Err(_) => Response::json(500, &json!({"error": "mirror state unwritable"})),
+        }
+    }
+}
+
+fn import_unavailable() -> Response {
+    Response::json(503, &json!({"error": "library import is not available"}))
 }
 
 /// The queue slot status. A paused job stays paused; a title whose repair
