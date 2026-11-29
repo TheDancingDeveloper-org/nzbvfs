@@ -106,6 +106,7 @@ fn syncer(disk: Fake, nzb: Fake, probes: &[i64]) -> (PairSyncer, Arc<Metrics>) {
             catalog: None,
             probe_preview: None,
             follow_new: None,
+            mirror_search: None,
         },
         metrics,
     )
