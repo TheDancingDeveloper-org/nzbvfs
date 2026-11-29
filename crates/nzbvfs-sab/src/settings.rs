@@ -234,6 +234,33 @@ pub const SETTINGS: &[SettingDef] = &[
         true,
         Text,
     ),
+    def(
+        "sync.import_search_cap_sonarr",
+        "Sync",
+        "Import searches per day (Sonarr)",
+        "NZBVFS_SYNC_IMPORT_SEARCH_CAP_SONARR",
+        "sync.import_search_cap_sonarr",
+        false,
+        Number(10000),
+    ),
+    def(
+        "sync.import_search_cap_radarr",
+        "Sync",
+        "Import searches per day (Radarr)",
+        "NZBVFS_SYNC_IMPORT_SEARCH_CAP_RADARR",
+        "sync.import_search_cap_radarr",
+        false,
+        Number(10000),
+    ),
+    def(
+        "sync.import_follow_new",
+        "Sync",
+        "Follow new titles on disk",
+        "NZBVFS_SYNC_IMPORT_FOLLOW_NEW",
+        "sync.import_follow_new",
+        false,
+        Flag,
+    ),
 ];
 
 pub fn find(key: &str) -> Option<&'static SettingDef> {

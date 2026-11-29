@@ -28,12 +28,18 @@
   });
   document.body.addEventListener("htmx:afterRequest", function (event) {
     var config = event.detail.requestConfig;
-    if (event.detail.successful && config && config.verb === "post" &&
+    if (event.detail.successful && config && (config.verb === "post" || config.verb === "delete") &&
         config.path.indexOf("/api/ui/") === 0 && config.path !== "/api/ui/session") {
       var ok = document.getElementById("flash");
       if (ok && config.path === "/api/ui/settings") {
         ok.className = "good";
         ok.textContent = "Saved. Changes take effect on restart.";
+      }
+      if (config.verb === "post" && config.path.indexOf("/api/ui/sync/import") === 0 && ok) {
+        // The report goes to #flash, which the polled panels do not replace.
+        ok.className = "good";
+        ok.textContent = (config.path.indexOf("dry_run=false") >= 0 ? "Import: " : "Preview: ") +
+          event.detail.xhr.responseText;
       }
       if (config.path.indexOf("/api/ui/setup/") !== 0) {
         window.htmx.trigger(document.body, "refresh");
