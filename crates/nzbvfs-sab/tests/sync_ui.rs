@@ -328,3 +328,45 @@ fn sync_page_renders_fixture_state_escaped_without_keys() {
         assert!(!out.contains("SECRETKEY"), "key leaked");
     }
 }
+
+#[test]
+fn import_panel_shows_counts_blocked_titles_and_remove_controls_escaped() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    catalog.enable_sync_schema().unwrap();
+    catalog
+        .add_mirror_item(MirrorArr::Sonarr, ExternalSource::Tvdb, 281, 9001, now_secs())
+        .unwrap();
+    let svc = on(catalog).with_sync_import(Arc::new(FakeImport::default()));
+
+    let (status, _, body) = get(&svc, "/ui/p/sync", &[]);
+    assert_eq!(status, 200);
+    assert!(body.contains("Import library"), "panel heading");
+    assert!(body.contains("hx-post=\"/api/ui/sync/import\""), "preview button");
+    assert!(
+        body.contains("hx-post=\"/api/ui/sync/import?dry_run=false\""),
+        "start button"
+    );
+    assert!(body.contains("hx-confirm="), "start asks first");
+    // Sonarr: one title waiting, the cap from the fake import (5) and its room.
+    assert!(body.contains("<td>Sonarr</td><td>1</td><td>0</td><td>5</td><td>5</td>"));
+    assert!(body.contains("<td>Radarr</td><td>0</td><td>0</td><td>3</td><td>3</td>"));
+    // Blocked titles are escaped, the reason's quotes too.
+    assert!(body.contains("&lt;b&gt;Show&lt;/b&gt;"), "{body}");
+    assert!(body.contains("no nzb profile &quot;HD&quot;"), "{body}");
+    assert!(!body.contains("<b>Show</b>"));
+    // Remove-from-mirror targets the one title, by arr and id.
+    assert!(body.contains("hx-delete=\"/api/ui/sync/import/mirror/sonarr/281\""));
+    assert!(body.contains("<td>tvdb</td><td>281</td>"));
+    assert!(!body.contains(KEY), "key leaked");
+}
+
+#[test]
+fn import_panel_still_renders_without_an_import_wired() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let svc = on(catalog);
+    let (status, _, body) = get(&svc, "/ui/p/sync", &[]);
+    assert_eq!(status, 200);
+    assert!(body.contains("Import library"));
+    assert!(body.contains("No titles held back."));
+    assert!(body.contains("No mirror titles waiting for a search."));
+}
