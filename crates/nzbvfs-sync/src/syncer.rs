@@ -6,12 +6,12 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use nzbvfs_arr::{ArrError, SonarrApi};
-use nzbvfs_catalog::Catalog;
+use nzbvfs_catalog::{Catalog, CatalogError, MirrorArr};
 use serde_json::Value;
 
 use crate::diskswap::SwapError;
 use crate::metrics::Metrics;
-use crate::plan::{EpisodeLists, Plan, PlanningError, plan_cycle, series_key};
+use crate::plan::{EpisodeLists, Plan, PlanningError, plan_cycle_mirrored, series_key};
 use crate::probe::{open_probe_episode_ids, preview_probes};
 
 /// The GET-only slice of the Arr client. No write method exists here, so the
@@ -39,6 +39,7 @@ pub enum SyncError {
     Arr(ArrError),
     Planning(PlanningError),
     Probe(SwapError),
+    Catalog(CatalogError),
 }
 
 impl fmt::Display for SyncError {
@@ -47,6 +48,7 @@ impl fmt::Display for SyncError {
             SyncError::Arr(e) => write!(f, "{e}"),
             SyncError::Planning(e) => write!(f, "{e}"),
             SyncError::Probe(e) => write!(f, "{e}"),
+            SyncError::Catalog(e) => write!(f, "{e}"),
         }
     }
 }
@@ -64,6 +66,11 @@ impl From<SwapError> for SyncError {
 impl From<PlanningError> for SyncError {
     fn from(e: PlanningError) -> Self {
         SyncError::Planning(e)
+    }
+}
+impl From<CatalogError> for SyncError {
+    fn from(e: CatalogError) -> Self {
+        SyncError::Catalog(e)
     }
 }
 
@@ -124,10 +131,12 @@ impl PairSyncer {
         let nzb_tags = self.nzb.list_tags()?;
         let episodes = self.read_shared_episodes(&disk_series, &nzb_series)?;
         let mut probes = self.probes.clone();
+        let mut mirrored = BTreeSet::new();
         if let Some(catalog) = &self.catalog {
             probes.extend(open_probe_episode_ids(catalog)?);
+            mirrored = mirrored_tvdb_ids(catalog, &nzb_series)?;
         }
-        let plan = plan_cycle(
+        let plan = plan_cycle_mirrored(
             &disk_series,
             &nzb_series,
             &disk_tags,
@@ -136,6 +145,7 @@ impl PairSyncer {
             &self.tag_nzb,
             &episodes,
             &probes,
+            &mirrored,
         )?;
 
         for s in &plan.shared {
@@ -161,6 +171,15 @@ impl PairSyncer {
                 log_text(&a.title),
                 join_or_dash(&a.add_tags),
                 join_or_dash(&a.remove_tags)
+            );
+        }
+        for m in &plan.mirrored {
+            log::info!(
+                "dry-run episode key={} title={} S{:02}E{:02} action=mirrored",
+                m.key,
+                log_text(&m.title),
+                m.season,
+                m.episode
             );
         }
         for e in &plan.episode_actions {
@@ -232,6 +251,27 @@ impl PairSyncer {
         }
         Ok(out)
     }
+}
+
+/// Tvdb ids of the nzb series the mirror set holds (WI-4941). Only nzb
+/// series are checked: the import adds mirrored titles to nzb. Catalogue
+/// reads only.
+fn mirrored_tvdb_ids(
+    catalog: &Catalog,
+    nzb_series: &[Value],
+) -> Result<BTreeSet<i64>, CatalogError> {
+    let mut ids = BTreeSet::new();
+    for series in nzb_series {
+        let tvdb = series.get("tvdbId").and_then(Value::as_i64).unwrap_or(0);
+        // A tvdb id past u32 cannot be in the mirror set.
+        let Ok(external) = u32::try_from(tvdb) else {
+            continue;
+        };
+        if tvdb != 0 && catalog.is_mirrored(MirrorArr::Sonarr, external)? {
+            ids.insert(tvdb);
+        }
+    }
+    Ok(ids)
 }
 
 /// Run the dry-run cycle on an interval in a background thread. The thread
