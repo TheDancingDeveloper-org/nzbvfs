@@ -359,3 +359,32 @@ fn radarr_quality_reads_and_non_object_parse_is_a_shape_error() {
     assert!(c.quality_definitions().unwrap().is_empty());
     assert!(matches!(c.parse_title("x"), Err(ArrError::Shape { .. })));
 }
+
+#[test]
+fn t9_radarr_add_movie_disk_side_refuses_the_write() {
+    let (url, seen) = mock(vec![("POST /api/v3/movie", 201, "{\"id\":9}".into())]);
+    let c = RadarrV3::new(inst(&url, Side::Disk));
+    let disk = json!({"id": 42, "tmdbId": 603, "title": "The Matrix", "path": "/mnt/disk/m"});
+    assert!(c.add_movie(&disk, 4, "/srv/nzb").unwrap().is_skipped());
+    assert_eq!(c.skipped_writes(), 1);
+    // Nothing reached the wire: the closed gate sends no POST.
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn t9_radarr_add_movie_nzb_side_posts_the_disk_body() {
+    let (url, seen) = mock(vec![("POST /api/v3/movie", 201, "{\"id\":9}".into())]);
+    let c = RadarrV3::new(inst(&url, Side::Nzb));
+    let disk = json!({"id": 42, "tmdbId": 603, "title": "The Matrix", "path": "/mnt/disk/m"});
+    let added = c
+        .add_movie(&disk, 4, "/srv/nzb")
+        .unwrap()
+        .applied()
+        .unwrap();
+    assert_eq!(added["id"], 9);
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        *seen,
+        vec![("POST".to_string(), "/api/v3/movie".to_string())]
+    );
+}

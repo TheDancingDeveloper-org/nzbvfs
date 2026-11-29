@@ -63,6 +63,54 @@ pub trait RadarrApi {
     ) -> Result<Written<Value>, ArrError>;
     fn delete_movie_file(&self, file_id: i64) -> Result<Written<()>, ArrError>;
     fn search_movies(&self, movie_ids: &[i64]) -> Result<Written<Value>, ArrError>;
+    /// `POST /api/v3/movie` for a disk movie record: monitored, no search.
+    /// The body comes from [`movie_add_body`]; the closed disk gate skips it.
+    fn add_movie(
+        &self,
+        disk_movie: &Value,
+        quality_profile_id: i64,
+        root_folder_path: &str,
+    ) -> Result<Written<Value>, ArrError>;
+}
+
+/// Body for `POST /api/v3/movie` from a disk movie record (WI-4938, I1).
+///
+/// Keeps the record's identity fields (`tmdbId`, `title`, `year`, ...) and
+/// drops the disk-local ones (`id`, `path`, `movieFile`), so Radarr assigns
+/// its own. The caller's quality profile and root folder replace the disk
+/// values. The movie is monitored and the add does not search.
+pub fn movie_add_body(
+    disk_movie: &Value,
+    quality_profile_id: i64,
+    root_folder_path: &str,
+) -> Result<Value, ArrError> {
+    let shape = |expected: &'static str| ArrError::Shape {
+        instance: String::new(),
+        path: "/movie".into(),
+        expected,
+    };
+    let obj = disk_movie
+        .as_object()
+        .ok_or_else(|| shape("a JSON object"))?;
+    let tmdb_ok = obj.get("tmdbId").and_then(Value::as_i64).is_some();
+    let title_ok = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|t| !t.is_empty());
+    if !tmdb_ok || !title_ok {
+        return Err(shape(
+            "a movie with an integer tmdbId and a non-empty title",
+        ));
+    }
+    let mut body = obj.clone();
+    for field in ["id", "path", "movieFile"] {
+        body.remove(field);
+    }
+    body.insert("qualityProfileId".into(), json!(quality_profile_id));
+    body.insert("rootFolderPath".into(), json!(root_folder_path));
+    body.insert("monitored".into(), json!(true));
+    body.insert("addOptions".into(), json!({"searchForMovie": false}));
+    Ok(Value::Object(body))
 }
 
 /// `/api/v3` Radarr backend. Same gate as [`SonarrV3`].
@@ -136,5 +184,75 @@ impl RadarrApi for RadarrV3 {
     fn search_movies(&self, movie_ids: &[i64]) -> Result<Written<Value>, ArrError> {
         let body = json!({"name": "MoviesSearch", "movieIds": movie_ids});
         self.inner.write_object("POST", "/command", Some(&body))
+    }
+    fn add_movie(
+        &self,
+        disk_movie: &Value,
+        quality_profile_id: i64,
+        root_folder_path: &str,
+    ) -> Result<Written<Value>, ArrError> {
+        let body = movie_add_body(disk_movie, quality_profile_id, root_folder_path)?;
+        self.inner.write_object("POST", "/movie", Some(&body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hand-written Radarr v5 movie resource (shape only, not captured from a
+    /// live instance; the repo has no recorded Radarr payload yet).
+    fn disk_movie() -> Value {
+        json!({
+            "id": 42,
+            "title": "The Matrix",
+            "originalTitle": "The Matrix",
+            "year": 1999,
+            "tmdbId": 603,
+            "imdbId": "tt0133093",
+            "path": "/mnt/disk/Movies/The Matrix (1999)",
+            "rootFolderPath": "/mnt/disk/Movies",
+            "qualityProfileId": 1,
+            "monitored": false,
+            "hasFile": true,
+            "movieFile": {"id": 7, "movieId": 42, "relativePath": "The Matrix.mkv"},
+            "tags": [3],
+            "genres": ["Action", "Science Fiction"]
+        })
+    }
+
+    #[test]
+    fn body_strips_disk_identity_and_sets_add_options() {
+        let body = movie_add_body(&disk_movie(), 4, "/srv/nzb/movies").unwrap();
+        for gone in ["id", "path", "movieFile"] {
+            assert!(body.get(gone).is_none(), "{gone} must be stripped");
+        }
+        assert_eq!(body["tmdbId"], 603);
+        assert_eq!(body["title"], "The Matrix");
+        assert_eq!(body["year"], 1999);
+        assert_eq!(body["qualityProfileId"], 4);
+        assert_eq!(body["rootFolderPath"], "/srv/nzb/movies");
+        assert_eq!(body["monitored"], true);
+        assert_eq!(body["addOptions"], json!({"searchForMovie": false}));
+    }
+
+    #[test]
+    fn body_needs_tmdb_id_and_title() {
+        let mut no_tmdb = disk_movie();
+        no_tmdb.as_object_mut().unwrap().remove("tmdbId");
+        assert!(matches!(
+            movie_add_body(&no_tmdb, 4, "/x"),
+            Err(ArrError::Shape { .. })
+        ));
+        let mut blank = disk_movie();
+        blank["title"] = json!("");
+        assert!(matches!(
+            movie_add_body(&blank, 4, "/x"),
+            Err(ArrError::Shape { .. })
+        ));
+        assert!(matches!(
+            movie_add_body(&json!([1, 2]), 4, "/x"),
+            Err(ArrError::Shape { .. })
+        ));
     }
 }
