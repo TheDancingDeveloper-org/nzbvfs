@@ -476,6 +476,106 @@ pub fn request_import_series(
     )
 }
 
+/// Searches one mirror title on nzb (WI-4944, I3b). Sonarr runs `SeriesSearch`
+/// and Radarr `MoviesSearch`, one command per title.
+pub trait ImportSearch {
+    fn search(&self, nzb_arr_id: i64) -> Result<Written<Value>, ArrError>;
+}
+
+impl<A: SonarrApi> ImportSearch for SonarrWriter<'_, A> {
+    fn search(&self, nzb_arr_id: i64) -> Result<Written<Value>, ArrError> {
+        self.0.search_series(nzb_arr_id)
+    }
+}
+
+impl<R: RadarrApi> ImportSearch for RadarrWriter<'_, R> {
+    fn search(&self, nzb_arr_id: i64) -> Result<Written<Value>, ArrError> {
+        self.0.search_movies(&[nzb_arr_id])
+    }
+}
+
+/// One mirror title a search cycle searched, or would search in dry-run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchedTitle {
+    pub external_id: u32,
+    pub nzb_arr_id: u32,
+}
+
+/// What one search cycle did for one arr.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchReport {
+    /// Searches left under the day's cap when the cycle started.
+    pub room: u32,
+    /// Titles searched on nzb this cycle, oldest first. Empty in dry-run.
+    pub searched: Vec<SearchedTitle>,
+    /// Titles a dry-run cycle would search. Empty in apply mode.
+    pub planned: Vec<SearchedTitle>,
+}
+
+/// Run one search cycle for `kind` (WI-4944, I3b; design §3 step 3). Searches
+/// the oldest pending mirror titles, up to the day's remaining `cap` for this
+/// arr. The count is read from the catalogue, so the cap holds across cycles
+/// and restarts, and it resets with the UTC day of `now`. Each title is marked
+/// searched after its search succeeds. Dry-run plans and logs only, and sends
+/// nothing. A failed search stops the cycle and the title stays pending for
+/// the next one.
+pub fn run_search_cycle(
+    kind: MirrorKind,
+    cap: u32,
+    mode: ImportMode,
+    catalog: &Catalog,
+    writer: &impl ImportSearch,
+    now: i64,
+) -> Result<SearchReport, ImportError> {
+    let arr = kind.arr();
+    let used = catalog.mirror_searches_today(arr, now)?;
+    let room = cap.saturating_sub(used);
+    let mut report = SearchReport {
+        room,
+        ..SearchReport::default()
+    };
+    if room == 0 {
+        return Ok(report);
+    }
+
+    for item in catalog.pending_mirror_items(arr, room)? {
+        let title = SearchedTitle {
+            external_id: item.external_id,
+            nzb_arr_id: item.nzb_arr_id,
+        };
+        if mode == ImportMode::DryRun {
+            log::info!(
+                "dry-run mirror search would search arr={} external_id={} nzb_arr_id={}",
+                arr.as_str(),
+                title.external_id,
+                title.nzb_arr_id
+            );
+            report.planned.push(title);
+            continue;
+        }
+
+        match writer.search(i64::from(title.nzb_arr_id))? {
+            Written::Applied(_) => {}
+            Written::Skipped => {
+                return Err(ImportError::Mismatch(format!(
+                    "arr={} external_id={}: nzb skipped the search",
+                    arr.as_str(),
+                    title.external_id
+                )));
+            }
+        }
+        if !catalog.mark_mirror_searched(arr, title.external_id, now)? {
+            return Err(ImportError::Mismatch(format!(
+                "arr={} external_id={}: not pending when marked searched",
+                arr.as_str(),
+                title.external_id
+            )));
+        }
+        report.searched.push(title);
+    }
+    Ok(report)
+}
+
 /// Match key for profile names: trimmed and lowercased, as `copy.rs` does.
 fn norm(name: &str) -> String {
     name.trim().to_lowercase()
@@ -896,5 +996,154 @@ mod executor_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use std::cell::RefCell;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::time::parse_iso;
+
+    /// Records each search; fails every call when `fail` is set.
+    struct FakeSearch {
+        calls: RefCell<Vec<i64>>,
+        fail: bool,
+    }
+
+    impl FakeSearch {
+        fn new(fail: bool) -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                fail,
+            }
+        }
+    }
+
+    impl ImportSearch for FakeSearch {
+        fn search(&self, nzb_arr_id: i64) -> Result<Written<Value>, ArrError> {
+            self.calls.borrow_mut().push(nzb_arr_id);
+            if self.fail {
+                return Err(ArrError::Transport("fake failure".into()));
+            }
+            Ok(Written::Applied(json!({"id": nzb_arr_id})))
+        }
+    }
+
+    fn catalog() -> Catalog {
+        let c = Catalog::open_in_memory().expect("open");
+        c.enable_sync_schema().expect("schema");
+        c
+    }
+
+    /// Five pending Sonarr titles, added in tvdb order, one minute apart.
+    fn seed(c: &Catalog, base: i64) {
+        for n in 1..=5u32 {
+            c.add_mirror_item(
+                MirrorArr::Sonarr,
+                ExternalSource::Tvdb,
+                100 + n,
+                500 + n,
+                base + i64::from(n) * 60,
+            )
+            .expect("add");
+        }
+    }
+
+    fn day_9am() -> i64 {
+        parse_iso("2026-11-29T09:00:00Z").expect("time")
+    }
+
+    fn run(c: &Catalog, cap: u32, mode: ImportMode, w: &FakeSearch, now: i64) -> SearchReport {
+        run_search_cycle(MirrorKind::Series, cap, mode, c, w, now).expect("cycle")
+    }
+
+    #[test]
+    fn cap_holds_across_cycles_in_one_day_and_resets_next_day() {
+        let c = catalog();
+        seed(&c, day_9am());
+        let w = FakeSearch::new(false);
+
+        let first = run(&c, 2, ImportMode::Apply, &w, day_9am());
+        assert_eq!(first.room, 2);
+        assert_eq!(first.searched.len(), 2);
+        assert_eq!(*w.calls.borrow(), vec![501, 502], "oldest first");
+
+        // Same day, later cycle: the cap is spent, so nothing is searched.
+        let later = parse_iso("2026-11-29T17:00:00Z").expect("time");
+        let second = run(&c, 2, ImportMode::Apply, &w, later);
+        assert_eq!(second.room, 0);
+        assert!(second.searched.is_empty());
+        assert_eq!(w.calls.borrow().len(), 2);
+        assert_eq!(
+            c.mirror_searches_today(MirrorArr::Sonarr, later).unwrap(),
+            2
+        );
+
+        // Next UTC day: the cap is back, and the next oldest titles go.
+        let next = parse_iso("2026-11-30T00:30:00Z").expect("time");
+        let third = run(&c, 2, ImportMode::Apply, &w, next);
+        assert_eq!(third.room, 2);
+        assert_eq!(*w.calls.borrow(), vec![501, 502, 503, 504]);
+        assert_eq!(
+            c.pending_mirror_items(MirrorArr::Sonarr, 10).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn dry_run_plans_and_sends_nothing() {
+        let c = catalog();
+        seed(&c, day_9am());
+        let w = FakeSearch::new(false);
+
+        let report = run(&c, 25, ImportMode::DryRun, &w, day_9am());
+        assert!(w.calls.borrow().is_empty(), "dry-run sends no search");
+        assert!(report.searched.is_empty());
+        assert_eq!(report.planned.len(), 5);
+        assert_eq!(report.planned[0].nzb_arr_id, 501);
+        assert_eq!(
+            c.pending_mirror_items(MirrorArr::Sonarr, 10).unwrap().len(),
+            5
+        );
+        assert_eq!(
+            c.mirror_searches_today(MirrorArr::Sonarr, day_9am())
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn failed_search_leaves_title_pending_and_uncounted() {
+        let c = catalog();
+        seed(&c, day_9am());
+        let w = FakeSearch::new(true);
+
+        let err = run_search_cycle(MirrorKind::Series, 25, ImportMode::Apply, &c, &w, day_9am())
+            .expect_err("arr error");
+        assert!(matches!(err, ImportError::Arr(_)));
+        assert_eq!(
+            c.pending_mirror_items(MirrorArr::Sonarr, 10).unwrap().len(),
+            5
+        );
+        assert_eq!(
+            c.mirror_searches_today(MirrorArr::Sonarr, day_9am())
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn zero_cap_searches_nothing() {
+        let c = catalog();
+        seed(&c, day_9am());
+        let w = FakeSearch::new(false);
+
+        let report = run(&c, 0, ImportMode::Apply, &w, day_9am());
+        assert_eq!(report.room, 0);
+        assert!(w.calls.borrow().is_empty());
     }
 }
