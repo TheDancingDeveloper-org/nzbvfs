@@ -34,12 +34,12 @@ pub use health::{
 pub use import::{
     ImportError, ImportMode, ImportReport, ImportScope, ImportSearch, ImportWrite, MirrorKind,
     RadarrWriter, Recorded, SearchReport, SearchedTitle, SonarrWriter, request_follow_new,
-    request_import_series, run_import, run_search_cycle,
+    request_import_movies, request_import_series, run_import, run_search_cycle,
 };
 pub use metrics::{Metrics, PREFIX};
 pub use movies::{
-    MovieAction, MoviePlan, MovieReadApi, MovieSyncError, movie_key, plan_movie_dry_run,
-    plan_movies,
+    MovieAction, MoviePlan, MovieReadApi, MovieSyncError, mirrored_tmdb_ids, movie_key,
+    plan_movie_dry_run, plan_movie_dry_run_catalogued, plan_movies,
 };
 pub use plan::{
     Action, EpisodeAction, EpisodeLists, Plan, PlanningError, SharedSeries, episode_file_count,
