@@ -13,10 +13,10 @@ use nzbvfs_catalog::{Catalog, CatalogError};
 use crate::config::{SyncConfig, SyncSettings};
 use crate::diskswap::{SwapCycle, SwapSettings};
 use crate::health::CatalogHealth;
-use crate::import::request_follow_new;
+use crate::import::{ImportMode, MirrorKind, request_follow_new, request_mirror_search};
 use crate::metrics::Metrics;
 use crate::probe::{ProbeCycle, ProbeSettings};
-use crate::syncer::{FollowNew, PairSyncer, ProbePreview, spawn_dry_run_with};
+use crate::syncer::{FollowNew, MirrorSearch, PairSyncer, ProbePreview, spawn_dry_run_with};
 use crate::view::{EpisodeOwner, SharedSnapshot, SyncSnapshot};
 
 #[derive(Debug)]
@@ -330,7 +330,45 @@ fn pair_syncer(s: &SyncSettings, catalog: &Catalog, metrics: Arc<Metrics>) -> Pa
             nzb_root_folder: s.nzb_root_folder.clone(),
         }),
         follow_new: follow_new(s, catalog),
+        mirror_search: mirror_search(s, catalog),
     }
+}
+
+/// The daily-cap mirror search (WI-4955, B1). With the sync flag on it runs
+/// once per cycle for each arr: Sonarr always, Radarr only when its nzb client
+/// is configured. The mode follows the ladder: apply searches, otherwise the
+/// cycle plans and logs only. A failing arr does not stop the other; the first
+/// error is returned and logged by the cycle.
+fn mirror_search(s: &SyncSettings, catalog: &Catalog) -> Option<MirrorSearch> {
+    let mode = if s.ladder.apply {
+        ImportMode::Apply
+    } else {
+        ImportMode::DryRun
+    };
+    let mut kinds = vec![MirrorKind::Series];
+    if s.radarr_nzb.is_some() {
+        kinds.push(MirrorKind::Movie);
+    }
+    let config = SyncConfig::On(Box::new(s.clone()));
+    let catalog = catalog.clone();
+    Some(Box::new(move |now| {
+        let mut first_error = None;
+        for kind in &kinds {
+            match request_mirror_search(&config, &catalog, *kind, mode, now) {
+                Ok(report) => log::info!(
+                    "mirror search kind={:?} room={} searched={} planned={}",
+                    kind,
+                    report.room,
+                    report.searched.len(),
+                    report.planned.len()
+                ),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }))
 }
 
 /// The follow-new step (WI-4945). Only with the setting on and the ladder at
