@@ -20,11 +20,13 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nzbvfs_arr::{ArrError, RadarrApi, SonarrApi, Written, mirror_series_body};
+use nzbvfs_arr::{
+    ArrError, Instance, RadarrApi, RadarrV3, Side, SonarrApi, Written, mirror_series_body,
+};
 use nzbvfs_catalog::{Catalog, CatalogError, ExternalSource, MirrorArr};
 use serde_json::Value;
 
-use crate::config::SyncConfig;
+use crate::config::{SyncConfig, SyncSettings};
 use crate::copy::copy_clients;
 
 /// One disk title to create on the nzb arr, monitored and without a search.
@@ -275,6 +277,11 @@ pub enum ImportError {
     SyncOff,
     /// No nzb library root folder is configured, so nothing can be added.
     NoRootFolder,
+    /// No nzb movie root folder is configured, so no movie can be added (WI-4954).
+    NoMovieRootFolder,
+    /// The disk or nzb Radarr instance is not configured, so no movie import
+    /// can run (WI-4954).
+    NoRadarr,
     /// An arr call failed. The run stopped here; titles recorded so far stay.
     Arr(ArrError),
     /// The mirror set refused a row.
@@ -290,6 +297,15 @@ impl fmt::Display for ImportError {
             ImportError::SyncOff => write!(f, "sync is off; nothing imported"),
             ImportError::NoRootFolder => {
                 write!(f, "no nzb library root folder is set; nothing imported")
+            }
+            ImportError::NoMovieRootFolder => {
+                write!(f, "no nzb movie root folder is set; nothing imported")
+            }
+            ImportError::NoRadarr => {
+                write!(
+                    f,
+                    "the disk or nzb Radarr is not configured; nothing imported"
+                )
             }
             ImportError::Arr(e) => write!(f, "import stopped by an arr error: {e}"),
             ImportError::Catalog(e) => write!(f, "mirror set: {e}"),
@@ -565,6 +581,71 @@ fn request_series(
         catalog,
         &SonarrWriter(&nzb),
     )
+}
+
+/// Run one movie import on request (WI-4954), the Radarr counterpart of
+/// [`request_import_series`]. Reads the disk and nzb movies and quality
+/// profiles, plans with [`plan_import`], and in apply mode adds each missing
+/// movie on nzb through [`RadarrWriter`], recording it in `catalog` before the
+/// next. The tombstone and baseline rules of [`run_import`] apply unchanged.
+/// Call `Catalog::enable_sync_schema` first.
+///
+/// Returns [`ImportError::SyncOff`] without building or contacting either arr
+/// when the sync flag is off. Disk is only read: the disk client's gate is closed.
+pub fn request_import_movies(
+    config: &SyncConfig,
+    catalog: &Catalog,
+    mode: ImportMode,
+) -> Result<ImportReport, ImportError> {
+    let SyncConfig::On(settings) = config else {
+        return Err(ImportError::SyncOff);
+    };
+    let (disk, nzb, nzb_root) = movie_clients(settings)?;
+
+    let disk_movies = RadarrApi::list_movies(&disk)?;
+    let disk_profiles = disk.quality_profiles()?;
+    let nzb_movies = RadarrApi::list_movies(&nzb)?;
+    let nzb_profiles = nzb.quality_profiles()?;
+
+    run_import(
+        MirrorKind::Movie,
+        &disk_movies,
+        &nzb_movies,
+        &disk_profiles,
+        &nzb_profiles,
+        &nzb_root,
+        mode,
+        ImportScope::Manual,
+        catalog,
+        &RadarrWriter(&nzb),
+    )
+}
+
+/// The disk and nzb Radarr clients, and the nzb movie root folder. Built like
+/// the series clients: the disk client has its write gate closed.
+fn movie_clients(settings: &SyncSettings) -> Result<(RadarrV3, RadarrV3, String), ImportError> {
+    let root = settings
+        .nzb_movie_root_folder
+        .clone()
+        .ok_or(ImportError::NoMovieRootFolder)?;
+    let (Some(disk), Some(nzb)) = (&settings.radarr_disk, &settings.radarr_nzb) else {
+        return Err(ImportError::NoRadarr);
+    };
+    Ok((
+        RadarrV3::new(Instance::new(
+            "radarr-disk",
+            &disk.base_url,
+            &disk.api_key,
+            Side::Disk,
+        )),
+        RadarrV3::new(Instance::new(
+            "radarr-nzb",
+            &nzb.base_url,
+            &nzb.api_key,
+            Side::Nzb,
+        )),
+        root,
+    ))
 }
 
 /// Searches one mirror title on nzb (WI-4944, I3b). Sonarr runs `SeriesSearch`
@@ -1404,5 +1485,163 @@ mod search_tests {
         let report = run(&c, 0, ImportMode::Apply, &w, day_9am());
         assert_eq!(report.room, 0);
         assert!(w.calls.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod movie_import_tests {
+    use std::cell::RefCell;
+
+    use serde_json::json;
+
+    use super::*;
+
+    /// A fake nzb Radarr. Adds are recorded as (profile id, root folder). Any
+    /// search is counted, so a test can assert the import sent none.
+    #[derive(Default)]
+    struct FakeRadarr {
+        adds: RefCell<Vec<(i64, String)>>,
+        searches: RefCell<u32>,
+    }
+
+    impl RadarrApi for FakeRadarr {
+        fn list_movies(&self) -> Result<Vec<Value>, ArrError> {
+            Ok(Vec::new())
+        }
+        fn list_tags(&self) -> Result<Vec<Value>, ArrError> {
+            Ok(Vec::new())
+        }
+        fn update_movie(&self, _movie: &Value) -> Result<Written<Value>, ArrError> {
+            unreachable!("the import never updates a movie")
+        }
+        fn set_movie_monitored(
+            &self,
+            _movie: &Value,
+            _monitored: bool,
+        ) -> Result<Written<Value>, ArrError> {
+            unreachable!("the import never changes monitoring")
+        }
+        fn delete_movie_file(&self, _file_id: i64) -> Result<Written<()>, ArrError> {
+            unreachable!("the import never deletes a file")
+        }
+        fn search_movies(&self, _movie_ids: &[i64]) -> Result<Written<Value>, ArrError> {
+            *self.searches.borrow_mut() += 1;
+            Ok(Written::Skipped)
+        }
+        fn add_movie(
+            &self,
+            disk_movie: &Value,
+            quality_profile_id: i64,
+            root_folder_path: &str,
+        ) -> Result<Written<Value>, ArrError> {
+            let n = self.adds.borrow().len() as i64;
+            self.adds
+                .borrow_mut()
+                .push((quality_profile_id, root_folder_path.to_string()));
+            let mut created = disk_movie.clone();
+            created
+                .as_object_mut()
+                .expect("object")
+                .insert("id".into(), json!(900 + n));
+            Ok(Written::Applied(created))
+        }
+    }
+
+    fn movie(title: &str, tmdb: i64) -> Value {
+        json!({
+            "title": title,
+            "tmdbId": tmdb,
+            "tvdbId": 0,
+            "qualityProfileId": 1,
+            "monitored": true,
+            "hasFile": true,
+        })
+    }
+
+    fn profiles() -> (Vec<Value>, Vec<Value>) {
+        (
+            vec![json!({"id": 1, "name": "HD-1080p"})],
+            vec![json!({"id": 10, "name": "HD-1080p"})],
+        )
+    }
+
+    fn catalog() -> Catalog {
+        let c = Catalog::open_in_memory().expect("open");
+        c.enable_sync_schema().expect("schema");
+        c
+    }
+
+    fn import(
+        disk: &[Value],
+        nzb: &[Value],
+        catalog: &Catalog,
+        nzb_radarr: &FakeRadarr,
+    ) -> Result<ImportReport, ImportError> {
+        let (dp, np) = profiles();
+        run_import(
+            MirrorKind::Movie,
+            disk,
+            nzb,
+            &dp,
+            &np,
+            "/movies",
+            ImportMode::Apply,
+            ImportScope::Manual,
+            catalog,
+            &RadarrWriter(nzb_radarr),
+        )
+    }
+
+    #[test]
+    fn movie_import_adds_monitored_without_search_through_the_nzb_writer() {
+        let c = catalog();
+        let disk = [movie("Film A", 100), movie("Film B", 200)];
+        let nzb = FakeRadarr::default();
+
+        let report = import(&disk, &[], &c, &nzb).expect("import");
+
+        assert_eq!(report.added.len(), 2);
+        assert_eq!(
+            *nzb.adds.borrow(),
+            vec![(10, "/movies".to_string()), (10, "/movies".to_string())]
+        );
+        assert_eq!(*nzb.searches.borrow(), 0, "the add sends no search");
+        assert!(c.is_mirrored(MirrorArr::Radarr, 100).unwrap());
+        assert!(c.is_mirrored(MirrorArr::Radarr, 200).unwrap());
+    }
+
+    #[test]
+    fn removed_movie_is_not_re_added_by_a_rerun() {
+        let c = catalog();
+        let disk = [movie("Film A", 100)];
+        import(&disk, &[], &c, &FakeRadarr::default()).expect("first import");
+        assert!(c.remove_mirror_item(MirrorArr::Radarr, 100).unwrap());
+        assert!(c.is_tombstoned(MirrorArr::Radarr, 100).unwrap());
+
+        // Film A is gone from nzb too; the rerun must not add it back.
+        let again = FakeRadarr::default();
+        import(&disk, &[], &c, &again).expect("rerun");
+        assert!(again.adds.borrow().is_empty(), "tombstone holds");
+        assert!(!c.is_mirrored(MirrorArr::Radarr, 100).unwrap());
+    }
+
+    #[test]
+    fn movie_import_sets_the_baseline_for_radarr() {
+        let c = catalog();
+        import(&[movie("Film A", 100)], &[], &c, &FakeRadarr::default()).expect("import");
+        let baseline = c
+            .import_baseline_ids(MirrorArr::Radarr)
+            .unwrap()
+            .expect("baseline set");
+        assert_eq!(baseline, HashSet::from([100]));
+    }
+
+    #[test]
+    fn request_import_movies_with_sync_off_contacts_nothing() {
+        let c = catalog();
+        let err =
+            request_import_movies(&SyncConfig::Off, &c, ImportMode::Apply).expect_err("flag off");
+        assert!(matches!(err, ImportError::SyncOff));
+        assert!(!c.import_baseline_ids(MirrorArr::Radarr).unwrap().is_some());
     }
 }

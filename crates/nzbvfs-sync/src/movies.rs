@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nzbvfs_arr::{ArrError, RadarrApi};
+use nzbvfs_catalog::{Catalog, CatalogError, MirrorArr};
 use serde_json::Value;
 
 use crate::plan::PlanningError;
@@ -131,10 +132,31 @@ pub fn plan_movies_mirrored(
     Ok(plan)
 }
 
+/// Tmdb ids of the nzb movies the mirror set holds (WI-4954). Only nzb movies
+/// are checked: the import adds mirrored titles to nzb. Catalogue reads only.
+pub fn mirrored_tmdb_ids(
+    catalog: &Catalog,
+    nzb_movies: &[Value],
+) -> Result<BTreeSet<i64>, CatalogError> {
+    let mut ids = BTreeSet::new();
+    for movie in nzb_movies {
+        let tmdb = movie.get("tmdbId").and_then(Value::as_i64).unwrap_or(0);
+        // A tmdb id past u32 cannot be in the mirror set.
+        let Ok(external) = u32::try_from(tmdb) else {
+            continue;
+        };
+        if tmdb != 0 && catalog.is_mirrored(MirrorArr::Radarr, external)? {
+            ids.insert(tmdb);
+        }
+    }
+    Ok(ids)
+}
+
 #[derive(Debug)]
 pub enum MovieSyncError {
     Arr(ArrError),
     Planning(PlanningError),
+    Catalog(CatalogError),
 }
 
 impl std::fmt::Display for MovieSyncError {
@@ -142,6 +164,7 @@ impl std::fmt::Display for MovieSyncError {
         match self {
             Self::Arr(e) => write!(f, "{e}"),
             Self::Planning(e) => write!(f, "{e}"),
+            Self::Catalog(e) => write!(f, "mirror set: {e}"),
         }
     }
 }
@@ -165,6 +188,19 @@ pub fn plan_movie_dry_run_mirrored(
     let d = disk.list_movies().map_err(MovieSyncError::Arr)?;
     let n = nzb.list_movies().map_err(MovieSyncError::Arr)?;
     plan_movies_mirrored(&d, &n, mirrored).map_err(MovieSyncError::Planning)
+}
+
+/// As [`plan_movie_dry_run`], with the mirror set read from `catalog` (WI-4954).
+/// The nzb movies are read once and their mirrored tmdb ids are looked up.
+pub fn plan_movie_dry_run_catalogued(
+    disk: &dyn MovieReadApi,
+    nzb: &dyn MovieReadApi,
+    catalog: &Catalog,
+) -> Result<MoviePlan, MovieSyncError> {
+    let d = disk.list_movies().map_err(MovieSyncError::Arr)?;
+    let n = nzb.list_movies().map_err(MovieSyncError::Arr)?;
+    let mirrored = mirrored_tmdb_ids(catalog, &n).map_err(MovieSyncError::Catalog)?;
+    plan_movies_mirrored(&d, &n, &mirrored).map_err(MovieSyncError::Planning)
 }
 
 #[cfg(test)]
@@ -218,5 +254,57 @@ mod tests {
         .unwrap();
         assert_eq!(p.actions.len(), 1);
         assert!(p.mirrored.is_empty());
+    }
+
+    struct FakeMovies(Vec<Value>);
+
+    impl MovieReadApi for FakeMovies {
+        fn list_movies(&self) -> Result<Vec<Value>, ArrError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// A catalogue whose mirror set holds `tmdb` on Radarr.
+    fn catalog_mirroring(tmdb: u32) -> Catalog {
+        let c = Catalog::open_in_memory().expect("open");
+        c.enable_sync_schema().expect("schema");
+        c.add_mirror_item(
+            MirrorArr::Radarr,
+            nzbvfs_catalog::ExternalSource::Tmdb,
+            tmdb,
+            2,
+            0,
+        )
+        .expect("record");
+        c
+    }
+
+    #[test]
+    fn mirrored_tmdb_id_is_exempt_in_a_catalogue_fed_run() {
+        let c = catalog_mirroring(50);
+        let disk = FakeMovies(vec![movie(1, 50, true, true)]);
+        let nzb = FakeMovies(vec![movie(2, 50, true, false)]);
+        let p = plan_movie_dry_run_catalogued(&disk, &nzb, &c).unwrap();
+        assert!(p.actions.is_empty(), "mirrored movie is not resolved");
+        assert_eq!(p.mirrored, vec!["tmdb:50".to_string()]);
+    }
+
+    #[test]
+    fn unmirrored_conflict_still_resolves_in_a_catalogue_fed_run() {
+        let c = catalog_mirroring(51);
+        let disk = FakeMovies(vec![movie(1, 50, true, true)]);
+        let nzb = FakeMovies(vec![movie(2, 50, true, false)]);
+        let p = plan_movie_dry_run_catalogued(&disk, &nzb, &c).unwrap();
+        assert_eq!(p.actions.len(), 1);
+        assert_eq!(p.actions[0].owner, "disk");
+        assert!(p.mirrored.is_empty());
+    }
+
+    #[test]
+    fn mirrored_tmdb_ids_reads_only_mirrored_nzb_movies() {
+        let c = catalog_mirroring(50);
+        let ids =
+            mirrored_tmdb_ids(&c, &[movie(2, 50, true, false), movie(3, 60, true, false)]).unwrap();
+        assert_eq!(ids, BTreeSet::from([50]));
     }
 }
