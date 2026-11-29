@@ -13,9 +13,10 @@ use nzbvfs_catalog::{Catalog, CatalogError};
 use crate::config::{SyncConfig, SyncSettings};
 use crate::diskswap::{SwapCycle, SwapSettings};
 use crate::health::CatalogHealth;
+use crate::import::{ImportMode, request_import_series};
 use crate::metrics::Metrics;
 use crate::probe::{ProbeCycle, ProbeSettings};
-use crate::syncer::{PairSyncer, ProbePreview, spawn_dry_run_with};
+use crate::syncer::{FollowNew, PairSyncer, ProbePreview, spawn_dry_run_with};
 use crate::view::{EpisodeOwner, SharedSnapshot, SyncSnapshot};
 
 #[derive(Debug)]
@@ -328,5 +329,20 @@ fn pair_syncer(s: &SyncSettings, catalog: &Catalog, metrics: Arc<Metrics>) -> Pa
             probes_per_day: s.probes_per_day,
             nzb_root_folder: s.nzb_root_folder.clone(),
         }),
+        follow_new: follow_new(s, catalog),
     }
+}
+
+/// The follow-new step (WI-4945). Only with the setting on and the ladder at
+/// apply; otherwise `None`, so the cycle makes no import call. The import
+/// writes to nzb only.
+fn follow_new(s: &SyncSettings, catalog: &Catalog) -> Option<FollowNew> {
+    if !(s.import_follow_new && s.ladder.apply) {
+        return None;
+    }
+    let config = SyncConfig::On(Box::new(s.clone()));
+    let catalog = catalog.clone();
+    Some(Box::new(move || {
+        request_import_series(&config, &catalog, ImportMode::Apply)
+    }))
 }
