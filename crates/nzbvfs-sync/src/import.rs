@@ -240,6 +240,20 @@ pub enum ImportScope {
     FollowNew,
 }
 
+impl fmt::Display for BlockReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BlockReason::NoNzbProfile { disk_profile } => {
+                write!(f, "no nzb quality profile named {disk_profile}")
+            }
+            BlockReason::UnknownDiskProfile { disk_profile_id } => {
+                write!(f, "disk profile {disk_profile_id} is not listed by the disk")
+            }
+            BlockReason::NoId => write!(f, "neither a tvdb nor a tmdb id is set"),
+        }
+    }
+}
+
 /// Titles removed from the mirror set stay out: the import never adds or
 /// records one again.
 fn tombstoned(catalog: &Catalog, kind: MirrorKind, external_id: u32) -> Result<bool, ImportError> {
@@ -646,6 +660,56 @@ fn movie_clients(settings: &SyncSettings) -> Result<(RadarrV3, RadarrV3, String)
         )),
         root,
     ))
+}
+
+/// The daily-cap search for one arr, run by the sync cycle (WI-4955, B1). It
+/// searches the oldest pending mirror titles on nzb, up to the day's cap from
+/// the settings, counted against the UTC day of `now`. `mode` is the ladder's:
+/// dry-run plans and logs only. With the sync flag off this returns
+/// [`ImportError::SyncOff`] and builds nothing. A Radarr search needs the nzb
+/// Radarr, else [`ImportError::NoRadarr`].
+pub fn request_mirror_search(
+    config: &SyncConfig,
+    catalog: &Catalog,
+    kind: MirrorKind,
+    mode: ImportMode,
+    now: i64,
+) -> Result<SearchReport, ImportError> {
+    let SyncConfig::On(settings) = config else {
+        return Err(ImportError::SyncOff);
+    };
+    match kind {
+        MirrorKind::Series => {
+            let (_, nzb) = copy_clients(settings);
+            run_search_cycle(
+                kind,
+                settings.import_search_cap_sonarr,
+                mode,
+                catalog,
+                &SonarrWriter(&nzb),
+                now,
+            )
+        }
+        MirrorKind::Movie => {
+            let Some(radarr) = &settings.radarr_nzb else {
+                return Err(ImportError::NoRadarr);
+            };
+            let nzb = RadarrV3::new(Instance::new(
+                "radarr-nzb",
+                &radarr.base_url,
+                &radarr.api_key,
+                Side::Nzb,
+            ));
+            run_search_cycle(
+                kind,
+                settings.import_search_cap_radarr,
+                mode,
+                catalog,
+                &RadarrWriter(&nzb),
+                now,
+            )
+        }
+    }
 }
 
 /// Searches one mirror title on nzb (WI-4944, I3b). Sonarr runs `SeriesSearch`

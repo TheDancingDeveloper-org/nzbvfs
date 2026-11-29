@@ -95,6 +95,11 @@ pub struct ProbePreview {
 /// once per cycle.
 pub type FollowNew = Box<dyn Fn() -> Result<ImportReport, ImportError> + Send + Sync>;
 
+/// The daily-cap mirror search (WI-4955, B1), called once per cycle with the
+/// cycle's unix time. It searches each arr's pending mirror titles within the
+/// day's cap.
+pub type MirrorSearch = Box<dyn Fn(i64) -> Result<(), ImportError> + Send + Sync>;
+
 /// One Sonarr disk/nzb pair, dry-run only.
 pub struct PairSyncer {
     pub disk: Box<dyn ReadApi + Send + Sync>,
@@ -111,6 +116,9 @@ pub struct PairSyncer {
     /// When set, run once per cycle after planning (WI-4945). `None` when the
     /// setting is off or the ladder is not at apply, so no import call is made.
     pub follow_new: Option<FollowNew>,
+    /// When set, run once per cycle after the follow-new step (WI-4955, B1).
+    /// `None` when there is no catalogue to search from.
+    pub mirror_search: Option<MirrorSearch>,
 }
 
 /// Keep one log record on one line even when a title carries controls.
@@ -133,6 +141,15 @@ impl PairSyncer {
 
     /// One cycle, also returning the plan it made (for the Sync page).
     pub fn run_cycle_plan(&self) -> Result<(CycleResult, Plan), SyncError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        self.run_cycle_plan_at(now)
+    }
+
+    /// As [`Self::run_cycle_plan`], with the cycle's unix time given. The
+    /// search cap counts against the UTC day of `now`.
+    pub fn run_cycle_plan_at(&self, now: i64) -> Result<(CycleResult, Plan), SyncError> {
         let disk_series = self.disk.list_series()?;
         let nzb_series = self.nzb.list_series()?;
         let disk_tags = self.disk.list_tags()?;
@@ -204,9 +221,6 @@ impl PairSyncer {
             );
         }
         if let (Some(catalog), Some(preview)) = (&self.catalog, &self.probe_preview) {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
             // A preview failure must not fail the planning cycle.
             if let Err(e) = preview_probes(
                 &*self.disk,
@@ -230,6 +244,12 @@ impl PairSyncer {
                     report.plan.blocked.len()
                 ),
                 Err(e) => log::warn!("follow-new import failed: {e}"),
+            }
+        }
+        if let Some(search) = &self.mirror_search {
+            // A failed search leaves its titles pending; the next cycle retries.
+            if let Err(e) = search(now) {
+                log::warn!("mirror search failed: {e}");
             }
         }
         let result = CycleResult {
@@ -337,9 +357,15 @@ pub fn spawn_dry_run_with(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
+    use nzbvfs_arr::Written;
+    use nzbvfs_catalog::ExternalSource;
+    use serde_json::json;
+
     use super::*;
+    use crate::import::{ImportMode, ImportSearch, MirrorKind, run_search_cycle};
 
     /// Reads nothing: both instances are empty.
     struct Empty;
@@ -367,6 +393,7 @@ mod tests {
             catalog: None,
             probe_preview: None,
             follow_new,
+            mirror_search: None,
         }
     }
 
@@ -395,5 +422,147 @@ mod tests {
     fn follow_new_error_does_not_fail_the_cycle() {
         let s = syncer(Some(Box::new(|| Err(ImportError::SyncOff))));
         s.run_cycle().expect("an import error is logged, not returned");
+    }
+
+    /// One arr with fixed series and episodes.
+    #[derive(Default)]
+    struct Arr {
+        series: Vec<Value>,
+        episodes: Vec<Value>,
+    }
+
+    impl ReadApi for Arr {
+        fn list_series(&self) -> Result<Vec<Value>, ArrError> {
+            Ok(self.series.clone())
+        }
+        fn list_tags(&self) -> Result<Vec<Value>, ArrError> {
+            Ok(vec![])
+        }
+        fn list_episodes(&self, _series_id: i64) -> Result<Vec<Value>, ArrError> {
+            Ok(self.episodes.clone())
+        }
+    }
+
+    fn sonarr_episode(id: i64, has_file: bool) -> Value {
+        json!({
+            "id": id,
+            "seasonNumber": 1,
+            "episodeNumber": 1,
+            "monitored": true,
+            "hasFile": has_file,
+        })
+    }
+
+    /// One series on both sides (tvdb 100). The disk holds the episode file and
+    /// nzb wants it, so the episode is a conflict unless the series is mirrored.
+    fn pair(catalog: Option<Catalog>) -> PairSyncer {
+        let show = |id: i64| json!({"id": id, "tvdbId": 100, "title": "Show", "tags": []});
+        PairSyncer {
+            disk: Box::new(Arr {
+                series: vec![show(1)],
+                episodes: vec![sonarr_episode(10, true)],
+            }),
+            nzb: Box::new(Arr {
+                series: vec![show(2)],
+                episodes: vec![sonarr_episode(20, false)],
+            }),
+            metrics: Arc::new(Metrics::new()),
+            tag_disk: "owner-disk".into(),
+            tag_nzb: "owner-nzb".into(),
+            probes: BTreeSet::new(),
+            catalog,
+            probe_preview: None,
+            follow_new: None,
+            mirror_search: None,
+        }
+    }
+
+    fn sync_catalog() -> Catalog {
+        let c = Catalog::open_in_memory().expect("open");
+        c.enable_sync_schema().expect("schema");
+        c
+    }
+
+    fn day_9am() -> i64 {
+        crate::time::parse_iso("2026-11-29T09:00:00Z").expect("time")
+    }
+
+    #[test]
+    fn mirror_set_feeds_the_episode_planner_in_a_sync_cycle() {
+        let c = sync_catalog();
+        // Not mirrored: the conflict resolves to one owner action.
+        let (_, before) = pair(Some(c.clone()))
+            .run_cycle_plan_at(day_9am())
+            .expect("cycle");
+        assert_eq!(before.episode_actions.len(), 1);
+        assert!(before.mirrored.is_empty());
+
+        // Mirrored by tvdb id: the same conflict is skipped and reported.
+        c.add_mirror_item(
+            MirrorArr::Sonarr,
+            ExternalSource::Tvdb,
+            100,
+            2,
+            day_9am(),
+        )
+        .expect("add");
+        let (_, after) = pair(Some(c.clone()))
+            .run_cycle_plan_at(day_9am())
+            .expect("cycle");
+        assert!(after.episode_actions.is_empty());
+        assert_eq!(after.mirrored.len(), 1);
+    }
+
+    /// Records the nzb ids searched, oldest first.
+    #[derive(Default)]
+    struct Searches(Mutex<Vec<i64>>);
+
+    impl ImportSearch for Searches {
+        fn search(&self, nzb_arr_id: i64) -> Result<Written<Value>, ArrError> {
+            self.0.lock().expect("lock").push(nzb_arr_id);
+            Ok(Written::Applied(json!({"id": nzb_arr_id})))
+        }
+    }
+
+    #[test]
+    fn search_cycle_inside_the_sync_cycle_resets_at_the_utc_day() {
+        let c = sync_catalog();
+        for n in 1..=5u32 {
+            c.add_mirror_item(
+                MirrorArr::Sonarr,
+                ExternalSource::Tvdb,
+                100 + n,
+                500 + n,
+                day_9am() + i64::from(n) * 60,
+            )
+            .expect("add");
+        }
+        let searches = Arc::new(Searches::default());
+        let (hook_catalog, hook_searches) = (c.clone(), searches.clone());
+        let mut s = pair(Some(c.clone()));
+        s.mirror_search = Some(Box::new(move |now| {
+            run_search_cycle(
+                MirrorKind::Series,
+                2,
+                ImportMode::Apply,
+                &hook_catalog,
+                &*hook_searches,
+                now,
+            )
+            .map(|_| ())
+        }));
+
+        s.run_cycle_plan_at(day_9am()).expect("morning cycle");
+        assert_eq!(*searches.0.lock().expect("lock"), vec![501, 502]);
+
+        // Same UTC day: the cap of 2 is spent, so the next cycle searches nothing.
+        let evening = crate::time::parse_iso("2026-11-29T17:00:00Z").expect("time");
+        s.run_cycle_plan_at(evening).expect("evening cycle");
+        assert_eq!(searches.0.lock().expect("lock").len(), 2);
+
+        // Next UTC day: the cap is back, and the next oldest titles go.
+        let next_day = crate::time::parse_iso("2026-11-30T00:30:00Z").expect("time");
+        s.run_cycle_plan_at(next_day).expect("next-day cycle");
+        assert_eq!(*searches.0.lock().expect("lock"), vec![501, 502, 503, 504]);
     }
 }

@@ -1143,6 +1143,7 @@ fn pair(w: &World, with_catalog: bool, preview: bool) -> nzbvfs_sync::PairSyncer
             nzb_root_folder: Some("/mnt/nzbvfs/library".into()),
         }),
         follow_new: None,
+        mirror_search: None,
     }
 }
 

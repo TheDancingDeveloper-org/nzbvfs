@@ -52,6 +52,8 @@ use nzbvfs_sab::{CacheHealth, Category, PoolHealth, SabConfig, SabService};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 
+mod sync_import;
+
 /// Default cap on one stream's readahead window, in MiB (`NZBVFS_PREFETCH_MAX_WINDOW_MIB`).
 /// 64 MiB held too many articles per stream for the provider pool to feed
 /// several streams at once; 16 MiB keeps each stream ahead without starving the rest.
@@ -807,6 +809,13 @@ async fn run() -> io::Result<()> {
                         .and_then(|g| g.clone())
                         .unwrap_or_default()
                 }));
+            }
+            // The sync routes and the library import follow the master flag.
+            // Off, they answer 404 and no import is wired.
+            if let nzbvfs_sync::SyncConfig::On(_) = &sync_config {
+                service = service.with_sync_enabled(true).with_sync_import(Arc::new(
+                    sync_import::LibraryImport::new(sync_config.clone(), catalogue.clone()),
+                ));
             }
             service = service.with_intake_concurrency(intake_concurrency(
                 pool_slots,

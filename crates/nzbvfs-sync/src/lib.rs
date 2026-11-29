@@ -32,9 +32,10 @@ pub use health::{
     PROBE_MIN_CLEAN_SPAN_SECS, Snapshot,
 };
 pub use import::{
-    ImportError, ImportMode, ImportReport, ImportScope, ImportSearch, ImportWrite, MirrorKind,
-    RadarrWriter, Recorded, SearchReport, SearchedTitle, SonarrWriter, request_follow_new,
-    request_import_movies, request_import_series, run_import, run_search_cycle,
+    Blocked, BlockReason, ImportError, ImportMode, ImportPlan, ImportReport, ImportScope,
+    ImportSearch, ImportWrite, MirrorKind, RadarrWriter, Recorded, SearchReport, SearchedTitle,
+    SonarrWriter, request_follow_new, request_import_movies, request_import_series,
+    request_mirror_search, run_import, run_search_cycle,
 };
 pub use metrics::{Metrics, PREFIX};
 pub use movies::{
@@ -51,6 +52,7 @@ pub use probe::{
 pub use service::{StartError, SyncHandle, start};
 pub use swap::{DriveError, DriveOutcome, StepExecutor, SwapId, drive_swap};
 pub use syncer::{
-    CycleResult, PairSyncer, ProbePreview, ReadApi, SyncError, spawn_dry_run, spawn_dry_run_with,
+    CycleResult, MirrorSearch, PairSyncer, ProbePreview, ReadApi, SyncError, spawn_dry_run,
+    spawn_dry_run_with,
 };
 pub use view::{EpisodeOwner, SharedSnapshot, SyncSnapshot};

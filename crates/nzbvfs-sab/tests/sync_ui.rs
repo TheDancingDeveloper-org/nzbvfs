@@ -240,6 +240,22 @@ fn import_start_is_dry_run_unless_asked_and_needs_the_key() {
 }
 
 #[test]
+fn import_start_is_not_503_with_sync_on_and_404_with_sync_off() {
+    // WI-4955 B2: the import is wired in the binary, so start answers with the
+    // run, never the 503 "not available" of an unwired service.
+    let fake = Arc::new(FakeImport::default());
+    let on = import_on(Catalog::open_in_memory().unwrap(), fake.clone());
+    let (status, _) = call(&on, "POST", "/api/ui/sync/import", &[], true);
+    assert_ne!(status, 503);
+    assert_eq!(status, 200);
+    assert_eq!(*fake.runs.lock().unwrap(), vec![true]);
+
+    let off = service(Catalog::open_in_memory().unwrap())
+        .with_sync_import(Arc::new(FakeImport::default()));
+    assert_eq!(call(&off, "POST", "/api/ui/sync/import", &[], true).0, 404);
+}
+
+#[test]
 fn import_start_answers_503_when_no_import_is_wired() {
     let svc = service(Catalog::open_in_memory().unwrap()).with_sync_enabled(true);
     assert_eq!(call(&svc, "POST", "/api/ui/sync/import", &[], true).0, 503);
