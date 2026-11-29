@@ -306,6 +306,7 @@ impl<S: ByteSource + 'static> SabService<S> {
         let route = route.trim_end_matches('/');
         let post = request.method.eq_ignore_ascii_case("POST");
         let get = request.method.eq_ignore_ascii_case("GET");
+        let delete = request.method.eq_ignore_ascii_case("DELETE");
         let parts: Vec<&str> = route.split('/').collect();
         match (parts.as_slice(), get, post) {
             (["status"], true, _) => self.ui_status().await,
@@ -314,6 +315,20 @@ impl<S: ByteSource + 'static> SabService<S> {
             (["attention"], true, _) => Response::json(200, &Value::Array(self.attention())),
             (["library"], true, _) => self.ui_library(request),
             (["sync"], true, _) if self.sync_enabled() => Response::json(200, &self.sync_json()),
+            // The import routes are sync routes: off, they fall through to 404.
+            (["sync", "import"], true, _) if self.sync_enabled() => self.sync_import_progress(),
+            (["sync", "import"], _, true) if self.sync_enabled() => {
+                if let Some(refused) = self.ui_guard(request) {
+                    return refused;
+                }
+                self.sync_import_start(request).await
+            }
+            (["sync", "import", "mirror", arr, id], _, _) if delete && self.sync_enabled() => {
+                if let Some(refused) = self.ui_guard(request) {
+                    return refused;
+                }
+                self.sync_import_remove(arr, id)
+            }
             (["settings"], true, _) => Response::json(200, &Value::Array(self.settings_list())),
             (["settings"], _, true) => {
                 if let Some(refused) = self.ui_guard(request) {
