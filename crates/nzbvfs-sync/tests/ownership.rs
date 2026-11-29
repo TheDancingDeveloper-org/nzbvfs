@@ -105,6 +105,7 @@ fn syncer(disk: Fake, nzb: Fake, probes: &[i64]) -> (PairSyncer, Arc<Metrics>) {
             probes: probes.iter().copied().collect(),
             catalog: None,
             probe_preview: None,
+            follow_new: None,
         },
         metrics,
     )
