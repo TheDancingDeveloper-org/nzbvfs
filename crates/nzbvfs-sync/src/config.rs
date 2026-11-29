@@ -94,6 +94,14 @@ pub struct SyncSettings {
     /// Each apply cycle plans and adds disk series not yet mirrored (WI-4945,
     /// L3). Off by default: no import call is made.
     pub import_follow_new: bool,
+    /// The disk Radarr, for the movie import. Optional: the movie import is
+    /// off without it.
+    pub radarr_disk: Option<InstanceSettings>,
+    /// The nzb Radarr, for the movie import. Optional, as `radarr_disk`.
+    pub radarr_nzb: Option<InstanceSettings>,
+    /// Where nzb Radarr puts a movie the import adds (WI-4954). Needed for a
+    /// movie import.
+    pub nzb_movie_root_folder: Option<String>,
 }
 
 impl SyncSettings {
@@ -258,8 +266,13 @@ impl SyncConfig {
             DEFAULT_IMPORT_SEARCH_CAP,
         )?;
         let import_follow_new = flag(&get, "NZBVFS_SYNC_IMPORT_FOLLOW_NEW", false)?;
+        let radarr_disk = instance(&get, "NZBVFS_SYNC_RADARR_DISK")?;
+        let radarr_nzb = instance(&get, "NZBVFS_SYNC_RADARR_NZB")?;
 
         Ok(SyncConfig::On(Box::new(SyncSettings {
+            radarr_disk,
+            radarr_nzb,
+            nzb_movie_root_folder: opt("NZBVFS_SYNC_NZB_MOVIE_ROOT_FOLDER"),
             import_follow_new,
             import_search_cap_sonarr,
             import_search_cap_radarr,
@@ -286,50 +299,6 @@ impl SyncConfig {
             tag_disk,
             tag_nzb,
         })))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A valid sync-on environment; `extra` is added on top.
-    fn env(extra: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let mut map: std::collections::HashMap<String, String> = [
-            ("NZBVFS_SYNC", "1"),
-            ("NZBVFS_SYNC_DRY_RUN", "0"),
-            ("NZBVFS_SYNC_APPLY", "1"),
-            ("NZBVFS_SYNC_SONARR_DISK_URL", "http://127.0.0.1:8989"),
-            ("NZBVFS_SYNC_SONARR_DISK_API_KEY", "disk-key"),
-            ("NZBVFS_SYNC_SONARR_NZB_URL", "http://127.0.0.1:8990"),
-            ("NZBVFS_SYNC_SONARR_NZB_API_KEY", "nzb-key"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-        for (k, v) in extra {
-            map.insert(k.to_string(), v.to_string());
-        }
-        move |name: &str| map.get(name).cloned()
-    }
-
-    fn follow_new(extra: &[(&str, &str)]) -> bool {
-        match SyncConfig::from_lookup(env(extra)).expect("valid config") {
-            SyncConfig::On(s) => s.import_follow_new,
-            SyncConfig::Off => panic!("sync is on"),
-        }
-    }
-
-    #[test]
-    fn import_follow_new_defaults_off() {
-        assert!(!follow_new(&[]));
-    }
-
-    #[test]
-    fn import_follow_new_turns_on_and_rejects_bad_values() {
-        assert!(follow_new(&[("NZBVFS_SYNC_IMPORT_FOLLOW_NEW", "1")]));
-        let bad = SyncConfig::from_lookup(env(&[("NZBVFS_SYNC_IMPORT_FOLLOW_NEW", "maybe")]));
-        assert!(bad.is_err());
     }
 }
 
@@ -383,5 +352,79 @@ fn instance(
                 api_key,
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A valid sync-on environment; `extra` is added on top.
+    fn env(extra: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let mut map: std::collections::HashMap<String, String> = [
+            ("NZBVFS_SYNC", "1"),
+            ("NZBVFS_SYNC_DRY_RUN", "0"),
+            ("NZBVFS_SYNC_APPLY", "1"),
+            ("NZBVFS_SYNC_SONARR_DISK_URL", "http://127.0.0.1:8989"),
+            ("NZBVFS_SYNC_SONARR_DISK_API_KEY", "disk-key"),
+            ("NZBVFS_SYNC_SONARR_NZB_URL", "http://127.0.0.1:8990"),
+            ("NZBVFS_SYNC_SONARR_NZB_API_KEY", "nzb-key"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        for (k, v) in extra {
+            map.insert(k.to_string(), v.to_string());
+        }
+        move |name: &str| map.get(name).cloned()
+    }
+
+    fn follow_new(extra: &[(&str, &str)]) -> bool {
+        match SyncConfig::from_lookup(env(extra)).expect("valid config") {
+            SyncConfig::On(s) => s.import_follow_new,
+            SyncConfig::Off => panic!("sync is on"),
+        }
+    }
+
+    #[test]
+    fn import_follow_new_defaults_off() {
+        assert!(!follow_new(&[]));
+    }
+
+    #[test]
+    fn import_follow_new_turns_on_and_rejects_bad_values() {
+        assert!(follow_new(&[("NZBVFS_SYNC_IMPORT_FOLLOW_NEW", "1")]));
+        let bad = SyncConfig::from_lookup(env(&[("NZBVFS_SYNC_IMPORT_FOLLOW_NEW", "maybe")]));
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn radarr_and_movie_root_default_off() {
+        let SyncConfig::On(s) = SyncConfig::from_lookup(env(&[])).expect("valid") else {
+            panic!("sync is on");
+        };
+        assert!(s.radarr_disk.is_none());
+        assert!(s.radarr_nzb.is_none());
+        assert!(s.nzb_movie_root_folder.is_none());
+    }
+
+    #[test]
+    fn radarr_instances_and_movie_root_parse_when_set() {
+        let SyncConfig::On(s) = SyncConfig::from_lookup(env(&[
+            ("NZBVFS_SYNC_RADARR_DISK_URL", "http://127.0.0.1:7878"),
+            ("NZBVFS_SYNC_RADARR_DISK_API_KEY", "disk-key"),
+            ("NZBVFS_SYNC_RADARR_NZB_URL", "http://127.0.0.1:7879"),
+            ("NZBVFS_SYNC_RADARR_NZB_API_KEY", "nzb-key"),
+            ("NZBVFS_SYNC_NZB_MOVIE_ROOT_FOLDER", "/movies"),
+        ]))
+        .expect("valid") else {
+            panic!("sync is on");
+        };
+        assert_eq!(
+            s.radarr_nzb.map(|i| i.base_url),
+            Some("http://127.0.0.1:7879".to_string())
+        );
+        assert!(s.radarr_disk.is_some());
+        assert_eq!(s.nzb_movie_root_folder.as_deref(), Some("/movies"));
     }
 }
