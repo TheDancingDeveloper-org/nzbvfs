@@ -350,14 +350,23 @@ fn import_panel_shows_counts_blocked_titles_and_remove_controls_escaped() {
     let catalog = Catalog::open_in_memory().unwrap();
     catalog.enable_sync_schema().unwrap();
     catalog
-        .add_mirror_item(MirrorArr::Sonarr, ExternalSource::Tvdb, 281, 9001, now_secs())
+        .add_mirror_item(
+            MirrorArr::Sonarr,
+            ExternalSource::Tvdb,
+            281,
+            9001,
+            now_secs(),
+        )
         .unwrap();
     let svc = on(catalog).with_sync_import(Arc::new(FakeImport::default()));
 
     let (status, _, body) = get(&svc, "/ui/p/sync", &[]);
     assert_eq!(status, 200);
     assert!(body.contains("Import library"), "panel heading");
-    assert!(body.contains("hx-post=\"/api/ui/sync/import\""), "preview button");
+    assert!(
+        body.contains("hx-post=\"/api/ui/sync/import\""),
+        "preview button"
+    );
     assert!(
         body.contains("hx-post=\"/api/ui/sync/import?dry_run=false\""),
         "start button"

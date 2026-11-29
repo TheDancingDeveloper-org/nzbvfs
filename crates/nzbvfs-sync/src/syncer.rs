@@ -421,7 +421,8 @@ mod tests {
     #[test]
     fn follow_new_error_does_not_fail_the_cycle() {
         let s = syncer(Some(Box::new(|| Err(ImportError::SyncOff))));
-        s.run_cycle().expect("an import error is logged, not returned");
+        s.run_cycle()
+            .expect("an import error is logged, not returned");
     }
 
     /// One arr with fixed series and episodes.
@@ -498,14 +499,8 @@ mod tests {
         assert!(before.mirrored.is_empty());
 
         // Mirrored by tvdb id: the same conflict is skipped and reported.
-        c.add_mirror_item(
-            MirrorArr::Sonarr,
-            ExternalSource::Tvdb,
-            100,
-            2,
-            day_9am(),
-        )
-        .expect("add");
+        c.add_mirror_item(MirrorArr::Sonarr, ExternalSource::Tvdb, 100, 2, day_9am())
+            .expect("add");
         let (_, after) = pair(Some(c.clone()))
             .run_cycle_plan_at(day_9am())
             .expect("cycle");
