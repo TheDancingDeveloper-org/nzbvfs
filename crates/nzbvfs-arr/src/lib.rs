@@ -154,6 +154,8 @@ pub trait SonarrApi {
     ) -> Result<Written<Value>, ArrError>;
     fn delete_episode_file(&self, file_id: i64) -> Result<Written<()>, ArrError>;
     fn search_episodes(&self, episode_ids: &[i64]) -> Result<Written<Value>, ArrError>;
+    /// `SeriesSearch` command: search every monitored episode of one series.
+    fn search_series(&self, series_id: i64) -> Result<Written<Value>, ArrError>;
     fn mark_grab_failed(&self, history_id: i64) -> Result<Written<()>, ArrError>;
     /// Newest-first history records for one episode, grabs and failures alike.
     fn list_episode_history(&self, episode_id: i64) -> Result<Vec<Value>, ArrError>;
@@ -410,6 +412,10 @@ impl SonarrApi for SonarrV3 {
     }
     fn search_episodes(&self, episode_ids: &[i64]) -> Result<Written<Value>, ArrError> {
         let body = json!({"name": "EpisodeSearch", "episodeIds": episode_ids});
+        self.write_object("POST", "/command", Some(&body))
+    }
+    fn search_series(&self, series_id: i64) -> Result<Written<Value>, ArrError> {
+        let body = json!({"name": "SeriesSearch", "seriesId": series_id});
         self.write_object("POST", "/command", Some(&body))
     }
     fn mark_grab_failed(&self, history_id: i64) -> Result<Written<()>, ArrError> {
