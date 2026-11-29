@@ -8,6 +8,9 @@ mod config;
 mod copy;
 mod diskswap;
 mod health;
+// Planner has no caller until WI-4936's I2 wires it in; drop this allow then.
+#[allow(dead_code)]
+mod import;
 mod metrics;
 mod movies;
 mod plan;
