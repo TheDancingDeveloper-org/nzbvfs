@@ -384,6 +384,8 @@ impl<S: ByteSource + 'static> SabService<S> {
     /// keys are read-only; secrets show only "set" or "not set".
     fn settings_panel(&self) -> String {
         let list = self.settings_list();
+        // The library import settings (caps, follow-new) show only with sync on.
+        let sync_on = self.sync_enabled_pub();
         let mut out = String::from(
             "<form hx-post=\"/api/ui/settings\" hx-swap=\"none\" hx-disabled-elt=\"find button\">\
 <p class=\"dim\">Changes are stored in the database and take effect on restart. \
@@ -393,6 +395,9 @@ A value set by environment variable or config file wins and is locked.</p>",
             let mut rows = String::new();
             for item in list.iter().filter(|i| i["group"] == group) {
                 let key = text(&item["key"]);
+                if !sync_on && key.starts_with("sync.import_") {
+                    continue;
+                }
                 let locked = item["locked"] == true;
                 let secret = item["secret"] == true;
                 let source = text(&item["source"]);
@@ -661,8 +666,82 @@ A value set by environment variable or config file wins and is locked.</p>",
         };
         format!(
             "<p>Ladder step: <strong>{}</strong> <span class=\"dim\">(read-only; change it on the Settings page)</span></p>\
-<h2>Arr versions</h2>{arrs}<h2>Episode owners</h2>{owners}<h2>Swaps in progress</h2>{swaps}",
-            esc(&step)
+<h2>Arr versions</h2>{arrs}<h2>Episode owners</h2>{owners}<h2>Swaps in progress</h2>{swaps}{}",
+            esc(&step),
+            self.import_panel(),
+        )
+    }
+
+    /// The library import panel (WI-4947, design `library-import-2026-11-29.md`
+    /// §3): preview, start, progress counts, blocked titles and removal from
+    /// the mirror set. Adds nothing by itself; Start asks first.
+    fn import_panel(&self) -> String {
+        let progress = body_json(&self.sync_import_progress());
+        let arr_row = |name: &str, label: &str| {
+            let a = &progress["arrs"][name];
+            format!(
+                "<tr><td>{label}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                a["pending"].as_u64().unwrap_or(0),
+                a["searched_today"].as_u64().unwrap_or(0),
+                a["cap"].as_u64().unwrap_or(0),
+                a["room"].as_u64().unwrap_or(0),
+            )
+        };
+        let counts = table(
+            &["Arr", "Waiting for search", "Searched today", "Daily cap", "Room today"],
+            vec![arr_row("sonarr", "Sonarr"), arr_row("radarr", "Radarr")],
+            "No import counts yet.",
+        );
+        let blocked = table(
+            &["Title", "Why it was held back"],
+            progress["blocked"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|b| {
+                    format!(
+                        "<tr><td class=\"wrap\">{}</td><td class=\"wrap\">{}</td></tr>",
+                        esc(&text(&b["title"])),
+                        esc(&text(&b["reason"])),
+                    )
+                })
+                .collect(),
+            "No titles held back.",
+        );
+        // Only titles still waiting for a search can be listed: the catalogue
+        // has no list of searched ones (see the note on the panel).
+        let mut mirror_rows = Vec::new();
+        for (arr, name) in [(MirrorArr::Sonarr, "sonarr"), (MirrorArr::Radarr, "radarr")] {
+            if let Ok(items) = self.inner.catalog.pending_mirror_items(arr, 200) {
+                for item in items {
+                    mirror_rows.push(format!(
+                        "<tr><td>{name}</td><td>{}</td><td>{}</td><td>{}</td>\
+<td><button hx-delete=\"/api/ui/sync/import/mirror/{name}/{}\" hx-swap=\"none\" \
+hx-confirm=\"Remove this title from the mirror set? It goes back to normal ownership on the next cycle.\">Remove</button></td></tr>",
+                        item.external_source.as_str(),
+                        item.external_id,
+                        esc(&when(item.added_at)),
+                        item.external_id,
+                    ));
+                }
+            }
+        }
+        let mirror = table(
+            &["Arr", "Source", "Id", "Added", ""],
+            mirror_rows,
+            "No mirror titles waiting for a search.",
+        );
+        format!(
+            "<h2>Import library</h2>\
+<p class=\"dim\">Mirrors the disk library onto the nzb arrs: titles are added monitored, without a search. \
+Searches run up to the daily cap per arr. Preview changes nothing.</p>\
+<p><button hx-post=\"/api/ui/sync/import\" hx-swap=\"none\" hx-disabled-elt=\"this\">Preview</button> \
+<button hx-post=\"/api/ui/sync/import?dry_run=false\" hx-swap=\"none\" hx-disabled-elt=\"this\" \
+hx-confirm=\"Add the disk library to the nzb arrs now? Titles are added without a search.\">Start import</button></p>\
+{counts}<h2>Held back</h2>{blocked}\
+<h2>Mirror titles waiting for search</h2>{mirror}\
+<p class=\"dim\">Only titles not yet searched are listed.</p>"
         )
     }
 
