@@ -55,11 +55,23 @@ pub struct EpisodeAction {
     pub resource: Value,
 }
 
+/// An episode in a mirrored series, monitored on both sides with no
+/// resolution: the mirror set owns it, so the planner skips it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirroredEpisode {
+    pub key: String,
+    pub title: String,
+    pub season: i64,
+    pub episode: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Plan {
     pub shared: Vec<SharedSeries>,
     pub actions: Vec<Action>,
     pub episode_actions: Vec<EpisodeAction>,
+    /// Conflicting episodes skipped because their series is mirrored.
+    pub mirrored: Vec<MirroredEpisode>,
 }
 
 fn int(v: &Value, field: &str) -> i64 {
@@ -114,6 +126,34 @@ pub fn plan_cycle(
     episodes: &EpisodeLists,
     probes: &BTreeSet<i64>,
 ) -> Result<Plan, PlanningError> {
+    plan_cycle_mirrored(
+        disk_series,
+        nzb_series,
+        disk_tags,
+        nzb_tags,
+        tag_disk,
+        tag_nzb,
+        episodes,
+        probes,
+        &BTreeSet::new(),
+    )
+}
+
+/// As [`plan_cycle`], with `mirrored` holding the tvdb ids of the mirror set.
+/// A series on both sides whose nzb tvdb id is in `mirrored` keeps its
+/// episodes out of conflict resolution; each is reported in `Plan::mirrored`.
+#[allow(clippy::too_many_arguments)] // mirrors the Python planner signature
+pub fn plan_cycle_mirrored(
+    disk_series: &[Value],
+    nzb_series: &[Value],
+    disk_tags: &[Value],
+    nzb_tags: &[Value],
+    tag_disk: &str,
+    tag_nzb: &str,
+    episodes: &EpisodeLists,
+    probes: &BTreeSet<i64>,
+    mirrored: &BTreeSet<i64>,
+) -> Result<Plan, PlanningError> {
     let disk_by_key = index_series(disk_series, "disk")?;
     let nzb_by_key = index_series(nzb_series, "nzb")?;
     let disk_tag_ids = tag_ids(disk_tags);
@@ -139,8 +179,12 @@ pub fn plan_cycle(
                     nzb_episode_files: episode_file_count(nzb),
                 });
                 let (de, ne) = episodes.get(key).unwrap_or(&empty);
-                plan.episode_actions
-                    .extend(plan_episodes(key, title, de, ne, probes)?);
+                let tvdb = int(nzb, "tvdbId");
+                let is_mirrored = tvdb != 0 && mirrored.contains(&tvdb);
+                let (actions, skipped) =
+                    plan_episodes(key, title, de, ne, probes, is_mirrored)?;
+                plan.episode_actions.extend(actions);
+                plan.mirrored.extend(skipped);
             }
             (Some(disk), None) => {
                 plan.actions
@@ -182,17 +226,21 @@ fn flag(v: &Value, field: &str) -> bool {
     v.get(field).and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// Resolve the conflicting episodes of one series. Returns the actions, and
+/// the conflicts skipped because the series is `mirrored`.
 fn plan_episodes(
     key: &str,
     title: &str,
     disk_episodes: &[Value],
     nzb_episodes: &[Value],
     probes: &BTreeSet<i64>,
-) -> Result<Vec<EpisodeAction>, PlanningError> {
+    mirrored: bool,
+) -> Result<(Vec<EpisodeAction>, Vec<MirroredEpisode>), PlanningError> {
     let disk_by_number = index_episodes(disk_episodes)?;
     let mut nzb_sorted: Vec<&Value> = nzb_episodes.iter().collect();
     nzb_sorted.sort_by_key(|e| episode_number(e));
     let mut actions = Vec::new();
+    let mut skipped = Vec::new();
     for nzb in nzb_sorted {
         let number = episode_number(nzb);
         let Some(disk) = disk_by_number.get(&number) else {
@@ -202,6 +250,15 @@ fn plan_episodes(
             continue;
         }
         if probes.contains(&int(nzb, "id")) {
+            continue;
+        }
+        if mirrored {
+            skipped.push(MirroredEpisode {
+                key: key.to_string(),
+                title: title.to_string(),
+                season: number.0,
+                episode: number.1,
+            });
             continue;
         }
         let (side, owner, resource) = if flag(disk, "hasFile") {
@@ -219,7 +276,7 @@ fn plan_episodes(
             resource: resource.clone(),
         });
     }
-    Ok(actions)
+    Ok((actions, skipped))
 }
 
 fn index_series<'a>(
@@ -287,4 +344,110 @@ fn tag_actions(
         add_tags: add.into_iter().collect(),
         remove_tags: remove,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn series(id: i64, tvdb: i64) -> Value {
+        json!({ "id": id, "tvdbId": tvdb, "title": "Show", "tags": [] })
+    }
+
+    fn episode(id: i64, monitored: bool, has_file: bool) -> Value {
+        json!({
+            "id": id,
+            "seasonNumber": 1,
+            "episodeNumber": 1,
+            "monitored": monitored,
+            "hasFile": has_file,
+        })
+    }
+
+    /// One series on both sides; the episode is monitored on both, and the
+    /// disk side holds the file, so it is a conflict.
+    fn conflict(mirrored: &BTreeSet<i64>) -> Plan {
+        let disk = [series(1, 100)];
+        let nzb = [series(2, 100)];
+        let mut episodes = EpisodeLists::new();
+        episodes.insert(
+            "tvdb:100".to_string(),
+            (
+                vec![episode(10, true, true)],
+                vec![episode(20, true, false)],
+            ),
+        );
+        plan_cycle_mirrored(
+            &disk,
+            &nzb,
+            &[],
+            &[],
+            "owner-disk",
+            "owner-nzb",
+            &episodes,
+            &BTreeSet::new(),
+            mirrored,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn conflict_resolves_when_series_is_not_mirrored() {
+        let p = conflict(&BTreeSet::new());
+        assert_eq!(p.episode_actions.len(), 1);
+        assert_eq!(p.episode_actions[0].owner, "disk");
+        assert_eq!(p.episode_actions[0].side, "nzb");
+        assert!(p.mirrored.is_empty());
+    }
+
+    #[test]
+    fn conflict_is_skipped_and_logged_when_series_is_mirrored() {
+        let p = conflict(&BTreeSet::from([100]));
+        assert!(p.episode_actions.is_empty());
+        assert_eq!(
+            p.mirrored,
+            vec![MirroredEpisode {
+                key: "tvdb:100".into(),
+                title: "Show".into(),
+                season: 1,
+                episode: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn mirror_id_for_another_series_does_not_skip() {
+        let p = conflict(&BTreeSet::from([999]));
+        assert_eq!(p.episode_actions.len(), 1);
+        assert!(p.mirrored.is_empty());
+    }
+
+    #[test]
+    fn unmonitored_episode_is_not_reported_as_mirrored() {
+        let disk = [series(1, 100)];
+        let nzb = [series(2, 100)];
+        let mut episodes = EpisodeLists::new();
+        episodes.insert(
+            "tvdb:100".to_string(),
+            (
+                vec![episode(10, false, true)],
+                vec![episode(20, true, false)],
+            ),
+        );
+        let p = plan_cycle_mirrored(
+            &disk,
+            &nzb,
+            &[],
+            &[],
+            "owner-disk",
+            "owner-nzb",
+            &episodes,
+            &BTreeSet::new(),
+            &BTreeSet::from([100]),
+        )
+        .unwrap();
+        assert!(p.episode_actions.is_empty());
+        assert!(p.mirrored.is_empty());
+    }
 }
