@@ -5,6 +5,8 @@
 //! The tables exist only after [`Catalog::enable_sync_schema`], as for the
 //! other sync state.
 
+use std::collections::HashSet;
+
 use rusqlite::{OptionalExtension, Row, params};
 
 use crate::catalog::Catalog;
@@ -166,14 +168,90 @@ impl Catalog {
     }
 
     /// Drop a title from the mirror set. Its ownership goes back to the normal
-    /// one-owner rule on the next cycle. Returns true when a row was removed.
+    /// one-owner rule on the next cycle. The title gets a tombstone, so the
+    /// import and follow-new never add it back (WI-4953). Returns true when a
+    /// row was removed.
     pub fn remove_mirror_item(&self, arr: MirrorArr, external_id: u32) -> Result<bool> {
-        let connection = self.lock()?;
-        let changed = connection.execute(
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let changed = tx.execute(
             "DELETE FROM mirror_item WHERE arr = ?1 AND external_id = ?2",
             params![arr.as_str(), external_id],
         )?;
+        if changed > 0 {
+            tx.execute(
+                "INSERT INTO mirror_tombstone (arr, external_id, removed_at)
+                 VALUES (?1, ?2, CAST(strftime('%s', 'now') AS INTEGER))
+                 ON CONFLICT (arr, external_id) DO NOTHING",
+                params![arr.as_str(), external_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
+    }
+
+    /// Whether the title was removed from the mirror set and must stay out.
+    pub fn is_tombstoned(&self, arr: MirrorArr, external_id: u32) -> Result<bool> {
+        let connection = self.lock()?;
+        let found = connection
+            .query_row(
+                "SELECT 1 FROM mirror_tombstone WHERE arr = ?1 AND external_id = ?2",
+                params![arr.as_str(), external_id],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Record the import baseline for `arr`: the time and the external ids on
+    /// disk. Only the first call stores it; later calls change nothing and
+    /// return false. Follow-new reads it to tell titles that appeared later.
+    pub fn establish_import_baseline(
+        &self,
+        arr: MirrorArr,
+        disk_ids: &[u32],
+        now: i64,
+    ) -> Result<bool> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let changed = tx.execute(
+            "INSERT INTO mirror_baseline (arr, run_at) VALUES (?1, ?2)
+             ON CONFLICT (arr) DO NOTHING",
+            params![arr.as_str(), now],
+        )?;
+        if changed > 0 {
+            for id in disk_ids {
+                tx.execute(
+                    "INSERT INTO mirror_baseline_title (arr, external_id) VALUES (?1, ?2)
+                     ON CONFLICT (arr, external_id) DO NOTHING",
+                    params![arr.as_str(), id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// The external ids on disk when the import baseline was set, or `None`
+    /// when no import has run in apply mode for `arr` yet.
+    pub fn import_baseline_ids(&self, arr: MirrorArr) -> Result<Option<HashSet<u32>>> {
+        let connection = self.lock()?;
+        let run = connection
+            .query_row(
+                "SELECT run_at FROM mirror_baseline WHERE arr = ?1",
+                params![arr.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        if run.is_none() {
+            return Ok(None);
+        }
+        let mut statement =
+            connection.prepare("SELECT external_id FROM mirror_baseline_title WHERE arr = ?1")?;
+        let ids = statement
+            .query_map(params![arr.as_str()], |row| row.get::<_, u32>(0))?
+            .collect::<std::result::Result<HashSet<_>, _>>()?;
+        Ok(Some(ids))
     }
 
     /// Whether the title is in the mirror set, whatever its state.

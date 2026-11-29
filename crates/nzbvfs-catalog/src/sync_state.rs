@@ -11,6 +11,10 @@ const SYNC_MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("../migrations/sync/0001_swaps.sql")),
     (2, include_str!("../migrations/sync/0002_swap_context.sql")),
     (3, include_str!("../migrations/sync/0003_mirror_items.sql")),
+    (
+        4,
+        include_str!("../migrations/sync/0004_import_baseline.sql"),
+    ),
 ];
 
 /// Where a swap stands.
