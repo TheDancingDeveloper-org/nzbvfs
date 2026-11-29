@@ -94,3 +94,33 @@ fn record_without_tvdb_id_or_title_or_seasons_is_refused() {
 
     assert!(mirror_series_body(&json!([1, 2]), 7, "/x").is_err());
 }
+
+#[test]
+fn disk_side_refuses_the_mirror_add_before_any_request() {
+    use nzbvfs_arr::{Instance, Side, SonarrApi, SonarrV3, Written};
+
+    let body = mirror_series_body(&disk_series("sonarr_v4"), 7, "/nzb/library/tv").unwrap();
+    // Nothing listens on port 9; a request that got past the gate would fail
+    // with a transport error instead of a skip.
+    let disk = SonarrV3::new(Instance::new("disk", "http://127.0.0.1:9", "k", Side::Disk));
+
+    assert_eq!(disk.add_series_mirrored(&body).unwrap(), Written::Skipped);
+    assert_eq!(disk.skipped_writes(), 1);
+    assert_eq!(
+        disk.skipped_log(),
+        vec![("POST".to_string(), "/series".to_string())]
+    );
+}
+
+#[test]
+fn nzb_side_attempts_the_mirror_add_as_a_write() {
+    use nzbvfs_arr::{Instance, Side, SonarrApi, SonarrV3};
+
+    let body = mirror_series_body(&disk_series("sonarr_v4"), 7, "/nzb/library/tv").unwrap();
+    let nzb = SonarrV3::new(Instance::new("nzb", "http://127.0.0.1:9", "k", Side::Nzb));
+
+    // The gate is open on nzb, so the call reaches the transport and fails
+    // there (nothing listens on port 9), rather than being skipped.
+    assert!(nzb.add_series_mirrored(&body).is_err());
+    assert_eq!(nzb.skipped_writes(), 0);
+}
