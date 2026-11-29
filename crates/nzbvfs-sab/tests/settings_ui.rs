@@ -430,3 +430,46 @@ fn an_invalid_stored_setting_is_skipped_at_startup() {
         .with_env(|n| (n == "NZBVFS_LISTEN").then(|| "bogus".to_string()));
     assert_eq!(env.value(&catalog, "sab.listen").as_deref(), Some("bogus"));
 }
+
+#[test]
+fn import_settings_show_only_with_sync_and_are_validated() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let off = service(catalog.clone(), &[], Value::Null);
+    let (_, page) = call(&off, "GET", "/ui/p/settings", &[], "");
+    for key in [
+        "sync.import_search_cap_sonarr",
+        "sync.import_search_cap_radarr",
+        "sync.import_follow_new",
+    ] {
+        assert!(!page.contains(key), "{key} must be absent with sync off");
+    }
+
+    let svc = service(catalog.clone(), &[], Value::Null).with_sync_enabled(true);
+    let (_, page) = call(&svc, "GET", "/ui/p/settings", &[], "");
+    for key in [
+        "sync.import_search_cap_sonarr",
+        "sync.import_search_cap_radarr",
+        "sync.import_follow_new",
+    ] {
+        assert!(page.contains(&format!("name=\"{key}\"")), "{key} on the page");
+    }
+
+    for bad in ["-1", "abc", "10001"] {
+        refused(&svc, &catalog, "sync.import_search_cap_sonarr", bad);
+        refused(&svc, &catalog, "sync.import_search_cap_radarr", bad);
+    }
+    refused(&svc, &catalog, "sync.import_follow_new", "maybe");
+
+    // Zero is a valid cap (no searches today), and the flag reads on/off.
+    let (status, _) = post(
+        &svc,
+        json!({"sync.import_search_cap_sonarr": "0",
+               "sync.import_search_cap_radarr": "25",
+               "sync.import_follow_new": "on"}),
+    );
+    assert_eq!(status, 200);
+    let rows = list(&svc);
+    assert_eq!(row(&rows, "sync.import_search_cap_sonarr")["value"], "0");
+    assert_eq!(row(&rows, "sync.import_search_cap_radarr")["value"], "25");
+    assert_eq!(row(&rows, "sync.import_follow_new")["value"], "true");
+}
