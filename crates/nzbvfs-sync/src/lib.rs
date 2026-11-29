@@ -32,8 +32,9 @@ pub use health::{
     PROBE_MIN_CLEAN_SPAN_SECS, Snapshot,
 };
 pub use import::{
-    ImportError, ImportMode, ImportReport, ImportWrite, MirrorKind, RadarrWriter, Recorded,
-    SonarrWriter, request_import_series, run_import,
+    ImportError, ImportMode, ImportReport, ImportSearch, ImportWrite, MirrorKind, RadarrWriter,
+    Recorded, SearchReport, SearchedTitle, SonarrWriter, request_import_series, run_import,
+    run_search_cycle,
 };
 pub use metrics::{Metrics, PREFIX};
 pub use movies::{
