@@ -145,6 +145,9 @@ pub trait SonarrApi {
     fn update_series(&self, series: &Value) -> Result<Written<Value>, ArrError>;
     fn delete_series(&self, series_id: i64, delete_files: bool) -> Result<Written<()>, ArrError>;
     fn add_series(&self, series: &Value) -> Result<Written<Value>, ArrError>;
+    /// POST a mirror body from [`mirror_series_body`] as built: monitored,
+    /// seasons as on disk, no search. Goes through the same write gate.
+    fn add_series_mirrored(&self, body: &Value) -> Result<Written<Value>, ArrError>;
     fn list_episodes(&self, series_id: i64) -> Result<Vec<Value>, ArrError>;
     fn list_episode_files(&self, series_id: i64) -> Result<Vec<Value>, ArrError>;
     fn set_episode_monitored(
@@ -388,6 +391,9 @@ impl SonarrApi for SonarrV3 {
             json!({"monitor": "none", "searchForMissingEpisodes": false, "searchForCutoffUnmetEpisodes": false}),
         );
         self.write_object("POST", "/series", Some(&body))
+    }
+    fn add_series_mirrored(&self, body: &Value) -> Result<Written<Value>, ArrError> {
+        self.write_object("POST", "/series", Some(body))
     }
     fn list_episodes(&self, series_id: i64) -> Result<Vec<Value>, ArrError> {
         self.list("/episode", &format!("seriesId={series_id}"))
