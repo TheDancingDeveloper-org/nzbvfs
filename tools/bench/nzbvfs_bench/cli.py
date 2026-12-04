@@ -36,6 +36,7 @@ from nzbvfs_bench.discover import (
     DiscoveryError,
     Probe,
     load_catalogue,
+    parse_roots,
     probe_ffprobe,
     resolve_bitrate,
     seeded_order,
@@ -175,6 +176,12 @@ def _add_selection(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--mount", default=_env("MOUNT", "/mnt/nzbvfs"), help="the FUSE mount")
     parser.add_argument("--seed", type=int, default=int(_env("SEED", "0")))
     parser.add_argument(
+        "--roots",
+        default=_env("ROOTS", ""),
+        help="comma-separated directories under --mount to walk (default: library,complete; "
+        "else Movies,TV)",
+    )
+    parser.add_argument(
         "--refresh", action="store_true", help="walk the mount again instead of catalogue.json"
     )
     parser.add_argument(
@@ -276,6 +283,12 @@ def build_parser() -> argparse.ArgumentParser:
     catalogue.add_argument("--mount", default=_env("MOUNT", "/mnt/nzbvfs"))
     catalogue.add_argument("--out", default=_env("OUT", "nzbvfs-bench-out"))
     catalogue.add_argument("--refresh", action="store_true")
+    catalogue.add_argument(
+        "--roots",
+        default=_env("ROOTS", ""),
+        help="comma-separated directories under --mount to walk (default: library,complete; "
+        "else Movies,TV)",
+    )
 
     ledger = commands.add_parser(
         "ledger", help="show, back up, prune or reset the cold-offset ledger (WI-4446)"
@@ -381,7 +394,9 @@ def prepare(args: argparse.Namespace, *, commit: bool, probe: Probe = probe_ffpr
         discovery = {"source": "files", "selected": None}
         cache_status = None
     else:
-        catalogue = load_catalogue(out_dir / CATALOGUE_NAME, mount, refresh=args.refresh)
+        catalogue = load_catalogue(
+            out_dir / CATALOGUE_NAME, mount, refresh=args.refresh, roots=parse_roots(args.roots)
+        )
         if len(catalogue.candidates) < streams:
             raise DiscoveryError(
                 f"found {len(catalogue.candidates)} releases under {mount}; "
@@ -707,7 +722,10 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 def _cmd_list(args: argparse.Namespace) -> int:
     try:
         catalogue = load_catalogue(
-            Path(args.out) / CATALOGUE_NAME, Path(args.mount), refresh=args.refresh
+            Path(args.out) / CATALOGUE_NAME,
+            Path(args.mount),
+            refresh=args.refresh,
+            roots=parse_roots(args.roots),
         )
     except ValueError as exc:
         return _config_error(exc)
