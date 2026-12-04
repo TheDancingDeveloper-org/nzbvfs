@@ -20,7 +20,6 @@ from nzbvfs_bench.discover import (
     DiscoveryError,
     load_catalogue,
     parse_ffprobe_bitrate,
-    parse_roots,
     probe_ffprobe,
     resolve_bitrate,
     scan,
@@ -270,81 +269,3 @@ def test_t9_scale_and_source_reach_the_plan(tmp_path: Path) -> None:
     assert pick.bitrate_bps == 8e6  # the measured rate times the scale
     assert prepared.config["bitrate_mode"] == "auto"
     assert prepared.config["bitrate_source"] == "ffprobe"
-
-
-# ----- WI-5164: Movies/ + TV/ fallback and --roots -------------------------------
-
-
-def build_rclone_mount(root: Path) -> Path:
-    mount = root / "ether"
-    sparse(mount / "Movies" / "Film (2020)" / "Film.2020.mkv", BIG + 1)
-    sparse(mount / "Movies" / "Film (2020)" / "Film.2020.mp4", BIG + 2)
-    sparse(mount / "TV" / "Show" / "Season 01" / "Show.S01E01.mkv", BIG + 3)
-    sparse(mount / "TV" / "Show" / "Season 01" / "Show.S01E02.avi", BIG + 4)
-    sparse(mount / "TV" / "Show" / "Season 01" / "tiny.mkv", 1_000)
-    sparse(mount / "Other" / "Extra.m4v", BIG + 5)
-    return mount
-
-
-def test_wi5164_movies_and_tv_are_auto_detected_without_library_or_complete(
-    tmp_path: Path,
-) -> None:
-    mount = build_rclone_mount(tmp_path)
-    found = {(c.release, c.size) for c in scan(mount)}
-    # Every qualifying file is its own release, as under library/; Other/ is not walked.
-    assert found == {
-        ("Film.2020", BIG + 1),
-        ("Film.2020", BIG + 2),
-        ("Show.S01E01", BIG + 3),
-        ("Show.S01E02", BIG + 4),
-    }
-
-
-def test_wi5164_only_tv_present_is_still_detected(tmp_path: Path) -> None:
-    mount = tmp_path / "m"
-    sparse(mount / "TV" / "S" / "S.S01E01.mkv", BIG)
-    assert [c.release for c in scan(mount)] == ["S.S01E01"]
-
-
-def test_wi5164_library_present_ignores_movies_and_tv(tmp_path: Path) -> None:
-    mount = build_mount(tmp_path)
-    sparse(mount / "Movies" / "Film.mkv", BIG * 2)
-    names = {Path(c.path).name for c in scan(mount)}
-    assert names == {"Show.S01E01.mkv", "Show.S01E02.mkv", "part-b.mkv"}
-
-
-def test_wi5164_explicit_roots_are_walked_per_file(tmp_path: Path) -> None:
-    mount = build_rclone_mount(tmp_path)
-    found = {c.release for c in scan(mount, ("Other", "TV/Show"))}
-    assert found == {"Extra", "Show.S01E01", "Show.S01E02"}
-
-
-def test_wi5164_parse_roots() -> None:
-    assert parse_roots("") is None
-    assert parse_roots(None) is None
-    assert parse_roots(" Movies , TV/ ,") == ("Movies", "TV")
-    with pytest.raises(DiscoveryError):
-        parse_roots("../etc")
-
-
-def test_wi5164_the_catalogue_cache_is_keyed_on_roots(tmp_path: Path) -> None:
-    mount = build_rclone_mount(tmp_path)
-    cache = tmp_path / "out" / "catalogue.json"
-    first = load_catalogue(cache, mount, roots=("Other",))
-    assert [c.release for c in first.candidates] == ["Extra"]
-    assert load_catalogue(cache, mount, roots=("Other",)).status == "hit"
-    other = load_catalogue(cache, mount)
-    assert other.status == "miss"
-    assert len(other.candidates) == 4
-
-
-def test_wi5164_cli_roots_flag_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    mount = build_rclone_mount(tmp_path)
-    out = tmp_path / "out"
-    args = build_parser().parse_args(
-        ["list", "--mount", str(mount), "--out", str(out), "--roots", "Other"]
-    )
-    assert args.roots == "Other"
-    monkeypatch.setenv("NZBVFS_BENCH_ROOTS", "Movies,TV")
-    args = build_parser().parse_args(["plan", "--mount", str(mount), "--out", str(out)])
-    assert args.roots == "Movies,TV"

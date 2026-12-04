@@ -1,7 +1,6 @@
 """Release discovery, the catalogue cache and the bitrate probe (design section 3.3).
 
-Discovery walks ``library/`` and ``complete/`` (else ``Movies/`` and ``TV/``, or the
-``--roots`` given) under the mount for video files of at least
+Discovery walks ``library/`` and ``complete/`` under the mount for video files of at least
 200 MB, skipping anything named like a sample. Under ``library/`` each episode file is its
 own release; under ``complete/`` each release directory keeps only its largest file. The
 walk is cached in ``catalogue.json`` under the output directory, so a run does not walk a
@@ -27,9 +26,7 @@ from typing import Any
 MIN_RELEASE_BYTES = 200 * 10**6
 VIDEO_SUFFIXES = frozenset({".mkv", ".mp4", ".m4v", ".avi"})
 ROOTS = ("library", "complete")
-FALLBACK_ROOTS = ("Movies", "TV")
 LIBRARY_ROOT = "library"
-PER_DIRECTORY_ROOTS = frozenset({"complete"})
 CATALOGUE_SCHEMA = "nzbvfs-bench/catalogue"
 CATALOGUE_SCHEMA_VERSION = 1
 PROBE_TIMEOUT_S = 60.0
@@ -65,48 +62,23 @@ def is_video(name: str) -> bool:
     return os.path.splitext(name)[1].lower() in VIDEO_SUFFIXES and not is_sample(name)
 
 
-def parse_roots(text: str | None) -> tuple[str, ...] | None:
-    """Comma-separated relative directories under the mount; None or empty means the default."""
-    if not text:
-        return None
-    roots = tuple(part.strip().strip("/") for part in text.split(",") if part.strip().strip("/"))
-    for root in roots:
-        if ".." in Path(root).parts:
-            raise DiscoveryError(f"--roots entry {root!r} must be a directory under --mount")
-    return roots or None
-
-
-def resolve_roots(mount: Path, roots: Sequence[str] | None = None) -> tuple[str, ...]:
-    """The roots to walk: explicit ones, else library/ + complete/, else Movies/ + TV/.
-
-    The Movies/ + TV/ fallback serves non-nzbvfs mounts such as an rclone WebDAV mount
-    (WI-5164); it applies only when neither library/ nor complete/ exists.
-    """
-    if roots:
-        return tuple(roots)
-    if any((mount / name).is_dir() for name in ROOTS):
-        return ROOTS
-    return tuple(name for name in FALLBACK_ROOTS if (mount / name).is_dir())
-
-
-def scan(mount: Path, roots: Sequence[str] | None = None) -> list[Candidate]:
+def scan(mount: Path) -> list[Candidate]:
     """Walk the mount and collect the eligible video files.
 
     Under ``library/`` every episode file is its own release, so a season folder holding
     many episodes gives many candidates (WI-4446). Under ``complete/`` a release directory
     keeps only its largest file. The label is the file stem under ``library/`` and the
-    directory name under ``complete/``. Any other root (explicit ``--roots``, or the
-    ``Movies/`` + ``TV/`` fallback) is treated like ``library/``.
+    directory name under ``complete/``.
     """
     if not mount.is_dir():
         raise DiscoveryError(f"mount {mount} is not a directory")
     found: list[Candidate] = []
     best: dict[str, Candidate] = {}
-    for root_name in resolve_roots(mount, roots):
+    for root_name in ROOTS:
         root = mount / root_name
         if not root.is_dir():
             continue
-        per_directory = root_name in PER_DIRECTORY_ROOTS
+        per_directory = root_name != LIBRARY_ROOT
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [name for name in dirnames if not is_sample(name)]
             for name in filenames:
@@ -131,20 +103,17 @@ def scan(mount: Path, roots: Sequence[str] | None = None) -> list[Candidate]:
     return sorted(found, key=lambda candidate: candidate.path)
 
 
-def load_catalogue(
-    cache: Path, mount: Path, *, refresh: bool = False, roots: Sequence[str] | None = None
-) -> Catalogue:
-    """The cached walk when it matches this mount and roots, else a fresh walk that is cached."""
-    key = list(roots) if roots else None
+def load_catalogue(cache: Path, mount: Path, *, refresh: bool = False) -> Catalogue:
+    """The cached walk when it matches this mount, else a fresh walk that is cached."""
     if not refresh:
-        cached = _read_cache(cache, mount, key)
+        cached = _read_cache(cache, mount)
         if cached is not None:
             candidates, scanned_at = cached
             return Catalogue(candidates, "hit", cache, scanned_at)
-    candidates = scan(mount, roots)
+    candidates = scan(mount)
     scanned_at = datetime.now(UTC).isoformat()
     if candidates:  # an empty walk is not cached, so a release added later is found
-        _write_cache(cache, mount, candidates, scanned_at, key)
+        _write_cache(cache, mount, candidates, scanned_at)
     return Catalogue(candidates, "refreshed" if refresh else "miss", cache, scanned_at)
 
 
@@ -157,14 +126,10 @@ def seeded_order(candidates: Sequence[Candidate], seed: int) -> list[Candidate]:
     return sorted(candidates, key=key)
 
 
-def _read_cache(
-    cache: Path, mount: Path, roots: list[str] | None = None
-) -> tuple[list[Candidate], str] | None:
+def _read_cache(cache: Path, mount: Path) -> tuple[list[Candidate], str] | None:
     try:
         data: Any = json.loads(cache.read_text(encoding="utf-8"))
         if data.get("schema") != CATALOGUE_SCHEMA or data.get("mount") != str(mount):
-            return None
-        if data.get("roots") != roots:
             return None
         candidates = [
             Candidate(path=str(item["path"]), size=int(item["size"]), release=str(item["release"]))
@@ -175,18 +140,11 @@ def _read_cache(
         return None
 
 
-def _write_cache(
-    cache: Path,
-    mount: Path,
-    candidates: list[Candidate],
-    scanned_at: str,
-    roots: list[str] | None = None,
-) -> None:
+def _write_cache(cache: Path, mount: Path, candidates: list[Candidate], scanned_at: str) -> None:
     body = {
         "schema": CATALOGUE_SCHEMA,
         "schema_version": CATALOGUE_SCHEMA_VERSION,
         "mount": str(mount),
-        "roots": roots,
         "scanned_at": scanned_at,
         "candidates": [{"path": c.path, "size": c.size, "release": c.release} for c in candidates],
     }
