@@ -52,7 +52,6 @@ the flag wins.
 | `--metrics-interval` | 10s | How often `/metrics` is scraped during the run |
 | `--out` | nzbvfs-bench-out | Output directory; must not be under `--mount` |
 | `--mount` | /mnt/nzbvfs | The mount under test |
-| `--roots` | `$NZBVFS_BENCH_ROOTS`, else auto | Comma-separated directories under `--mount` to walk (`list`, `plan`, `run`); see Discovery |
 
 ## The sequential-unpaced pattern (WI-4485)
 
@@ -89,20 +88,6 @@ is cached in `<out>/catalogue.json` for that mount; a cached catalogue is truste
 until `--refresh`, so a release imported since then is found only after a refresh.
 An empty walk is not cached. The order is a seeded hash of each path, so the same
 seed picks the same releases. Fewer releases than `--streams` exits 2.
-
-When neither `library/` nor `complete/` exists, discovery walks `Movies/` and `TV/`
-instead, each qualifying file its own release, as under `library/` (WI-5164). This
-covers a non-nzbvfs mount such as a read-only `rclone mount :webdav:`. `--roots`
-(or `NZBVFS_BENCH_ROOTS`) names the directories to walk explicitly; each is treated
-like `library/` except `complete`, which keeps its per-directory rule. The catalogue
-cache is keyed on the mount and the roots.
-
-```sh
-# rclone/WebDAV mount with Movies/ and TV/; no nzbvfs API to scrape
-python -m nzbvfs_bench list --mount /mnt/4tnvme/nzbvfs/ether --out /out
-python -m nzbvfs_bench run  --mount /mnt/4tnvme/nzbvfs/ether --out /out --api "" \
-    --roots Movies,TV --duration 300
-```
 
 ## Bitrate (§3.3)
 
