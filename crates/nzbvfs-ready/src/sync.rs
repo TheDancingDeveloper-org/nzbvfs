@@ -449,8 +449,11 @@ impl<S: ByteSource> ReadySync<S> {
     /// result must not depend on which NNTP open finishes first.
     async fn apply_all(&self, mut items: Vec<ReadyItem>) -> Vec<Result<Applied, SyncError>> {
         items.sort_by(|a, b| a.slot.cmp(&b.slot));
-        let opened: Vec<Option<PreOpened>> = stream::iter(items.iter())
-            .map(|item| async move { self.pre_open(item).await })
+        // Owned items: a stream over `&ReadyItem` makes this future fail
+        // `tokio::spawn`'s higher-ranked `Send` check (the `nzbvfs` binary
+        // did not build).
+        let opened: Vec<Option<PreOpened>> = stream::iter(items.iter().cloned())
+            .map(|item| async move { self.pre_open(&item).await })
             .buffered(self.config.open_concurrency.max(1))
             .collect()
             .await;

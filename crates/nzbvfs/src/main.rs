@@ -34,6 +34,14 @@
 //! URL); `NZBVFS_READY_FEEDBACK_TOKEN_FILE` the verifier token for
 //! `/ready/feedback` (default: the read token). Tuning: see
 //! `nzbvfs_ready::config_from_env`.
+//!
+//! `NZBVFS_BUDGET_URL` (nzbvault's base URL) turns on the connection budget
+//! (WI-5520, ED-11, atlas client only): nzbvfs reports its socket demand per
+//! server to nzbvault's arbiter and opens only as many sockets as it is
+//! granted, urgent reads first. `NZBVFS_BUDGET_FLOOR` (default 8) is the
+//! grant per server while nzbvault cannot be reached. The token is
+//! `NZBVFS_BUDGET_TOKEN_FILE`, else the ready feedback token, else the ready
+//! read token. Unset, the pool behaves as before.
 
 use std::env;
 use std::fs;
@@ -547,11 +555,40 @@ async fn run() -> io::Result<()> {
     let nzb_nntp = || {
         NzbNntpArticleSource::with_depths(&servers, SourceConfig::default(), pipeline, stat_depth)
     };
-    let backend = match (client, cache.clone()) {
-        (NntpClient::Atlas, Some(cache)) => {
-            Backend::Cached(Fetcher::new(AtlasArticleSource::new(&servers), cache))
+    // WI-5520 (ED-11), off unless NZBVFS_BUDGET_URL is set: ask nzbvault's
+    // arbiter for NNTP sockets per server and open only as many as it grants
+    // (NZBVFS_BUDGET_FLOOR per server while it cannot be reached). Unset, the
+    // pool behaves exactly as before.
+    let budget = match nzbvfs_ready::budget_from_env()? {
+        Some(settings) if client == NntpClient::Atlas => {
+            let budget = Arc::new(nzbvfs_article::SocketBudget::new(settings.floor));
+            nzbvfs_article::telemetry::global().register_budget(budget.clone());
+            log::info!(
+                "nzbvfs: connection budget on (NZBVFS_BUDGET_URL={}): floor {} per server",
+                settings.url,
+                settings.floor
+            );
+            Some((budget, settings))
         }
-        (NntpClient::Atlas, None) => Backend::Direct(AtlasArticleSource::new(&servers)),
+        Some(_) => {
+            log::warn!(
+                "nzbvfs: NZBVFS_BUDGET_URL is set but the {client:?} client has no budget \
+                 gate; only the atlas client follows nzbvault's grants"
+            );
+            None
+        }
+        None => None,
+    };
+    let atlas = || {
+        let source = AtlasArticleSource::new(&servers);
+        match &budget {
+            Some((budget, _)) => source.with_budget(budget.clone()),
+            None => source,
+        }
+    };
+    let backend = match (client, cache.clone()) {
+        (NntpClient::Atlas, Some(cache)) => Backend::Cached(Fetcher::new(atlas(), cache)),
+        (NntpClient::Atlas, None) => Backend::Direct(atlas()),
         (NntpClient::A4f, Some(cache)) => {
             Backend::A4fCached(Fetcher::new(A4fArticleSource::new(&servers), cache))
         }
@@ -561,6 +598,10 @@ async fn run() -> io::Result<()> {
         }
         (NntpClient::NzbNntp, None) => Backend::NzbNntpDirect(nzb_nntp()),
     };
+    if let Some((budget, settings)) = budget {
+        let api = Arc::new(settings.client()) as Arc<dyn nzbvfs_ready::budget::BudgetApi>;
+        nzbvfs_ready::BudgetClient::new(budget, api).spawn()?;
+    }
     // WI-4501: urgent reads before read-ahead at the client's door. Off until
     // oversight's paced bench passes, and then the pre-WI-4501 path exactly.
     let fetch_priority = env_flag("NZBVFS_FETCH_PRIORITY", false)?;

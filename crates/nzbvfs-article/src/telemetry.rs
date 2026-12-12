@@ -249,6 +249,8 @@ pub struct Telemetry {
     provider_slots: Mutex<BTreeMap<String, (usize, Arc<AtomicUsize>)>>,
     /// WI-4519: article retries after a transient reply, by reason.
     retries: Mutex<BTreeMap<&'static str, u64>>,
+    /// WI-5520: the connection budget, when one is configured.
+    budget: Mutex<Option<Arc<crate::budget::SocketBudget>>>,
 }
 
 static GLOBAL: OnceLock<Telemetry> = OnceLock::new();
@@ -295,7 +297,14 @@ impl Telemetry {
             providers: Mutex::new(BTreeMap::new()),
             provider_slots: Mutex::new(BTreeMap::new()),
             retries: Mutex::new(BTreeMap::new()),
+            budget: Mutex::new(None),
         }
+    }
+
+    /// WI-5520: export this connection budget's gauges
+    /// (`nzbvfs_budget_*`). A later budget replaces it.
+    pub fn register_budget(&self, budget: Arc<crate::budget::SocketBudget>) {
+        *self.budget.lock().unwrap_or_else(|e| e.into_inner()) = Some(budget);
     }
 
     /// WI-4526: registers a priority wrapper's gauge source. Several wrappers
@@ -997,6 +1006,14 @@ impl Telemetry {
                 "nzbvfs_provider_cap{{provider=\"{}\"}} {cap}",
                 escape_label(provider)
             );
+        }
+        let budget = self
+            .budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(budget) = budget {
+            budget.render(&mut out);
         }
         out
     }

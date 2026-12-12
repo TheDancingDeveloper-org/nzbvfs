@@ -91,6 +91,28 @@ Settings: `NZBVFS_READY_TOKEN_FILE` (read token, required),
 `NZBVFS_READY_OPEN_CONCURRENCY` (2), `NZBVFS_READY_INTAKE_CONCURRENCY` (8),
 `NZBVFS_READY_RETRY_SECS` (60), `NZBVFS_READY_TIMEOUT_SECS` (60).
 
+### 3.2 Connection budget (WI-5520, ED-11)
+
+With `NZBVFS_BUDGET_URL` set (atlas client only), nzbvfs shares each provider
+account with the verifier through nzbvault's arbiter (nzbvault
+`docs/connection-budget.md`, v1). Per server it reports its demand: urgent
+and read-ahead requests in flight and queued, plus a keep-warm of 2 for 5 s
+after a reader's last request, capped at the configured connections. Intake
+and background work only asks for a trickle of 1 while nothing else does. It
+sends `PUT /budget/demand` (TTL 10 s) at least every 2 s while active, and at
+once when a request finds no socket granted. When it goes idle it sends one
+report of zeros and then stops. It reads `GET /budget/allowance?holder=engine`
+and keeps the sockets in use per server at or below the grant. A rising grant
+admits waiters (urgent, then read-ahead, then intake, then background). A
+falling grant admits nothing new and closes idle sockets. If nzbvault is
+unreachable, answers an error (such as `422`) or answers a version other than
+1, every server gets `NZBVFS_BUDGET_FLOOR` (default 8) so playback still
+starts. Token: `NZBVFS_BUDGET_TOKEN_FILE`, else the ready feedback token,
+else the ready read token. `NZBVFS_BUDGET_TIMEOUT_SECS` (2) is the timeout for
+each request. Metrics: `nzbvfs_budget_demand`, `nzbvfs_budget_grant`,
+`nzbvfs_budget_sockets{state="in_use"|"open"}`, `nzbvfs_budget_waiting`,
+`nzbvfs_budget_source`, `nzbvfs_budget_reports_total`.
+
 ## 4. Wire behaviour
 
 | Method | Behaviour |
