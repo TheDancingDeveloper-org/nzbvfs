@@ -6,9 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "nzbvfs"
+path = "src/lib.rs"
+
 [[bin]]
 name = "nzbvfs"
 path = "src/main.rs"
+
+[[bin]]
+name = "nzbvfs-probe"
+path = "src/bin/nzbvfs-probe.rs"
 
 [dependencies]
 atlas.workspace = true
@@ -22,7 +30,13 @@ nzbvfs-ready.workspace = true
 nzbvfs-sab.workspace = true
 nzbvfs-sync.workspace = true
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
-log = "0.4"
+flate2 = "1"
+log = { version = "0.4", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+
+[dev-dependencies]
+nzbvfs-fixture.workspace = true
+tempfile = "3"

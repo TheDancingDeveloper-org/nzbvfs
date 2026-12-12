@@ -304,8 +304,18 @@ async fn audit_loop(
     }
 }
 
+/// `nzbvfs probe ...` (WI-5513) runs the probe and exits before the server's
+/// logger and runtime start; anything else is the server.
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("probe") {
+        std::process::exit(nzbvfs::probe::run_cli(&args[1..]));
+    }
+    serve();
+}
+
 #[tokio::main]
-async fn main() {
+async fn serve() {
     init_logging();
     if let Err(error) = run().await {
         eprintln!("nzbvfs: {error}");
@@ -849,22 +859,35 @@ async fn run() -> io::Result<()> {
         None => None,
     };
 
+    // WI-5512 (ED-1), off unless NZBVFS_READY_URL is set: follow nzbvault's
+    // Ready API into the catalogue's ready tree.
+    let ready = nzbvfs_ready::config_from_env()?;
+    let ready_api: Option<Arc<dyn nzbvfs_ready::ReadyApi>> = ready
+        .as_ref()
+        .map(|ready| Arc::new(ready.client()) as Arc<dyn nzbvfs_ready::ReadyApi>);
+
     // WI-4500 POC, off unless NZBVFS_HTTP_LISTEN is set: the same tree over
     // read-only HTTP/WebDAV for an rclone mount. FUSE below stays the default.
     if let Some(listen) = env::var("NZBVFS_HTTP_LISTEN")
         .ok()
         .filter(|listen| !listen.trim().is_empty())
     {
-        let addr =
-            nzbvfs_http::start_from_env(catalogue.clone(), Arc::clone(&engine), listen.trim())
-                .await?;
+        // WI-5513 (ED-2): a ready path whose reads fail for good is reported
+        // to nzbvault's /ready/feedback, once per slot and binding rev.
+        let failures = ready_api.clone().map(|api| {
+            Arc::new(nzbvfs_ready::ReadFeedback::new(api)) as Arc<dyn nzbvfs_http::ReadyFailureSink>
+        });
+        let addr = nzbvfs_http::start_from_env_with(
+            catalogue.clone(),
+            Arc::clone(&engine),
+            listen.trim(),
+            failures,
+        )
+        .await?;
         eprintln!("nzbvfs: HTTP/WebDAV listening on {addr}");
     }
 
-    // WI-5512 (ED-1), off unless NZBVFS_READY_URL is set: follow nzbvault's
-    // Ready API into the catalogue's ready tree.
-    if let Some(ready) = nzbvfs_ready::config_from_env()? {
-        let api: Arc<dyn nzbvfs_ready::ReadyApi> = Arc::new(ready.client());
+    if let (Some(ready), Some(api)) = (ready, ready_api) {
         let sync = Arc::new(nzbvfs_ready::ReadySync::new(
             catalogue.clone(),
             Arc::clone(&engine),

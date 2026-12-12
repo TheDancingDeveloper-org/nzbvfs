@@ -14,11 +14,17 @@
 //! - [`paths`]: Ether-compatible slot paths.
 //! - [`deobfuscate`]: real names for an obfuscated posting from its PAR2.
 //! - [`ReadySync`]: the syncer.
+//! - [`facts`]: `nzbvfs probe`'s media facts (nzbvault's `ProbeFacts`),
+//!   from the same open path the syncer uses (WI-5513, ED-2).
+//! - [`ReadFeedback`]: tells nzbvault, once per slot and binding rev, about
+//!   a ready path whose reads fail for good (WI-5513, ED-2).
 //! - [`config_from_env`]: `NZBVFS_READY_URL`, `NZBVFS_READY_TOKEN_FILE`, ...
 
 pub mod api;
 mod client;
 pub mod deobfuscate;
+pub mod facts;
+mod feedback;
 pub mod paths;
 mod sync;
 
@@ -32,7 +38,11 @@ pub use api::{
     ReadyPage,
 };
 pub use client::HttpReadyApi;
-pub use sync::{Applied, ReadySync, SyncConfig, SyncError, SyncReport, choose_member};
+pub use feedback::ReadFeedback;
+pub use sync::{
+    Applied, OpenFailure, ReadySync, SyncConfig, SyncError, SyncReport, choose_member,
+    open_and_check,
+};
 
 /// Ready intake settings from the environment. `None` when
 /// `NZBVFS_READY_URL` is unset or empty (intake off).
