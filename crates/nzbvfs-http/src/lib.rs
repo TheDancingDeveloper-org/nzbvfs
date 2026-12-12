@@ -31,7 +31,7 @@ use std::time::Duration;
 
 pub use library::{
     BoxFuture, CatalogLibrary, Entry, FileReader, Kind, Library, LibraryError, READY_REBIND_GRACE,
-    READY_ROOT,
+    READY_ROOT, ReadyFailureReason, ReadyFailureSink, ReadyReadFailure,
 };
 pub use server::{HttpConfig, serve};
 
@@ -124,6 +124,17 @@ pub async fn start_from_env<S: ByteSource>(
     engine: Arc<Engine<S>>,
     listen: &str,
 ) -> io::Result<SocketAddr> {
+    start_from_env_with(catalog, engine, listen, None).await
+}
+
+/// [`start_from_env`], reporting ready-path reads that fail for good to
+/// `ready_failures` (WI-5513).
+pub async fn start_from_env_with<S: ByteSource>(
+    catalog: Catalog,
+    engine: Arc<Engine<S>>,
+    listen: &str,
+    ready_failures: Option<Arc<dyn ReadyFailureSink>>,
+) -> io::Result<SocketAddr> {
     let config = config_from_env()?;
     let listener = bind_checked(listen, &config).await?;
     let addr = listener.local_addr()?;
@@ -132,11 +143,11 @@ pub async fn start_from_env<S: ByteSource>(
             "nzbvfs-http: no NZBVFS_HTTP_TOKEN: serving unauthenticated, loopback only ({addr})"
         );
     }
-    let library = Arc::new(CatalogLibrary::new(
-        catalog,
-        engine,
-        tokio::runtime::Handle::current(),
-    ));
+    let mut library = CatalogLibrary::new(catalog, engine, tokio::runtime::Handle::current());
+    if let Some(sink) = ready_failures {
+        library = library.with_ready_failures(sink);
+    }
+    let library = Arc::new(library);
     tokio::spawn(async move {
         if let Err(error) = serve(listener, library, config).await {
             log::error!("nzbvfs-http: server stopped: {error}");

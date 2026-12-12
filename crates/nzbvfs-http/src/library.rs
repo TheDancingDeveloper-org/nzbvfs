@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use nzbvfs_catalog::{Catalog, CatalogError, EntryKind, ReadyFile, State};
+use nzbvfs_catalog::{Catalog, CatalogError, EntryKind, ReadyBinding, ReadyFile, State};
 use nzbvfs_engine::{ArticleError, ByteSource, Engine, Member as EngineMember, ReadError};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -101,8 +101,62 @@ pub const READY_ROOT: &str = "/ready";
 /// has been quiet this long (design §3.3, "rebind only while idle").
 pub const READY_REBIND_GRACE: Duration = Duration::from_secs(30);
 
+/// Why a read on a ready path failed for good (WI-5513, ED-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReadyFailureReason {
+    /// Articles are gone and nothing rebuilt them (missing, corrupt, repair
+    /// failed or not covered).
+    MissingArticles,
+    /// The stored layout does not cover the size the path serves.
+    SizeMismatch,
+}
+
+impl ReadyFailureReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReadyFailureReason::MissingArticles => "missing_articles",
+            ReadyFailureReason::SizeMismatch => "size_mismatch",
+        }
+    }
+
+    /// The reason a failed read gives, or `None` when asking again may work
+    /// (a timeout, a repair still running, a refused login).
+    pub fn of(error: &ReadError) -> Option<Self> {
+        match error {
+            ReadError::Article(ArticleError::Missing { .. } | ArticleError::Corrupt { .. })
+            | ReadError::Repair { .. }
+            | ReadError::RepairNotCovered => Some(ReadyFailureReason::MissingArticles),
+            ReadError::InvalidLayout { .. } | ReadError::OutOfRange { .. } => {
+                Some(ReadyFailureReason::SizeMismatch)
+            }
+            ReadError::Article(_) | ReadError::RepairPending { .. } => None,
+        }
+    }
+}
+
+/// A ready path whose read failed for good: the binding it served, why, and
+/// the layout's size when that is the trouble.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadyReadFailure {
+    /// The served path (`/ready/...`).
+    pub path: String,
+    pub binding: ReadyBinding,
+    pub reason: ReadyFailureReason,
+    /// The member's size by its layout, for a size mismatch found at open.
+    pub actual_size: Option<u64>,
+    pub detail: String,
+}
+
+/// Told about every ready-path read that fails for good. It is called on the
+/// read path, so it must not block: queue the work and return. Repeats (each
+/// retry of a broken read) arrive too; deduplication is the sink's job.
+pub trait ReadyFailureSink: Send + Sync + 'static {
+    fn read_failed(&self, failure: ReadyReadFailure);
+}
+
 /// The member a ready path is serving, kept while readers use it.
 struct ReadyPin<S: ByteSource> {
+    binding: ReadyBinding,
     sha: String,
     member_index: u32,
     member: Arc<EngineMember<S>>,
@@ -168,6 +222,7 @@ pub struct CatalogLibrary<S: ByteSource> {
     active: Active,
     pins: ReadyPins<S>,
     grace: Duration,
+    failures: Option<Arc<dyn ReadyFailureSink>>,
 }
 
 impl<S: ByteSource> CatalogLibrary<S> {
@@ -180,7 +235,14 @@ impl<S: ByteSource> CatalogLibrary<S> {
             active: Active::default(),
             pins: Arc::new(Mutex::new(HashMap::new())),
             grace: READY_REBIND_GRACE,
+            failures: None,
         }
+    }
+
+    /// Report ready-path reads that fail for good to `sink` (WI-5513).
+    pub fn with_ready_failures(mut self, sink: Arc<dyn ReadyFailureSink>) -> Self {
+        self.failures = Some(sink);
+        self
     }
 
     /// Override [`READY_REBIND_GRACE`] (tests).
@@ -221,14 +283,21 @@ impl<S: ByteSource> CatalogLibrary<S> {
             .cloned()
             .ok_or_else(|| LibraryError::new(false, format!("{path}: member {index} missing")))?;
         if member.size() != file.binding.size {
-            return Err(LibraryError::new(
-                false,
-                format!(
-                    "{path}: catalogue size {} differs from the layout's {}",
-                    file.binding.size,
-                    member.size()
-                ),
-            ));
+            let detail = format!(
+                "{path}: catalogue size {} differs from the layout's {}",
+                file.binding.size,
+                member.size()
+            );
+            if let Some(sink) = &self.failures {
+                sink.read_failed(ReadyReadFailure {
+                    path: path.to_string(),
+                    binding: file.binding.clone(),
+                    reason: ReadyFailureReason::SizeMismatch,
+                    actual_size: Some(member.size()),
+                    detail: detail.clone(),
+                });
+            }
+            return Err(LibraryError::new(false, detail));
         }
         Ok((member, release_id))
     }
@@ -263,12 +332,13 @@ impl<S: ByteSource> CatalogLibrary<S> {
                         pin.release_id.clone(),
                         pin.sha.clone(),
                         pin.size,
+                        pin.binding.clone(),
                     ))
                 }
                 _ => None,
             }
         };
-        let (member, release_id, sha, size) = match pinned {
+        let (member, release_id, sha, size, binding) = match pinned {
             Some(pinned) => pinned,
             None => {
                 let Some(file) = file else {
@@ -286,12 +356,14 @@ impl<S: ByteSource> CatalogLibrary<S> {
                             pin.release_id.clone(),
                             pin.sha.clone(),
                             pin.size,
+                            pin.binding.clone(),
                         )
                     }
                     _ => {
                         pins.insert(
                             path.to_string(),
                             ReadyPin {
+                                binding: file.binding.clone(),
                                 sha: file.binding.nzb_sha256.clone(),
                                 member_index: file.binding.member_index,
                                 member: member.clone(),
@@ -305,8 +377,9 @@ impl<S: ByteSource> CatalogLibrary<S> {
                         (
                             member,
                             release_id,
-                            file.binding.nzb_sha256,
+                            file.binding.nzb_sha256.clone(),
                             file.binding.size,
+                            file.binding,
                         )
                     }
                 }
@@ -317,13 +390,12 @@ impl<S: ByteSource> CatalogLibrary<S> {
             path: path.to_string(),
             sha,
         };
-        Ok(Some(self.reader(
-            member,
-            size,
-            None,
-            release_id,
-            Some(guard),
-        )))
+        let mut reader = self.catalog_reader(member, size, None, release_id, Some(guard));
+        reader.ready = self
+            .failures
+            .clone()
+            .map(|sink| (path.to_string(), binding, sink));
+        Ok(Some(Box::new(reader)))
     }
 
     fn reader(
@@ -334,13 +406,24 @@ impl<S: ByteSource> CatalogLibrary<S> {
         release_id: String,
         pin: Option<PinGuard<S>>,
     ) -> Box<dyn FileReader> {
+        Box::new(self.catalog_reader(member, size, member_id, release_id, pin))
+    }
+
+    fn catalog_reader(
+        &self,
+        member: Arc<EngineMember<S>>,
+        size: u64,
+        member_id: Option<i64>,
+        release_id: String,
+        pin: Option<PinGuard<S>>,
+    ) -> CatalogReader<S> {
         *self
             .active
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(release_id.clone())
             .or_default() += 1;
-        Box::new(CatalogReader {
+        CatalogReader {
             member,
             size,
             member_id,
@@ -349,7 +432,8 @@ impl<S: ByteSource> CatalogLibrary<S> {
             active: self.active.clone(),
             runtime: self.runtime.clone(),
             _pin: pin,
-        })
+            ready: None,
+        }
     }
 
     /// Catalogue calls take a SQLite lock and rebuild the namespace: keep them
@@ -576,6 +660,8 @@ struct CatalogReader<S: ByteSource> {
     runtime: tokio::runtime::Handle,
     /// Holds a ready path on this member until the reader goes away.
     _pin: Option<PinGuard<S>>,
+    /// A ready path's served path, binding and failure sink.
+    ready: Option<(String, ReadyBinding, Arc<dyn ReadyFailureSink>)>,
 }
 
 impl<S: ByteSource> FileReader for CatalogReader<S> {
@@ -614,6 +700,17 @@ impl<S: ByteSource> FileReader for CatalogReader<S> {
                                 "nzbvfs-http: cannot mark title_id={member_id} suspect: {mark}"
                             );
                         }
+                    }
+                    if let Some((path, binding, sink)) = &self.ready
+                        && let Some(reason) = ReadyFailureReason::of(&error)
+                    {
+                        sink.read_failed(ReadyReadFailure {
+                            path: path.clone(),
+                            binding: binding.clone(),
+                            reason,
+                            actual_size: None,
+                            detail: error.to_string(),
+                        });
                     }
                     let retryable = matches!(
                         error,

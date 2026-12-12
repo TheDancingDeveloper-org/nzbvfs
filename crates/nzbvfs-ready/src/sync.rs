@@ -27,7 +27,7 @@ use nzbvfs_catalog::{
     Catalog, CatalogError, ReadyBinding, ReadyFailure, ReadyNzb, ready_release_id,
 };
 use nzbvfs_engine::completeness::{self, Verdict};
-use nzbvfs_engine::{ByteSource, Engine, Layout, OpenError};
+use nzbvfs_engine::{ByteSource, Engine, Layout, OpenError, Release};
 use nzbvfs_nzb::Nzb;
 use sha2::{Digest, Sha256};
 
@@ -179,7 +179,7 @@ const VIDEO_EXTENSIONS: [&str; 10] = [
     "mkv", "mp4", "m4v", "avi", "ts", "m2ts", "mov", "wmv", "mpg", "webm",
 ];
 
-fn is_video(name: &str) -> bool {
+pub(crate) fn is_video(name: &str) -> bool {
     name.rsplit_once('.')
         .is_some_and(|(_, ext)| VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
@@ -696,11 +696,11 @@ impl<S: ByteSource> ReadySync<S> {
             ))
         })
         .await
-        .unwrap_or_else(|error| Opened::Transient(format!("open task: {error}")));
+        .unwrap_or_else(|error| Err(OpenFailure::Transient(format!("open task: {error}"))));
         match opened {
-            Opened::Layout(layout) => Ok((*layout, bytes, name)),
-            Opened::Transient(error) => Err(Applied::Retry { error }),
-            Opened::Unrecoverable(error) => Err(self.unrecoverable(item, sha, error).await),
+            Ok(release) => Ok((release.layout().clone(), bytes, name)),
+            Err(OpenFailure::Transient(error)) => Err(Applied::Retry { error }),
+            Err(failure) => Err(self.unrecoverable(item, sha, failure.to_string()).await),
         }
     }
 
@@ -729,25 +729,46 @@ impl<S: ByteSource> ReadySync<S> {
     }
 }
 
-enum Opened {
-    Layout(Box<Layout>),
+/// Why [`open_and_check`] did not give a release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenFailure {
+    /// The provider did not answer in time: asking again may work.
     Transient(String),
-    Unrecoverable(String),
+    /// The engine refused the release.
+    Open(OpenError),
+    /// Articles are missing that the PAR2 set cannot rebuild (the intake
+    /// completeness verdict).
+    Incomplete(String),
+}
+
+impl std::fmt::Display for OpenFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenFailure::Transient(error) | OpenFailure::Incomplete(error) => f.write_str(error),
+            OpenFailure::Open(error) => write!(f, "open: {error}"),
+        }
+    }
 }
 
 /// `Engine::open_named` and the intake completeness check (the SAB intake's
-/// two steps). Only a transient provider answer is worth retrying.
-async fn open_and_check<S: ByteSource>(
+/// two steps), after naming an obfuscated posting's files from its PAR2.
+/// The ready intake and `nzbvfs probe` both open through here, so the layout
+/// a probe reports is the one the ready tree serves. Only
+/// [`OpenFailure::Transient`] is worth retrying.
+///
+/// The engine's open future is not `Send`: run this on a blocking thread
+/// (`Handle::block_on`) when the caller needs a `Send` future.
+pub async fn open_and_check<S: ByteSource>(
     engine: Arc<Engine<S>>,
     release_id: String,
     name: String,
     mut nzb: Nzb,
     concurrency: usize,
-) -> Opened {
+) -> Result<Arc<Release<S>>, OpenFailure> {
     match crate::deobfuscate::deobfuscate(engine.source().as_ref(), &mut nzb).await {
         Ok(_) => {}
         Err(error) if error.is_transient() => {
-            return Opened::Transient(format!("deobfuscate: {error}"));
+            return Err(OpenFailure::Transient(format!("deobfuscate: {error}")));
         }
         // A missing PAR2 or head article: the open below gives the verdict.
         Err(error) => log::warn!("nzbvfs-ready: {name}: deobfuscation skipped: {error}"),
@@ -755,22 +776,21 @@ async fn open_and_check<S: ByteSource>(
     let release = match engine.open_named(&release_id, &name, &nzb).await {
         Ok(release) => release,
         Err(OpenError::Article(error)) if error.is_transient() => {
-            return Opened::Transient(format!("open: {error}"));
+            return Err(OpenFailure::Transient(format!("open: {error}")));
         }
-        Err(error) => return Opened::Unrecoverable(format!("open: {error}")),
+        Err(error) => return Err(OpenFailure::Open(error)),
     };
-    let layout = release.layout().clone();
     let report = completeness::check_intake_for(
         engine.source().as_ref(),
-        &layout,
+        release.layout(),
         concurrency,
         None,
         &engine.stream_settings(),
     )
     .await;
     match report.verdict {
-        Verdict::Unrecoverable { message } => Opened::Unrecoverable(message),
-        _ => Opened::Layout(Box::new(layout)),
+        Verdict::Unrecoverable { message } => Err(OpenFailure::Incomplete(message)),
+        _ => Ok(release),
     }
 }
 
