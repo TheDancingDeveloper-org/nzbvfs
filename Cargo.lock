@@ -2487,6 +2487,7 @@ dependencies = [
  "nzbvfs-engine",
  "nzbvfs-fuse",
  "nzbvfs-http",
+ "nzbvfs-ready",
  "nzbvfs-sab",
  "nzbvfs-sync",
  "serde",
@@ -2645,6 +2646,29 @@ dependencies = [
  "nzbvfs-fixture",
  "quick-xml",
  "tempfile",
+]
+
+[[package]]
+name = "nzbvfs-ready"
+version = "0.1.0"
+dependencies = [
+ "atlas",
+ "futures-util",
+ "log",
+ "md-5 0.10.6",
+ "nzbvfs-article",
+ "nzbvfs-catalog",
+ "nzbvfs-engine",
+ "nzbvfs-fixture",
+ "nzbvfs-http",
+ "nzbvfs-nzb",
+ "par-rs",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "ureq",
 ]
 
 [[package]]

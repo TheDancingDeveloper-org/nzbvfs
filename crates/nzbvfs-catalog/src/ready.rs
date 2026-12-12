@@ -1,0 +1,567 @@
+//! The ready tree (WI-5512, ED-1): slots bound by nzbvault's Ready API.
+//!
+//! A slot is one playable title (a movie, or one episode) bound to one NZB
+//! and one member of it. The tree is slot -> nzb sha -> member: an opened NZB
+//! (`ready_nzbs`) carries the layout, so every slot on it, and every restart,
+//! serves it without NNTP. Paths are relative to the ready root, which
+//! nzbvfs-http mounts at `/ready`. This namespace never mixes with the SAB
+//! `members` rows: SAB history, the auditor and the library sync never see it.
+//!
+//! A bind replaces a slot's row in one transaction, so a reader sees either
+//! the old binding or the new one, never a half. Keeping an *open* reader on
+//! the old member until it closes is the server's job (it holds the old
+//! member), not the catalogue's.
+
+use std::collections::BTreeMap;
+
+use nzbvfs_engine::Layout;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::catalog::Catalog;
+use crate::error::{CatalogError, Result, is_unique_violation};
+use crate::model::{DirEntry, EntryKind, Stat};
+use crate::path::{ancestors, name, normalize, parent, within};
+
+/// The top-level directories the ready tree always shows, even empty, as
+/// Ether's `/ready` did.
+pub const READY_ROOTS: [&str; 2] = ["/Movies", "/TV"];
+
+/// One slot's binding: where it sits in the tree and which member serves it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadyBinding {
+    /// nzbvault's slot id.
+    pub slot: String,
+    /// The path under the ready root, e.g. `/Movies/Heat (1995)/Heat (1995).mkv`.
+    pub path: String,
+    /// The title the top directory belongs to (`Movies/<dir>` or `TV/<dir>`).
+    pub title_key: String,
+    pub release_id: String,
+    pub nzb_sha256: String,
+    pub member_index: u32,
+    /// The member's exact size, from the layout.
+    pub size: u64,
+    pub mtime: i64,
+    pub binding_rev: i64,
+}
+
+/// An opened NZB, stored once and shared by every slot bound to it.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadyNzb<'a> {
+    pub sha256: &'a str,
+    pub nzb_blob: &'a [u8],
+    pub layout: &'a Layout,
+    pub release_name: &'a str,
+}
+
+/// A bound file with what a reader needs to reopen its member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadyFile {
+    pub binding: ReadyBinding,
+    pub nzb_blob: Vec<u8>,
+    pub layout_json: String,
+    pub release_name: String,
+}
+
+impl ReadyFile {
+    /// The engine cache key for this file's NZB. Keyed by the sha, so a
+    /// rebind to another NZB never reuses the old release, and two slots on
+    /// one NZB share one open release.
+    pub fn engine_release_id(&self) -> String {
+        ready_release_id(&self.binding.nzb_sha256)
+    }
+
+    pub fn layout(&self) -> Result<Layout> {
+        Layout::from_json(&self.layout_json).map_err(CatalogError::from)
+    }
+}
+
+/// The engine release id the ready tree uses for an NZB.
+pub fn ready_release_id(sha256: &str) -> String {
+    format!("ready:{sha256}")
+}
+
+/// A binding that could not be published, remembered so it is not re-opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadyFailure {
+    pub slot: String,
+    pub nzb_sha256: String,
+    pub binding_rev: i64,
+    pub error: String,
+    pub failed_at: i64,
+    /// A transient failure, to be retried from `item_json`.
+    pub retry: bool,
+    /// The upstream item, kept for a retry.
+    pub item_json: Option<String>,
+}
+
+const SLOT_COLUMNS: &str =
+    "slot, path, title_key, release_id, nzb_sha256, member_index, size, mtime, binding_rev";
+
+fn binding_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ReadyBinding, i64, i64)> {
+    Ok((
+        ReadyBinding {
+            slot: row.get(0)?,
+            path: row.get(1)?,
+            title_key: row.get(2)?,
+            release_id: row.get(3)?,
+            nzb_sha256: row.get(4)?,
+            member_index: 0,
+            size: 0,
+            mtime: row.get(7)?,
+            binding_rev: row.get(8)?,
+        },
+        row.get(5)?,
+        row.get(6)?,
+    ))
+}
+
+const FAILURE_COLUMNS: &str = "slot, nzb_sha256, binding_rev, error, failed_at, retry, item_json";
+
+fn failure_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReadyFailure> {
+    Ok(ReadyFailure {
+        slot: row.get(0)?,
+        nzb_sha256: row.get(1)?,
+        binding_rev: row.get(2)?,
+        error: row.get(3)?,
+        failed_at: row.get(4)?,
+        retry: row.get(5)?,
+        item_json: row.get(6)?,
+    })
+}
+
+fn finish_binding((mut binding, index, size): (ReadyBinding, i64, i64)) -> Result<ReadyBinding> {
+    binding.member_index = u32::try_from(index)
+        .map_err(|_| CatalogError::Corrupt(format!("bad member index for {:?}", binding.slot)))?;
+    binding.size = u64::try_from(size)
+        .map_err(|_| CatalogError::Corrupt(format!("negative size for {:?}", binding.slot)))?;
+    Ok(binding)
+}
+
+impl Catalog {
+    /// The layout and release name of an NZB already opened for the ready
+    /// tree, so a bind (or a restart) needs no NNTP to reuse it.
+    pub fn ready_nzb_layout(&self, sha256: &str) -> Result<Option<(Layout, String)>> {
+        let connection = self.lock()?;
+        let row: Option<(String, String)> = connection
+            .query_row(
+                "SELECT layout_json, release_name FROM ready_nzbs WHERE sha256 = ?1",
+                [sha256],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(json, name)| Ok((Layout::from_json(&json)?, name)))
+            .transpose()
+    }
+
+    /// Bind (or rebind) a slot in one transaction. `nzb` stores the opened
+    /// NZB when it is new; it may be `None` when the sha is already stored.
+    /// The member's size must equal the layout's, so the tree only ever
+    /// advertises the exact size a read returns. A path another slot owns is
+    /// [`CatalogError::AlreadyExists`]; nothing changes then.
+    pub fn ready_bind(&self, binding: &ReadyBinding, nzb: Option<ReadyNzb<'_>>) -> Result<()> {
+        let path = normalize(&binding.path)?;
+        if path == "/" || READY_ROOTS.contains(&path.as_str()) {
+            return Err(CatalogError::InvalidPath(format!(
+                "{path:?} cannot be a ready file"
+            )));
+        }
+        if binding.slot.is_empty() || binding.nzb_sha256.is_empty() {
+            return Err(CatalogError::InvalidPath(
+                "a ready binding needs a slot and an NZB sha".into(),
+            ));
+        }
+        if let Some(nzb) = nzb
+            && nzb.sha256 != binding.nzb_sha256
+        {
+            return Err(CatalogError::Corrupt(format!(
+                "binding for {:?} names NZB {} but carries {}",
+                binding.slot, binding.nzb_sha256, nzb.sha256
+            )));
+        }
+        let size = i64::try_from(binding.size)
+            .map_err(|_| CatalogError::InvalidPath("size does not fit sqlite".into()))?;
+        let new_layout = nzb
+            .map(|nzb| nzb.layout.to_json().map_err(CatalogError::from))
+            .transpose()?;
+
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let (Some(nzb), Some(json)) = (nzb, new_layout.as_ref()) {
+            tx.execute(
+                "INSERT INTO ready_nzbs (sha256, nzb_blob, layout_json, release_name, opened_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(sha256) DO UPDATE SET
+                     nzb_blob = excluded.nzb_blob, layout_json = excluded.layout_json,
+                     release_name = excluded.release_name",
+                params![
+                    nzb.sha256,
+                    nzb.nzb_blob,
+                    json,
+                    nzb.release_name,
+                    binding.mtime
+                ],
+            )?;
+        }
+        let json: Option<String> = tx
+            .query_row(
+                "SELECT layout_json FROM ready_nzbs WHERE sha256 = ?1",
+                [&binding.nzb_sha256],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(json) = json else {
+            return Err(CatalogError::NotFound(format!(
+                "ready NZB {}",
+                binding.nzb_sha256
+            )));
+        };
+        let layout = Layout::from_json(&json)?;
+        let member = layout
+            .members
+            .get(binding.member_index as usize)
+            .ok_or_else(|| {
+                CatalogError::Corrupt(format!(
+                    "NZB {} has no member {}",
+                    binding.nzb_sha256, binding.member_index
+                ))
+            })?;
+        if member.size != binding.size {
+            return Err(CatalogError::Corrupt(format!(
+                "slot {:?}: size {} differs from the layout's {}",
+                binding.slot, binding.size, member.size
+            )));
+        }
+        check_ready_destination(&tx, &path, &binding.slot)?;
+        let written = tx.execute(
+            "INSERT INTO ready_slots
+                 (slot, path, title_key, release_id, nzb_sha256, member_index, size, mtime, binding_rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(slot) DO UPDATE SET
+                 path = excluded.path, title_key = excluded.title_key,
+                 release_id = excluded.release_id, nzb_sha256 = excluded.nzb_sha256,
+                 member_index = excluded.member_index, size = excluded.size,
+                 mtime = excluded.mtime, binding_rev = excluded.binding_rev",
+            params![
+                binding.slot,
+                path,
+                binding.title_key,
+                binding.release_id,
+                binding.nzb_sha256,
+                i64::from(binding.member_index),
+                size,
+                binding.mtime,
+                binding.binding_rev,
+            ],
+        );
+        match written {
+            Ok(_) => {}
+            Err(error) if is_unique_violation(&error) => {
+                return Err(CatalogError::AlreadyExists(path));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        tx.execute(
+            "DELETE FROM ready_failures WHERE slot = ?1",
+            [&binding.slot],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove a slot. Returns whether it was bound. A remembered failure for
+    /// the slot is forgotten. Its NZB stays until
+    /// [`Catalog::ready_collect_nzbs`], so a slot bound to it later in the
+    /// same pass reuses it without NNTP.
+    pub fn ready_unbind(&self, slot: &str) -> Result<bool> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = tx.execute("DELETE FROM ready_slots WHERE slot = ?1", [slot])?;
+        tx.execute("DELETE FROM ready_failures WHERE slot = ?1", [slot])?;
+        tx.commit()?;
+        Ok(removed > 0)
+    }
+
+    /// Delete every stored NZB no slot is bound to. Returns how many went.
+    pub fn ready_collect_nzbs(&self) -> Result<usize> {
+        let connection = self.lock()?;
+        Ok(connection.execute(
+            "DELETE FROM ready_nzbs
+             WHERE NOT EXISTS (SELECT 1 FROM ready_slots s WHERE s.nzb_sha256 = ready_nzbs.sha256)",
+            [],
+        )?)
+    }
+
+    /// One slot's binding.
+    pub fn ready_slot(&self, slot: &str) -> Result<Option<ReadyBinding>> {
+        let connection = self.lock()?;
+        let sql = format!("SELECT {SLOT_COLUMNS} FROM ready_slots WHERE slot = ?1");
+        let row = connection.query_row(&sql, [slot], binding_row).optional()?;
+        row.map(finish_binding).transpose()
+    }
+
+    /// Every bound slot, in slot order.
+    pub fn ready_slots(&self) -> Result<Vec<ReadyBinding>> {
+        let connection = self.lock()?;
+        let sql = format!("SELECT {SLOT_COLUMNS} FROM ready_slots ORDER BY slot");
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([], binding_row)?;
+        rows.map(|row| finish_binding(row?)).collect()
+    }
+
+    /// Whether a slot of another title already owns `dir` (compared without
+    /// case, as a case-insensitive client sees it) or anything under it.
+    pub fn ready_dir_owned_by_other(&self, dir: &str, title_key: &str) -> Result<bool> {
+        let dir = normalize(dir)?.to_lowercase();
+        let connection = self.lock()?;
+        let mut statement = connection.prepare("SELECT path, title_key FROM ready_slots")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let owner: String = row.get(1)?;
+            if owner != title_key && within(&path.to_lowercase(), &dir) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Remember that a binding could not be published.
+    pub fn ready_record_failure(&self, failure: &ReadyFailure) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO ready_failures
+                 (slot, nzb_sha256, binding_rev, error, failed_at, retry, item_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(slot) DO UPDATE SET nzb_sha256 = excluded.nzb_sha256,
+                 binding_rev = excluded.binding_rev, error = excluded.error,
+                 failed_at = excluded.failed_at, retry = excluded.retry,
+                 item_json = excluded.item_json",
+            params![
+                failure.slot,
+                failure.nzb_sha256,
+                failure.binding_rev,
+                failure.error,
+                failure.failed_at,
+                failure.retry,
+                failure.item_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The remembered failure for a slot, if any.
+    pub fn ready_failure(&self, slot: &str) -> Result<Option<ReadyFailure>> {
+        let connection = self.lock()?;
+        let row = connection
+            .query_row(
+                &format!("SELECT {FAILURE_COLUMNS} FROM ready_failures WHERE slot = ?1"),
+                [slot],
+                failure_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Every remembered failure, in slot order.
+    pub fn ready_failures(&self) -> Result<Vec<ReadyFailure>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT {FAILURE_COLUMNS} FROM ready_failures ORDER BY slot"
+        ))?;
+        let rows = statement.query_map([], failure_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Forget a failure (the slot was unbound upstream).
+    pub fn ready_forget_failure(&self, slot: &str) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute("DELETE FROM ready_failures WHERE slot = ?1", [slot])?;
+        Ok(())
+    }
+
+    /// The last applied `/ready/changes` sequence, or `None` before the first
+    /// full sync has completed.
+    pub fn ready_seq(&self) -> Result<Option<i64>> {
+        let connection = self.lock()?;
+        Ok(connection
+            .query_row("SELECT seq FROM ready_sync WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Store the applied sequence.
+    pub fn set_ready_seq(&self, seq: i64, at: i64) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO ready_sync (id, seq, updated_at) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET seq = excluded.seq, updated_at = excluded.updated_at",
+            params![seq, at],
+        )?;
+        Ok(())
+    }
+
+    /// Forget the sequence, so the next sync is a full one.
+    pub fn clear_ready_seq(&self) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute("DELETE FROM ready_sync", [])?;
+        Ok(())
+    }
+
+    /// Stat a path of the ready tree (relative to its root).
+    pub fn ready_stat(&self, path: &str) -> Result<Option<Stat>> {
+        let path = normalize(path)?;
+        let connection = self.lock()?;
+        let namespace = ready_namespace(&connection)?;
+        if let Some(file) = namespace.files.get(&path) {
+            return Ok(Some(file.clone()));
+        }
+        Ok(namespace.dirs.get(&path).map(|mtime| Stat {
+            path: path.clone(),
+            kind: EntryKind::Dir,
+            size: 0,
+            mtime: *mtime,
+        }))
+    }
+
+    /// List a directory of the ready tree, sorted by name. `None` for an
+    /// absent path or a file.
+    pub fn ready_list_dir(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
+        let path = normalize(path)?;
+        let connection = self.lock()?;
+        let namespace = ready_namespace(&connection)?;
+        if !namespace.dirs.contains_key(&path) {
+            return Ok(None);
+        }
+        let mut children: BTreeMap<String, DirEntry> = BTreeMap::new();
+        for (child, stat) in &namespace.files {
+            if parent(child) == Some(path.as_str())
+                && let Some(child_name) = name(child)
+            {
+                children.insert(
+                    child_name.to_string(),
+                    DirEntry {
+                        name: child_name.to_string(),
+                        path: child.clone(),
+                        kind: EntryKind::File,
+                        size: stat.size,
+                        mtime: stat.mtime,
+                    },
+                );
+            }
+        }
+        for (child, mtime) in &namespace.dirs {
+            if child != &path
+                && parent(child) == Some(path.as_str())
+                && let Some(child_name) = name(child)
+            {
+                children.insert(
+                    child_name.to_string(),
+                    DirEntry {
+                        name: child_name.to_string(),
+                        path: child.clone(),
+                        kind: EntryKind::Dir,
+                        size: 0,
+                        mtime: *mtime,
+                    },
+                );
+            }
+        }
+        Ok(Some(children.into_values().collect()))
+    }
+
+    /// The file bound at a ready path, with its NZB and layout.
+    pub fn ready_file(&self, path: &str) -> Result<Option<ReadyFile>> {
+        let path = normalize(path)?;
+        let connection = self.lock()?;
+        let row = connection
+            .query_row(
+                "SELECT s.slot, s.path, s.title_key, s.release_id, s.nzb_sha256, s.member_index,
+                        s.size, s.mtime, s.binding_rev, n.nzb_blob, n.layout_json, n.release_name
+                 FROM ready_slots s JOIN ready_nzbs n ON n.sha256 = s.nzb_sha256
+                 WHERE s.path = ?1",
+                [&path],
+                |row| {
+                    Ok((
+                        binding_row(row)?,
+                        row.get::<_, Vec<u8>>(9)?,
+                        row.get::<_, String>(10)?,
+                        row.get::<_, String>(11)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(|(binding, nzb_blob, layout_json, release_name)| {
+            Ok(ReadyFile {
+                binding: finish_binding(binding)?,
+                nzb_blob,
+                layout_json,
+                release_name,
+            })
+        })
+        .transpose()
+    }
+}
+
+/// A slot's path must not equal another slot's, sit under another slot's
+/// file, or have another slot's file under it.
+fn check_ready_destination(connection: &Connection, path: &str, slot: &str) -> Result<()> {
+    let mut statement = connection.prepare("SELECT slot, path FROM ready_slots")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let other: String = row.get(0)?;
+        let existing: String = row.get(1)?;
+        if other == slot {
+            continue;
+        }
+        if existing == path || within(&existing, path) {
+            return Err(CatalogError::AlreadyExists(path.to_string()));
+        }
+        if within(path, &existing) {
+            return Err(CatalogError::NotADirectory(existing));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ReadyNamespace {
+    files: BTreeMap<String, Stat>,
+    dirs: BTreeMap<String, i64>,
+}
+
+fn ready_namespace(connection: &Connection) -> Result<ReadyNamespace> {
+    let mut namespace = ReadyNamespace::default();
+    namespace.dirs.insert("/".into(), 0);
+    for root in READY_ROOTS {
+        namespace.dirs.insert(root.into(), 0);
+    }
+    let mut statement = connection.prepare("SELECT path, size, mtime FROM ready_slots")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let size: i64 = row.get(1)?;
+        let mtime: i64 = row.get(2)?;
+        let size = u64::try_from(size)
+            .map_err(|_| CatalogError::Corrupt(format!("negative size for {path:?}")))?;
+        if !path.starts_with('/') {
+            return Err(CatalogError::Corrupt(format!(
+                "stored ready path is not absolute: {path:?}"
+            )));
+        }
+        for directory in ancestors(&path) {
+            let dir = namespace.dirs.entry(directory).or_default();
+            *dir = (*dir).max(mtime);
+        }
+        namespace.files.insert(
+            path.clone(),
+            Stat {
+                path,
+                kind: EntryKind::File,
+                size,
+                mtime,
+            },
+        );
+    }
+    Ok(namespace)
+}

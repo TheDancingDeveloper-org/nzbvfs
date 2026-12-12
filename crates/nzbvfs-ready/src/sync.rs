@@ -1,0 +1,803 @@
+//! The syncer: keeps the catalogue's ready tree equal to nzbvault's bound
+//! slots.
+//!
+//! - **Full sync** (no stored sequence, or `410 Gone`): read `X-Ready-Seq`,
+//!   page `/ready`, bind every item, unbind every stored slot nzbvault no
+//!   longer lists, then store the sequence. A page whose ETag still matches
+//!   (`304`) is not re-read: its slots are the ones it listed last time.
+//! - **Delta sync**: follow `/ready/changes` from the stored sequence, one
+//!   page at a time, storing `next_seq` after each page is applied. A restart
+//!   resumes from there; a slot whose NZB is already stored rebinds from its
+//!   stored layout without NNTP.
+//! - **Bind**: fetch the NZB by sha, check the sha, `Engine::open_named`,
+//!   the intake completeness check, pick the member, publish it at its slot
+//!   path with the layout's exact size. An unrecoverable NZB is not published
+//!   and is reported to `/ready/feedback`.
+//!
+//! A transient failure (nzbvault or the provider did not answer) never loses
+//! a binding: it is stored with its item and retried on later passes.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use futures_util::stream;
+use nzbvfs_catalog::{
+    Catalog, CatalogError, ReadyBinding, ReadyFailure, ReadyNzb, ready_release_id,
+};
+use nzbvfs_engine::completeness::{self, Verdict};
+use nzbvfs_engine::{ByteSource, Engine, Layout, OpenError};
+use nzbvfs_nzb::Nzb;
+use sha2::{Digest, Sha256};
+
+use crate::api::{
+    ApiError, ChangesOutcome, Feedback, ListOutcome, PLANNER, ReadyApi, ReadyChange, ReadyItem,
+};
+use crate::paths::{ready_ext, slot_path};
+
+/// Tuning for the syncer.
+#[derive(Clone, Debug)]
+pub struct SyncConfig {
+    /// Items per `/ready` or `/ready/changes` page (nzbvault caps at 2000).
+    pub page_limit: usize,
+    /// Slots opened at once.
+    pub open_concurrency: usize,
+    /// STATs in flight per intake check.
+    pub intake_concurrency: usize,
+    /// How long a transiently failed slot waits before its next try.
+    pub retry_after: Duration,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        SyncConfig {
+            page_limit: 500,
+            open_concurrency: 2,
+            intake_concurrency: 8,
+            retry_after: Duration::from_secs(60),
+        }
+    }
+}
+
+/// What applying one item did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// Published (bound or rebound) at `path`.
+    Bound { path: String, opened: bool },
+    /// Already bound to this sha and rev, or already failed for it.
+    Unchanged,
+    /// Not published, final for this binding. `reported` says whether
+    /// nzbvault was told.
+    Failed { error: String, reported: bool },
+    /// Not published this time; retried later.
+    Retry { error: String },
+}
+
+/// Counts from one sync pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub full: bool,
+    pub bound: usize,
+    pub opened: usize,
+    pub unchanged: usize,
+    pub unbound: usize,
+    pub failed: usize,
+    pub retry: usize,
+    /// The sequence stored at the end of the pass.
+    pub seq: i64,
+}
+
+impl SyncReport {
+    fn count(&mut self, applied: &Applied) {
+        match applied {
+            Applied::Bound { opened, .. } => {
+                self.bound += 1;
+                self.opened += usize::from(*opened);
+            }
+            Applied::Unchanged => self.unchanged += 1,
+            Applied::Failed { .. } => self.failed += 1,
+            Applied::Retry { .. } => self.retry += 1,
+        }
+    }
+}
+
+/// A sync pass that stopped early. The stored sequence is unchanged, so the
+/// next pass repeats the work.
+#[derive(Debug)]
+pub enum SyncError {
+    Api(ApiError),
+    Catalog(CatalogError),
+    Task(String),
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SyncError::Api(error) => write!(f, "nzbvault: {error}"),
+            SyncError::Catalog(error) => write!(f, "catalogue: {error}"),
+            SyncError::Task(error) => write!(f, "task: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+impl From<ApiError> for SyncError {
+    fn from(error: ApiError) -> Self {
+        SyncError::Api(error)
+    }
+}
+
+impl From<CatalogError> for SyncError {
+    fn from(error: CatalogError) -> Self {
+        SyncError::Catalog(error)
+    }
+}
+
+/// A `/ready` page seen in this process: its ETag, the slots it listed and
+/// the cursor after it.
+#[derive(Clone, Default)]
+struct CachedPage {
+    etag: String,
+    slots: Vec<String>,
+    next: String,
+}
+
+/// Cached pages by their cursor.
+type PageCache = HashMap<String, CachedPage>;
+
+/// Keeps the ready tree in step with nzbvault.
+pub struct ReadySync<S: ByteSource> {
+    catalog: Catalog,
+    engine: Arc<Engine<S>>,
+    api: Arc<dyn ReadyApi>,
+    config: SyncConfig,
+    pages: Mutex<PageCache>,
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// nzbvault's `slot_since`, as Unix seconds (milliseconds are scaled down).
+fn mtime_of(item: &ReadyItem) -> i64 {
+    match item.slot_since {
+        s if s <= 0 => now_secs(),
+        s if s > 100_000_000_000 => s / 1000,
+        s => s,
+    }
+}
+
+fn file_name(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
+}
+
+const VIDEO_EXTENSIONS: [&str; 10] = [
+    "mkv", "mp4", "m4v", "avi", "ts", "m2ts", "mov", "wmv", "mpg", "webm",
+];
+
+fn is_video(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// The member that serves the slot: the one named `inner_name`, else the one
+/// of the advertised size, else the largest video, else the largest member.
+pub fn choose_member(layout: &Layout, item: &ReadyItem) -> Option<usize> {
+    let members = &layout.members;
+    if members.is_empty() {
+        return None;
+    }
+    let inner = file_name(item.inner_name.trim());
+    if !inner.is_empty() {
+        let named: Vec<usize> = (0..members.len())
+            .filter(|&i| file_name(&members[i].name).eq_ignore_ascii_case(inner))
+            .collect();
+        if let [only] = named[..] {
+            return Some(only);
+        }
+        if let Some(&both) = named
+            .iter()
+            .find(|&&i| item.size > 0 && members[i].size == item.size as u64)
+        {
+            return Some(both);
+        }
+    }
+    if item.size > 0 {
+        let sized: Vec<usize> = (0..members.len())
+            .filter(|&i| members[i].size == item.size as u64)
+            .collect();
+        if let [only] = sized[..] {
+            return Some(only);
+        }
+    }
+    let largest = |videos: bool| {
+        (0..members.len())
+            .filter(|&i| !videos || is_video(&members[i].name))
+            .max_by_key(|&i| members[i].size)
+    };
+    largest(true).or_else(|| largest(false))
+}
+
+impl<S: ByteSource> ReadySync<S> {
+    pub fn new(
+        catalog: Catalog,
+        engine: Arc<Engine<S>>,
+        api: Arc<dyn ReadyApi>,
+        config: SyncConfig,
+    ) -> Self {
+        ReadySync {
+            catalog,
+            engine,
+            api,
+            config,
+            pages: Mutex::new(PageCache::new()),
+        }
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    async fn call<T, F>(&self, work: F) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&dyn ReadyApi) -> Result<T, ApiError> + Send + 'static,
+    {
+        let api = self.api.clone();
+        tokio::task::spawn_blocking(move || work(api.as_ref()))
+            .await
+            .unwrap_or_else(|error| Err(ApiError::transient(format!("api task: {error}"))))
+    }
+
+    /// Run sync passes forever, `interval` apart.
+    pub async fn run(self: Arc<Self>, interval: Duration) {
+        loop {
+            match self.sync_once().await {
+                Ok(report) => {
+                    if report.full
+                        || report.bound + report.unbound + report.failed + report.retry > 0
+                    {
+                        log::info!(
+                            "nzbvfs-ready: sync full={} bound={} opened={} unchanged={} unbound={} failed={} retry={} seq={}",
+                            report.full,
+                            report.bound,
+                            report.opened,
+                            report.unchanged,
+                            report.unbound,
+                            report.failed,
+                            report.retry,
+                            report.seq
+                        );
+                    }
+                }
+                Err(error) => log::warn!("nzbvfs-ready: sync failed: {error}"),
+            }
+            tokio::time::sleep(interval).await;
+        }
+    }
+
+    /// One pass: a full sync before the first one has completed or after a
+    /// `410`, a delta sync otherwise; then due retries.
+    pub async fn sync_once(&self) -> Result<SyncReport, SyncError> {
+        let mut report = match self.catalog.ready_seq()? {
+            None => self.full_sync().await?,
+            Some(seq) => match self.delta_sync(seq).await? {
+                Some(report) => report,
+                None => {
+                    log::info!("nzbvfs-ready: seq {seq} is older than nzbvault keeps; full resync");
+                    self.full_sync().await?
+                }
+            },
+        };
+        self.retry_due(&mut report).await?;
+        Ok(report)
+    }
+
+    /// Page `/ready`, bind everything it lists, unbind what it no longer
+    /// lists, store the sequence read before the first page.
+    pub async fn full_sync(&self) -> Result<SyncReport, SyncError> {
+        let mut report = SyncReport {
+            full: true,
+            ..SyncReport::default()
+        };
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut cursor = String::new();
+        let mut first_seq = None;
+        let limit = self.config.page_limit;
+        loop {
+            let cached = self
+                .pages
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&cursor)
+                .cloned();
+            let page_cursor = cursor.clone();
+            let etag = cached.as_ref().map(|page| page.etag.clone());
+            let outcome = self
+                .call(move |api| api.list(&page_cursor, limit, etag.as_deref()))
+                .await?;
+            let (items, next, seq, slots) = match outcome {
+                ListOutcome::NotModified { seq } => {
+                    // The page is as it was: its slots, and the bindings
+                    // applied from it, stand. Nothing to re-apply.
+                    let page = cached.unwrap_or_default();
+                    (Vec::new(), page.next, seq, page.slots)
+                }
+                ListOutcome::Page { page, etag, seq } => {
+                    let slots: Vec<String> = page.items.iter().map(|i| i.slot.clone()).collect();
+                    if let Some(etag) = etag {
+                        self.pages
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(
+                                cursor.clone(),
+                                CachedPage {
+                                    etag,
+                                    slots: slots.clone(),
+                                    next: page.next_cursor.clone(),
+                                },
+                            );
+                    }
+                    (page.items, page.next_cursor, seq, slots)
+                }
+            };
+            first_seq.get_or_insert(seq);
+            seen.extend(slots);
+            for applied in self.apply_all(items).await {
+                report.count(&applied?);
+            }
+            if next.is_empty() {
+                break;
+            }
+            cursor = next;
+        }
+
+        for binding in self.catalog.ready_slots()? {
+            if !seen.contains(&binding.slot) && self.catalog.ready_unbind(&binding.slot)? {
+                report.unbound += 1;
+            }
+        }
+        for failure in self.catalog.ready_failures()? {
+            if !seen.contains(&failure.slot) {
+                self.catalog.ready_forget_failure(&failure.slot)?;
+            }
+        }
+        self.catalog.ready_collect_nzbs()?;
+        let seq = first_seq.unwrap_or(0);
+        self.catalog.set_ready_seq(seq, now_secs())?;
+        report.seq = seq;
+        Ok(report)
+    }
+
+    /// Follow `/ready/changes` from `since`. `None` when nzbvault answers
+    /// `410` and a full sync is needed.
+    pub async fn delta_sync(&self, since: i64) -> Result<Option<SyncReport>, SyncError> {
+        let mut report = SyncReport {
+            seq: since,
+            ..SyncReport::default()
+        };
+        let limit = self.config.page_limit;
+        let mut seq = since;
+        loop {
+            let outcome = self.call(move |api| api.changes(seq, limit)).await?;
+            let page = match outcome {
+                ChangesOutcome::Gone => {
+                    self.catalog.clear_ready_seq()?;
+                    return Ok(None);
+                }
+                ChangesOutcome::Changes(page) => page,
+            };
+            // Within a page only the newest change per slot matters: a bind's
+            // item is the slot's binding now, not at the event.
+            let mut last: BTreeMap<String, ReadyChange> = BTreeMap::new();
+            for change in page.changes {
+                last.insert(change.slot.clone(), change);
+            }
+            let mut binds = Vec::new();
+            for (slot, change) in last {
+                match (change.action.as_str(), change.item) {
+                    ("bind", Some(item)) => binds.push(item),
+                    _ => {
+                        // An unbind, or a bind whose slot is unbound again.
+                        if self.catalog.ready_unbind(&slot)? {
+                            report.unbound += 1;
+                        }
+                        self.catalog.ready_forget_failure(&slot)?;
+                    }
+                }
+            }
+            for applied in self.apply_all(binds).await {
+                report.count(&applied?);
+            }
+            self.catalog.ready_collect_nzbs()?;
+            if page.next_seq > seq {
+                seq = page.next_seq;
+                self.catalog.set_ready_seq(seq, now_secs())?;
+            }
+            report.seq = seq;
+            if !page.has_more {
+                break;
+            }
+        }
+        Ok(Some(report))
+    }
+
+    /// Retry transient failures whose wait is over.
+    async fn retry_due(&self, report: &mut SyncReport) -> Result<(), SyncError> {
+        let due = now_secs() - self.config.retry_after.as_secs() as i64;
+        let items: Vec<ReadyItem> = self
+            .catalog
+            .ready_failures()?
+            .into_iter()
+            .filter(|failure| failure.retry && failure.failed_at <= due)
+            .filter_map(|failure| serde_json::from_str(failure.item_json.as_deref()?).ok())
+            .collect();
+        for applied in self.apply_all(items).await {
+            report.count(&applied?);
+        }
+        self.catalog.ready_collect_nzbs()?;
+        Ok(())
+    }
+
+    async fn apply_all(&self, items: Vec<ReadyItem>) -> Vec<Result<Applied, SyncError>> {
+        stream::iter(items)
+            .map(|item| async move { self.apply(&item).await })
+            .buffer_unordered(self.config.open_concurrency.max(1))
+            .collect()
+            .await
+    }
+
+    /// Bind one item, recording a failure so it is not re-opened (or, when
+    /// transient, so it is retried).
+    pub async fn apply(&self, item: &ReadyItem) -> Result<Applied, SyncError> {
+        if let Some(bound) = self.catalog.ready_slot(&item.slot)?
+            && bound.nzb_sha256 == item.nzb_sha256
+            && bound.binding_rev == item.binding_rev
+        {
+            return Ok(Applied::Unchanged);
+        }
+        if let Some(failure) = self.catalog.ready_failure(&item.slot)?
+            && !failure.retry
+            && failure.nzb_sha256 == item.nzb_sha256
+            && failure.binding_rev == item.binding_rev
+        {
+            return Ok(Applied::Unchanged);
+        }
+        let applied = self.bind(item).await?;
+        match &applied {
+            Applied::Failed { error, .. } | Applied::Retry { error } => {
+                let retry = matches!(applied, Applied::Retry { .. });
+                log::warn!(
+                    "nzbvfs-ready: slot={} release={} sha={} {}: {error}",
+                    item.slot,
+                    item.release_id,
+                    item.nzb_sha256,
+                    if retry {
+                        "retry later"
+                    } else {
+                        "not published"
+                    }
+                );
+                if !retry {
+                    // The slot shows nothing rather than a binding nzbvault
+                    // has moved away from. A transient failure keeps the old
+                    // binding serving until the new one opens.
+                    self.catalog.ready_unbind(&item.slot)?;
+                }
+                self.catalog.ready_record_failure(&ReadyFailure {
+                    slot: item.slot.clone(),
+                    nzb_sha256: item.nzb_sha256.clone(),
+                    binding_rev: item.binding_rev,
+                    error: error.clone(),
+                    failed_at: now_secs(),
+                    retry,
+                    item_json: retry.then(|| serde_json::to_string(item).unwrap_or_default()),
+                })?;
+            }
+            Applied::Bound { path, opened } => log::info!(
+                "nzbvfs-ready: slot={} bound path={path:?} sha={} rev={} opened={opened}",
+                item.slot,
+                item.nzb_sha256,
+                item.binding_rev
+            ),
+            Applied::Unchanged => {}
+        }
+        Ok(applied)
+    }
+
+    async fn bind(&self, item: &ReadyItem) -> Result<Applied, SyncError> {
+        let sha = item.nzb_sha256.trim().to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Applied::Failed {
+                error: format!("bad nzb_sha256 {:?}", item.nzb_sha256),
+                reported: false,
+            });
+        }
+        // An NZB already stored (another slot, or before a restart) needs no
+        // NNTP; anything else is fetched, opened and checked.
+        let (layout, opened) = match self.catalog.ready_nzb_layout(&sha)? {
+            Some((layout, _)) => (layout, None),
+            None => match self.open(item, &sha).await {
+                Ok((layout, blob, name)) => (layout.clone(), Some((layout, blob, name))),
+                Err(applied) => return Ok(applied),
+            },
+        };
+        let Some(index) = choose_member(&layout, item) else {
+            return Ok(Applied::Failed {
+                error: "the NZB has no member to serve".into(),
+                reported: false,
+            });
+        };
+        let member = &layout.members[index];
+        if item.size > 0 && member.size != item.size as u64 {
+            log::warn!(
+                "nzbvfs-ready: slot={} advertised size {} differs from member {:?} size {}; serving the member's",
+                item.slot,
+                item.size,
+                member.name,
+                member.size
+            );
+        }
+        let ext = ready_ext(&item.container);
+        let mut path = match slot_path(item, &ext, false) {
+            Ok(path) => path,
+            Err(error) => {
+                return Ok(Applied::Failed {
+                    error,
+                    reported: false,
+                });
+            }
+        };
+        if self
+            .catalog
+            .ready_dir_owned_by_other(&path.top_dir, &path.title_key)?
+        {
+            path = slot_path(item, &ext, true).map_err(SyncError::Task)?;
+        }
+        let binding = ReadyBinding {
+            slot: item.slot.clone(),
+            path: path.path.clone(),
+            title_key: path.title_key,
+            release_id: item.release_id.clone(),
+            nzb_sha256: sha.clone(),
+            member_index: index as u32,
+            size: member.size,
+            mtime: mtime_of(item),
+            binding_rev: item.binding_rev,
+        };
+        let nzb = opened.as_ref().map(|(layout, blob, name)| ReadyNzb {
+            sha256: &sha,
+            nzb_blob: blob,
+            layout,
+            release_name: name,
+        });
+        match self.catalog.ready_bind(&binding, nzb) {
+            Ok(()) => Ok(Applied::Bound {
+                path: path.path,
+                opened: opened.is_some(),
+            }),
+            Err(CatalogError::AlreadyExists(path) | CatalogError::NotADirectory(path)) => {
+                Ok(Applied::Failed {
+                    error: format!("another slot owns {path:?}"),
+                    reported: false,
+                })
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Fetch, verify, open and check one NZB. `Err` is the outcome to report.
+    async fn open(
+        &self,
+        item: &ReadyItem,
+        sha: &str,
+    ) -> Result<(Layout, Vec<u8>, String), Applied> {
+        let release_id = item.release_id.clone();
+        let fetch_sha = sha.to_string();
+        let bytes = match self
+            .call(move |api| api.fetch_nzb(&release_id, &fetch_sha))
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) if error.transient => {
+                return Err(Applied::Retry {
+                    error: format!("fetching the NZB: {error}"),
+                });
+            }
+            Err(error) => {
+                return Err(Applied::Failed {
+                    error: format!("fetching the NZB: {error}"),
+                    reported: false,
+                });
+            }
+        };
+        let got = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if got != sha {
+            return Err(Applied::Failed {
+                error: format!("NZB bytes hash to {got}, not {sha}"),
+                reported: false,
+            });
+        }
+        let name = release_name(item);
+        let nzb = match Nzb::parse_bytes(&bytes) {
+            Ok(nzb) => nzb,
+            Err(error) => {
+                return Err(self
+                    .unrecoverable(item, sha, format!("NZB is unusable: {error}"))
+                    .await);
+            }
+        };
+        // The engine's open future is not `Send` (archive readers hold a task
+        // context), so it runs on a blocking thread as the SAB intake's does.
+        let engine = self.engine.clone();
+        let release_id = ready_release_id(sha);
+        let open_name = name.clone();
+        let concurrency = self.config.intake_concurrency.max(1);
+        let handle = tokio::runtime::Handle::current();
+        let opened = tokio::task::spawn_blocking(move || {
+            handle.block_on(open_and_check(
+                engine,
+                release_id,
+                open_name,
+                nzb,
+                concurrency,
+            ))
+        })
+        .await
+        .unwrap_or_else(|error| Opened::Transient(format!("open task: {error}")));
+        match opened {
+            Opened::Layout(layout) => Ok((*layout, bytes, name)),
+            Opened::Transient(error) => Err(Applied::Retry { error }),
+            Opened::Unrecoverable(error) => Err(self.unrecoverable(item, sha, error).await),
+        }
+    }
+
+    /// Report an unrecoverable binding to nzbvault and return the outcome.
+    async fn unrecoverable(&self, item: &ReadyItem, sha: &str, error: String) -> Applied {
+        let feedback = Feedback {
+            release_id: item.release_id.clone(),
+            nzb_sha256: sha.to_string(),
+            reason: "health".into(),
+            advertised_size: 0,
+            actual_size: 0,
+            planner: PLANNER.into(),
+        };
+        let reported = match self.call(move |api| api.feedback(&feedback)).await {
+            Ok(()) => true,
+            Err(report_error) => {
+                log::warn!(
+                    "nzbvfs-ready: slot={} release={} feedback failed: {report_error}",
+                    item.slot,
+                    item.release_id
+                );
+                false
+            }
+        };
+        Applied::Failed { error, reported }
+    }
+}
+
+enum Opened {
+    Layout(Box<Layout>),
+    Transient(String),
+    Unrecoverable(String),
+}
+
+/// `Engine::open_named` and the intake completeness check (the SAB intake's
+/// two steps). Only a transient provider answer is worth retrying.
+async fn open_and_check<S: ByteSource>(
+    engine: Arc<Engine<S>>,
+    release_id: String,
+    name: String,
+    mut nzb: Nzb,
+    concurrency: usize,
+) -> Opened {
+    match crate::deobfuscate::deobfuscate(engine.source().as_ref(), &mut nzb).await {
+        Ok(_) => {}
+        Err(error) if error.is_transient() => {
+            return Opened::Transient(format!("deobfuscate: {error}"));
+        }
+        // A missing PAR2 or head article: the open below gives the verdict.
+        Err(error) => log::warn!("nzbvfs-ready: {name}: deobfuscation skipped: {error}"),
+    }
+    let release = match engine.open_named(&release_id, &name, &nzb).await {
+        Ok(release) => release,
+        Err(OpenError::Article(error)) if error.is_transient() => {
+            return Opened::Transient(format!("open: {error}"));
+        }
+        Err(error) => return Opened::Unrecoverable(format!("open: {error}")),
+    };
+    let layout = release.layout().clone();
+    let report = completeness::check_intake_for(
+        engine.source().as_ref(),
+        &layout,
+        concurrency,
+        None,
+        &engine.stream_settings(),
+    )
+    .await;
+    match report.verdict {
+        Verdict::Unrecoverable { message } => Opened::Unrecoverable(message),
+        _ => Opened::Layout(Box::new(layout)),
+    }
+}
+
+/// The name the engine logs a slot's release under.
+fn release_name(item: &ReadyItem) -> String {
+    let inner = file_name(item.inner_name.trim());
+    if !inner.is_empty() {
+        return inner.to_string();
+    }
+    if item.media_type == "tv" {
+        format!("{} S{:02}E{:02}", item.title, item.season, item.episode)
+    } else if item.year > 0 {
+        format!("{} ({})", item.title, item.year)
+    } else {
+        item.title.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nzbvfs_engine::{Container, MemberLayout};
+
+    fn layout(members: &[(&str, u64)]) -> Layout {
+        Layout {
+            version: nzbvfs_engine::LAYOUT_VERSION,
+            container: Container::Plain,
+            members: members
+                .iter()
+                .map(|(name, size)| MemberLayout {
+                    name: (*name).into(),
+                    size: *size,
+                    chunks: Vec::new(),
+                })
+                .collect(),
+            volumes: Vec::new(),
+            parity: None,
+            crypt: None,
+        }
+    }
+
+    fn item(inner: &str, size: i64) -> ReadyItem {
+        ReadyItem {
+            inner_name: inner.into(),
+            size,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_named_member_wins() {
+        let l = layout(&[("sample.mkv", 10), ("Movie.2020.mkv", 500), ("x.nfo", 1)]);
+        assert_eq!(choose_member(&l, &item("Movie.2020.mkv", 0)), Some(1));
+        assert_eq!(choose_member(&l, &item("dir/MOVIE.2020.MKV", 0)), Some(1));
+    }
+
+    #[test]
+    fn size_then_largest_video_decide_without_a_name() {
+        let l = layout(&[("a.mkv", 10), ("b.mkv", 500), ("c.bin", 900)]);
+        assert_eq!(choose_member(&l, &item("", 10)), Some(0));
+        assert_eq!(choose_member(&l, &item("gone.mkv", 0)), Some(1));
+        let l = layout(&[("a.bin", 10), ("b.bin", 20)]);
+        assert_eq!(choose_member(&l, &item("", 0)), Some(1));
+        assert_eq!(choose_member(&layout(&[]), &item("", 0)), None);
+    }
+
+    #[test]
+    fn slot_since_in_milliseconds_is_scaled() {
+        let mut i = item("", 0);
+        i.slot_since = 1_700_000_000;
+        assert_eq!(mtime_of(&i), 1_700_000_000);
+        i.slot_since = 1_700_000_000_123;
+        assert_eq!(mtime_of(&i), 1_700_000_000);
+    }
+}
