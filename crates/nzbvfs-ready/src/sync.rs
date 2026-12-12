@@ -443,31 +443,73 @@ impl<S: ByteSource> ReadySync<S> {
         Ok(())
     }
 
-    async fn apply_all(&self, items: Vec<ReadyItem>) -> Vec<Result<Applied, SyncError>> {
-        stream::iter(items)
-            .map(|item| async move { self.apply(&item).await })
-            .buffer_unordered(self.config.open_concurrency.max(1))
+    /// Open the NZBs concurrently, then bind in slot order. Binding decides
+    /// which of two same-named titles gets the plain directory (the other
+    /// gets ` [tmdb-N]`), so it runs sequentially in a stable order: the
+    /// result must not depend on which NNTP open finishes first.
+    async fn apply_all(&self, mut items: Vec<ReadyItem>) -> Vec<Result<Applied, SyncError>> {
+        items.sort_by(|a, b| a.slot.cmp(&b.slot));
+        let opened: Vec<Option<PreOpened>> = stream::iter(items.iter())
+            .map(|item| async move { self.pre_open(item).await })
+            .buffered(self.config.open_concurrency.max(1))
             .collect()
-            .await
+            .await;
+        let mut results = Vec::with_capacity(items.len());
+        for (item, opened) in items.iter().zip(opened) {
+            results.push(self.apply_with(item, opened).await);
+        }
+        results
     }
 
-    /// Bind one item, recording a failure so it is not re-opened (or, when
-    /// transient, so it is retried).
-    pub async fn apply(&self, item: &ReadyItem) -> Result<Applied, SyncError> {
+    /// The concurrent part of a bind: fetch and open the NZB when the item
+    /// needs it. `None` leaves everything to `apply_with`.
+    async fn pre_open(&self, item: &ReadyItem) -> Option<PreOpened> {
+        if self.skip(item).ok()? {
+            return None;
+        }
+        let sha = item.nzb_sha256.trim().to_ascii_lowercase();
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if self.catalog.ready_nzb_layout(&sha).ok()?.is_some() {
+            return None;
+        }
+        Some(self.open(item, &sha).await)
+    }
+
+    /// Whether the item is already bound, or failed for good, as it stands.
+    fn skip(&self, item: &ReadyItem) -> Result<bool, SyncError> {
         if let Some(bound) = self.catalog.ready_slot(&item.slot)?
             && bound.nzb_sha256 == item.nzb_sha256
             && bound.binding_rev == item.binding_rev
         {
-            return Ok(Applied::Unchanged);
+            return Ok(true);
         }
         if let Some(failure) = self.catalog.ready_failure(&item.slot)?
             && !failure.retry
             && failure.nzb_sha256 == item.nzb_sha256
             && failure.binding_rev == item.binding_rev
         {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Bind one item, recording a failure so it is not re-opened (or, when
+    /// transient, so it is retried).
+    pub async fn apply(&self, item: &ReadyItem) -> Result<Applied, SyncError> {
+        self.apply_with(item, None).await
+    }
+
+    async fn apply_with(
+        &self,
+        item: &ReadyItem,
+        opened: Option<PreOpened>,
+    ) -> Result<Applied, SyncError> {
+        if self.skip(item)? {
             return Ok(Applied::Unchanged);
         }
-        let applied = self.bind(item).await?;
+        let applied = self.bind(item, opened).await?;
         match &applied {
             Applied::Failed { error, .. } | Applied::Retry { error } => {
                 let retry = matches!(applied, Applied::Retry { .. });
@@ -509,7 +551,7 @@ impl<S: ByteSource> ReadySync<S> {
         Ok(applied)
     }
 
-    async fn bind(&self, item: &ReadyItem) -> Result<Applied, SyncError> {
+    async fn bind(&self, item: &ReadyItem, pre: Option<PreOpened>) -> Result<Applied, SyncError> {
         let sha = item.nzb_sha256.trim().to_ascii_lowercase();
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(Applied::Failed {
@@ -521,7 +563,10 @@ impl<S: ByteSource> ReadySync<S> {
         // NNTP; anything else is fetched, opened and checked.
         let (layout, opened) = match self.catalog.ready_nzb_layout(&sha)? {
             Some((layout, _)) => (layout, None),
-            None => match self.open(item, &sha).await {
+            None => match match pre {
+                Some(pre) => pre,
+                None => self.open(item, &sha).await,
+            } {
                 Ok((layout, blob, name)) => (layout.clone(), Some((layout, blob, name))),
                 Err(applied) => return Ok(applied),
             },
@@ -743,6 +788,9 @@ fn release_name(item: &ReadyItem) -> String {
         item.title.clone()
     }
 }
+
+/// An NZB fetched and opened ahead of its bind, or the outcome to report.
+type PreOpened = Result<(Layout, Vec<u8>, String), Applied>;
 
 #[cfg(test)]
 mod tests {
