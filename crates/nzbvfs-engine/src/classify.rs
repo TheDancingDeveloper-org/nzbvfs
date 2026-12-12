@@ -121,10 +121,47 @@ pub(crate) fn analyse(nzb: &Nzb) -> Analysis {
             NameClass::Other => analysis.other.push(index),
         }
     }
+    // Real Usenet NZBs occasionally list the same `<file>` entry twice; the
+    // engine sums them as separate volumes and rejects the release. Keep the
+    // best copy per normalized name: more segments wins, then larger encoded
+    // total, then earlier index.
+    dedup_archive(&mut analysis.rar, nzb);
+    dedup_archive(&mut analysis.sevenz, nzb);
+    dedup_archive(&mut analysis.zip, nzb);
     analysis.rar.sort_by_key(|(part, _)| *part);
     analysis.sevenz.sort_by_key(|(part, _)| *part);
     analysis.zip.sort_by_key(|(part, _)| *part);
     analysis
+}
+
+fn dedup_archive(entries: &mut Vec<(u32, usize)>, nzb: &Nzb) {
+    if entries.len() < 2 {
+        return;
+    }
+    let score = |index: usize| -> (usize, u64) {
+        let file = &nzb.files[index];
+        let segments = file.segments.len();
+        let bytes: u64 = file.segments.iter().map(|s| s.bytes).sum();
+        (segments, bytes)
+    };
+    let mut best: std::collections::HashMap<String, (u32, usize)> =
+        std::collections::HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for (part, index) in entries.iter().copied() {
+        let key = subject_name(&nzb.files[index].subject).to_ascii_lowercase();
+        match best.get(&key).copied() {
+            Some((_, existing)) => {
+                if score(index) > score(existing) {
+                    best.insert(key, (part, index));
+                }
+            }
+            None => {
+                order.push(key.clone());
+                best.insert(key, (part, index));
+            }
+        }
+    }
+    *entries = order.into_iter().map(|key| best[&key]).collect();
 }
 
 /// Classify a release, confirming the name with the first article's bytes.
@@ -364,6 +401,53 @@ mod tests {
             subject_name("Show.S01E01.part03.rar (3/9)"),
             "Show.S01E01.part03.rar"
         );
+    }
+
+    fn mk_file(subject: &str, segments: &[(u32, u64, &str)]) -> nzbvfs_nzb::NzbFile {
+        use nzbvfs_nzb::{MessageId, NzbSegment};
+        nzbvfs_nzb::NzbFile {
+            poster: String::new(),
+            date: String::new(),
+            posted_at: None,
+            subject: subject.to_string(),
+            groups: Vec::new(),
+            segments: segments
+                .iter()
+                .map(|(number, bytes, id)| NzbSegment {
+                    bytes: *bytes,
+                    number: *number,
+                    message_id: MessageId::new(*id),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn analyse_dedups_identical_archive_entries() {
+        let nzb = nzbvfs_nzb::Nzb {
+            files: vec![
+                mk_file(
+                    "\"Show.part1.rar\"",
+                    &[(1, 100, "<a1@n>"), (2, 100, "<a2@n>")],
+                ),
+                mk_file(
+                    "\"Show.part1.rar\"",
+                    &[(1, 100, "<b1@n>"), (2, 100, "<b2@n>")],
+                ),
+                mk_file("\"Show.part2.rar\"", &[(1, 100, "<c1@n>")]),
+                mk_file(
+                    "\"Show.part2.rar\"",
+                    &[(1, 100, "<d1@n>"), (2, 100, "<d2@n>")],
+                ),
+            ],
+            password: None,
+        };
+        let analysis = analyse(&nzb);
+        assert_eq!(analysis.rar.len(), 2);
+        // part1: both copies tie on segments and bytes — keep the first.
+        assert_eq!(analysis.rar[0], (1, 0));
+        // part2: the second copy has more segments, keep it.
+        assert_eq!(analysis.rar[1], (2, 3));
     }
 
     #[test]
