@@ -14,6 +14,10 @@
 //!   (`Catalog::stat`/`list_dir`/`member`, `Engine::reopen_named`,
 //!   `Member::read_at`).
 //! - [`serve`] is the server.
+//! - The ready tree (WI-5512) is served under [`READY_ROOT`] (`/ready`):
+//!   nzbvault's bound slots at Ether's paths. A rebind keeps an open reader,
+//!   and the requests that follow it within [`READY_REBIND_GRACE`], on the
+//!   old member.
 
 mod library;
 mod server;
@@ -25,7 +29,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use library::{BoxFuture, CatalogLibrary, Entry, FileReader, Kind, Library, LibraryError};
+pub use library::{
+    BoxFuture, CatalogLibrary, Entry, FileReader, Kind, Library, LibraryError, READY_REBIND_GRACE,
+    READY_ROOT,
+};
 pub use server::{HttpConfig, serve};
 
 use nzbvfs_catalog::Catalog;

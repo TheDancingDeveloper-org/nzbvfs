@@ -1,0 +1,147 @@
+//! Ready intake (WI-5512, ED-1): a slot-named tree fed by nzbvault's Ready
+//! API, replacing Ether's `/webdav/ready`.
+//!
+//! nzbvault binds each wanted title ("slot") to one verified release. This
+//! crate follows those bindings ([`ReadySync`]): it pages `/ready`, follows
+//! `/ready/changes` from the stored sequence, opens each bound NZB through
+//! the engine (`Engine::open_named` plus the intake completeness check), and
+//! publishes the chosen member in the catalogue's ready tree at its slot path
+//! (`/Movies/<Title> (<Year>)/...`, `/TV/<Show>/Season NN/...`) with the
+//! layout's exact size. nzbvfs-http serves that tree under `/ready`.
+//!
+//! - [`api`]: the API shapes and the [`ReadyApi`] seam.
+//! - [`HttpReadyApi`]: the real client.
+//! - [`paths`]: Ether-compatible slot paths.
+//! - [`deobfuscate`]: real names for an obfuscated posting from its PAR2.
+//! - [`ReadySync`]: the syncer.
+//! - [`config_from_env`]: `NZBVFS_READY_URL`, `NZBVFS_READY_TOKEN_FILE`, ...
+
+pub mod api;
+mod client;
+pub mod deobfuscate;
+pub mod paths;
+mod sync;
+
+use std::env;
+use std::fs;
+use std::io;
+use std::time::Duration;
+
+pub use api::{
+    ApiError, ChangesOutcome, ChangesPage, Feedback, ListOutcome, ReadyApi, ReadyChange, ReadyItem,
+    ReadyPage,
+};
+pub use client::HttpReadyApi;
+pub use sync::{Applied, ReadySync, SyncConfig, SyncError, SyncReport, choose_member};
+
+/// Ready intake settings from the environment. `None` when
+/// `NZBVFS_READY_URL` is unset or empty (intake off).
+///
+/// - `NZBVFS_READY_URL`: nzbvault's base URL.
+/// - `NZBVFS_READY_TOKEN_FILE`: a file holding the read token (required).
+/// - `NZBVFS_READY_FEEDBACK_TOKEN_FILE`: the verifier-role token for
+///   `/ready/feedback`; defaults to the read token.
+/// - `NZBVFS_READY_INTERVAL_SECS` (default 30), `NZBVFS_READY_PAGE_LIMIT`
+///   (500), `NZBVFS_READY_OPEN_CONCURRENCY` (2),
+///   `NZBVFS_READY_INTAKE_CONCURRENCY` (8), `NZBVFS_READY_RETRY_SECS` (60),
+///   `NZBVFS_READY_TIMEOUT_SECS` (60).
+#[derive(Clone)]
+pub struct ReadyEnv {
+    pub url: String,
+    pub token: String,
+    pub feedback_token: Option<String>,
+    pub interval: Duration,
+    pub timeout: Duration,
+    pub sync: SyncConfig,
+}
+
+impl std::fmt::Debug for ReadyEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadyEnv")
+            .field("url", &self.url)
+            .field("interval", &self.interval)
+            .field("sync", &self.sync)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReadyEnv {
+    /// The HTTP client these settings describe.
+    pub fn client(&self) -> HttpReadyApi {
+        HttpReadyApi::new(
+            &self.url,
+            self.token.clone(),
+            self.feedback_token.clone(),
+            self.timeout,
+        )
+    }
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn read_token(name: &str, path: &str) -> io::Result<String> {
+    let token = fs::read_to_string(path)
+        .map_err(|error| invalid(format!("{name}: cannot read the token file: {error}")))?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err(invalid(format!("{name}: the token file is empty")));
+    }
+    Ok(token)
+}
+
+fn number(name: &str, default: u64) -> io::Result<u64> {
+    match env::var(name) {
+        Ok(value) if !value.trim().is_empty() => value
+            .trim()
+            .parse()
+            .map_err(|error| invalid(format!("{name}: {error}"))),
+        _ => Ok(default),
+    }
+}
+
+/// Read [`ReadyEnv`] from the environment. Errors name the variable, never a
+/// token.
+pub fn config_from_env() -> io::Result<Option<ReadyEnv>> {
+    let Some(url) = env::var("NZBVFS_READY_URL")
+        .ok()
+        .map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty())
+    else {
+        return Ok(None);
+    };
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(invalid("NZBVFS_READY_URL: expected an http(s) URL".into()));
+    }
+    let token_file = env::var("NZBVFS_READY_TOKEN_FILE")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| {
+            invalid("NZBVFS_READY_URL is set but NZBVFS_READY_TOKEN_FILE is not".into())
+        })?;
+    let token = read_token("NZBVFS_READY_TOKEN_FILE", token_file.trim())?;
+    let feedback_token = match env::var("NZBVFS_READY_FEEDBACK_TOKEN_FILE") {
+        Ok(path) if !path.trim().is_empty() => {
+            Some(read_token("NZBVFS_READY_FEEDBACK_TOKEN_FILE", path.trim())?)
+        }
+        _ => None,
+    };
+    let page_limit = number("NZBVFS_READY_PAGE_LIMIT", 500)?;
+    if !(1..=2000).contains(&page_limit) {
+        return Err(invalid("NZBVFS_READY_PAGE_LIMIT: expected 1-2000".into()));
+    }
+    Ok(Some(ReadyEnv {
+        url,
+        token,
+        feedback_token,
+        interval: Duration::from_secs(number("NZBVFS_READY_INTERVAL_SECS", 30)?.max(1)),
+        timeout: Duration::from_secs(number("NZBVFS_READY_TIMEOUT_SECS", 60)?.max(1)),
+        sync: SyncConfig {
+            page_limit: page_limit as usize,
+            open_concurrency: number("NZBVFS_READY_OPEN_CONCURRENCY", 2)?.max(1) as usize,
+            intake_concurrency: number("NZBVFS_READY_INTAKE_CONCURRENCY", 8)?.max(1) as usize,
+            retry_after: Duration::from_secs(number("NZBVFS_READY_RETRY_SECS", 60)?),
+        },
+    }))
+}

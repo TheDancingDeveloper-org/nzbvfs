@@ -26,6 +26,14 @@
 //! `docs/design/http-serving.md`); `NZBVFS_HTTP_TOKEN` is its shared secret,
 //! required on every request when set. A non-loopback listen address without
 //! a token is refused at start; loopback without one serves unauthenticated.
+//!
+//! `NZBVFS_READY_URL` (nzbvault's base URL) turns on the ready intake
+//! (WI-5512): nzbvault's bound slots are opened and published in the ready
+//! tree, which the HTTP server serves under `/ready` at Ether's paths.
+//! `NZBVFS_READY_TOKEN_FILE` names the read token's file (required with the
+//! URL); `NZBVFS_READY_FEEDBACK_TOKEN_FILE` the verifier token for
+//! `/ready/feedback` (default: the read token). Tuning: see
+//! `nzbvfs_ready::config_from_env`.
 
 use std::env;
 use std::fs;
@@ -851,6 +859,23 @@ async fn run() -> io::Result<()> {
             nzbvfs_http::start_from_env(catalogue.clone(), Arc::clone(&engine), listen.trim())
                 .await?;
         eprintln!("nzbvfs: HTTP/WebDAV listening on {addr}");
+    }
+
+    // WI-5512 (ED-1), off unless NZBVFS_READY_URL is set: follow nzbvault's
+    // Ready API into the catalogue's ready tree.
+    if let Some(ready) = nzbvfs_ready::config_from_env()? {
+        let api: Arc<dyn nzbvfs_ready::ReadyApi> = Arc::new(ready.client());
+        let sync = Arc::new(nzbvfs_ready::ReadySync::new(
+            catalogue.clone(),
+            Arc::clone(&engine),
+            api,
+            ready.sync.clone(),
+        ));
+        eprintln!(
+            "nzbvfs: ready intake from {} every {:?}",
+            ready.url, ready.interval
+        );
+        tokio::spawn(sync.run(ready.interval));
     }
 
     eprintln!(

@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use nzbvfs_catalog::{Catalog, CatalogError, EntryKind, State};
+use nzbvfs_catalog::{Catalog, CatalogError, EntryKind, ReadyFile, State};
 use nzbvfs_engine::{ArticleError, ByteSource, Engine, Member as EngineMember, ReadError};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -91,12 +91,83 @@ const PREFETCH_GRACE: Duration = Duration::from_secs(5);
 
 type Active = Arc<Mutex<HashMap<String, usize>>>;
 
-/// The catalogue and engine, served the way the FUSE mount serves them.
+/// Where the ready tree (WI-5512) is mounted in the served namespace.
+pub const READY_ROOT: &str = "/ready";
+
+/// How long a ready path keeps serving its old binding after its last reader
+/// closes. rclone reads a file as a run of short ranged requests, each its
+/// own open; a rebind landing between two of them must not switch the bytes
+/// (or the size) under a playback, so the old member stays until the path
+/// has been quiet this long (design §3.3, "rebind only while idle").
+pub const READY_REBIND_GRACE: Duration = Duration::from_secs(30);
+
+/// The member a ready path is serving, kept while readers use it.
+struct ReadyPin<S: ByteSource> {
+    sha: String,
+    member_index: u32,
+    member: Arc<EngineMember<S>>,
+    release_id: String,
+    size: u64,
+    mtime: i64,
+    readers: usize,
+    idle_since: Option<Instant>,
+}
+
+impl<S: ByteSource> ReadyPin<S> {
+    fn busy(&self, grace: Duration) -> bool {
+        self.readers > 0 || self.idle_since.is_some_and(|at| at.elapsed() < grace)
+    }
+}
+
+type ReadyPins<S> = Arc<Mutex<HashMap<String, ReadyPin<S>>>>;
+
+/// Releases a reader's hold on a ready pin when the reader goes away.
+struct PinGuard<S: ByteSource> {
+    pins: ReadyPins<S>,
+    path: String,
+    sha: String,
+}
+
+impl<S: ByteSource> Drop for PinGuard<S> {
+    fn drop(&mut self) {
+        let mut pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pin) = pins.get_mut(&self.path)
+            && pin.sha == self.sha
+        {
+            pin.readers = pin.readers.saturating_sub(1);
+            if pin.readers == 0 {
+                pin.idle_since = Some(Instant::now());
+            }
+        }
+    }
+}
+
+/// The ready-tree path of a served path: `/ready` is the ready root `/`.
+fn ready_rel(path: &str) -> Option<&str> {
+    if path == READY_ROOT {
+        return Some("/");
+    }
+    path.strip_prefix(READY_ROOT)
+        .filter(|rest| rest.starts_with('/'))
+}
+
+fn served_path(rel: &str) -> String {
+    if rel == "/" {
+        READY_ROOT.to_string()
+    } else {
+        format!("{READY_ROOT}{rel}")
+    }
+}
+
+/// The catalogue and engine, served the way the FUSE mount serves them, plus
+/// the ready tree under [`READY_ROOT`].
 pub struct CatalogLibrary<S: ByteSource> {
     catalog: Catalog,
     engine: Arc<Engine<S>>,
     runtime: tokio::runtime::Handle,
     active: Active,
+    pins: ReadyPins<S>,
+    grace: Duration,
 }
 
 impl<S: ByteSource> CatalogLibrary<S> {
@@ -107,7 +178,178 @@ impl<S: ByteSource> CatalogLibrary<S> {
             engine,
             runtime,
             active: Active::default(),
+            pins: Arc::new(Mutex::new(HashMap::new())),
+            grace: READY_REBIND_GRACE,
         }
+    }
+
+    /// Override [`READY_REBIND_GRACE`] (tests).
+    pub fn with_ready_grace(mut self, grace: Duration) -> Self {
+        self.grace = grace;
+        self
+    }
+
+    /// The pinned (size, mtime) of a ready path still serving an old binding.
+    fn pinned(&self, path: &str) -> Option<(u64, i64)> {
+        let mut pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
+        let grace = self.grace;
+        pins.retain(|_, pin| pin.busy(grace));
+        pins.get(path).map(|pin| (pin.size, pin.mtime))
+    }
+
+    fn open_ready_member(
+        &self,
+        path: &str,
+        file: &ReadyFile,
+    ) -> Result<(Arc<EngineMember<S>>, String), LibraryError> {
+        let layout = file.layout().map_err(|error| {
+            LibraryError::new(false, format!("{path}: unreadable layout: {error}"))
+        })?;
+        let release_id = file.engine_release_id();
+        let password = if self.engine.is_open(&release_id) {
+            None
+        } else {
+            nzbvfs_engine::nzb_password(&file.nzb_blob)
+        };
+        let release = self
+            .engine
+            .reopen_named(&release_id, &file.release_name, layout, password.as_deref())
+            .map_err(|error| LibraryError::new(false, format!("{path}: reopen failed: {error}")))?;
+        let index = file.binding.member_index as usize;
+        let member = release
+            .member(index)
+            .cloned()
+            .ok_or_else(|| LibraryError::new(false, format!("{path}: member {index} missing")))?;
+        if member.size() != file.binding.size {
+            return Err(LibraryError::new(
+                false,
+                format!(
+                    "{path}: catalogue size {} differs from the layout's {}",
+                    file.binding.size,
+                    member.size()
+                ),
+            ));
+        }
+        Ok((member, release_id))
+    }
+
+    /// Open a ready path. A path whose binding changed while it was being
+    /// read keeps its old member until it has been idle for the grace.
+    async fn open_ready(
+        &self,
+        path: &str,
+        rel: &str,
+    ) -> Result<Option<Box<dyn FileReader>>, LibraryError> {
+        let owned = rel.to_string();
+        let file = self
+            .blocking(move |catalog| catalog.ready_file(&owned))
+            .await?;
+        let grace = self.grace;
+        let pinned = {
+            let mut pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
+            pins.retain(|_, pin| pin.busy(grace));
+            match pins.get_mut(path) {
+                Some(pin)
+                    if pin.busy(grace)
+                        || file.as_ref().is_some_and(|file| {
+                            file.binding.nzb_sha256 == pin.sha
+                                && file.binding.member_index == pin.member_index
+                        }) =>
+                {
+                    pin.readers += 1;
+                    pin.idle_since = None;
+                    Some((
+                        pin.member.clone(),
+                        pin.release_id.clone(),
+                        pin.sha.clone(),
+                        pin.size,
+                    ))
+                }
+                _ => None,
+            }
+        };
+        let (member, release_id, sha, size) = match pinned {
+            Some(pinned) => pinned,
+            None => {
+                let Some(file) = file else {
+                    return Ok(None);
+                };
+                let (member, release_id) = self.open_ready_member(path, &file)?;
+                let mut pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
+                match pins.get_mut(path) {
+                    // Another request pinned the path meanwhile: share it.
+                    Some(pin) if pin.busy(grace) => {
+                        pin.readers += 1;
+                        pin.idle_since = None;
+                        (
+                            pin.member.clone(),
+                            pin.release_id.clone(),
+                            pin.sha.clone(),
+                            pin.size,
+                        )
+                    }
+                    _ => {
+                        pins.insert(
+                            path.to_string(),
+                            ReadyPin {
+                                sha: file.binding.nzb_sha256.clone(),
+                                member_index: file.binding.member_index,
+                                member: member.clone(),
+                                release_id: release_id.clone(),
+                                size: file.binding.size,
+                                mtime: file.binding.mtime,
+                                readers: 1,
+                                idle_since: None,
+                            },
+                        );
+                        (
+                            member,
+                            release_id,
+                            file.binding.nzb_sha256,
+                            file.binding.size,
+                        )
+                    }
+                }
+            }
+        };
+        let guard = PinGuard {
+            pins: self.pins.clone(),
+            path: path.to_string(),
+            sha,
+        };
+        Ok(Some(self.reader(
+            member,
+            size,
+            None,
+            release_id,
+            Some(guard),
+        )))
+    }
+
+    fn reader(
+        &self,
+        member: Arc<EngineMember<S>>,
+        size: u64,
+        member_id: Option<i64>,
+        release_id: String,
+        pin: Option<PinGuard<S>>,
+    ) -> Box<dyn FileReader> {
+        *self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(release_id.clone())
+            .or_default() += 1;
+        Box::new(CatalogReader {
+            member,
+            size,
+            member_id,
+            release_id,
+            catalog: self.catalog.clone(),
+            active: self.active.clone(),
+            runtime: self.runtime.clone(),
+            _pin: pin,
+        })
     }
 
     /// Catalogue calls take a SQLite lock and rebuild the namespace: keep them
@@ -172,6 +414,17 @@ fn entry_of(stat: nzbvfs_catalog::Stat) -> Entry {
     }
 }
 
+fn ready_entry(stat: nzbvfs_catalog::Stat) -> Entry {
+    let path = served_path(&stat.path);
+    Entry {
+        name: path.rsplit('/').next().unwrap_or("").to_string(),
+        path,
+        kind: kind_of(stat.kind),
+        size: stat.size,
+        mtime: stat.mtime,
+    }
+}
+
 fn kind_of(kind: EntryKind) -> Kind {
     match kind {
         EntryKind::File => Kind::File,
@@ -182,6 +435,32 @@ fn kind_of(kind: EntryKind) -> Kind {
 impl<S: ByteSource> Library for CatalogLibrary<S> {
     fn stat<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Option<Entry>, LibraryError>> {
         Box::pin(async move {
+            if let Some(rel) = ready_rel(path) {
+                let owned = rel.to_string();
+                let stat = self
+                    .blocking(move |catalog| catalog.ready_stat(&owned))
+                    .await?;
+                let pinned = self.pinned(path);
+                return Ok(match (stat, pinned) {
+                    (Some(stat), Some((size, mtime))) if stat.kind == EntryKind::File => {
+                        Some(Entry {
+                            size,
+                            mtime,
+                            ..ready_entry(stat)
+                        })
+                    }
+                    (Some(stat), _) => Some(ready_entry(stat)),
+                    // Unbound while being read: still there for its reader.
+                    (None, Some((size, mtime))) => Some(Entry {
+                        name: path.rsplit('/').next().unwrap_or("").to_string(),
+                        path: path.to_string(),
+                        kind: Kind::File,
+                        size,
+                        mtime,
+                    }),
+                    (None, None) => None,
+                });
+            }
             let path = path.to_string();
             let stat = self.blocking(move |catalog| catalog.stat(&path)).await?;
             Ok(stat.map(entry_of))
@@ -193,13 +472,40 @@ impl<S: ByteSource> Library for CatalogLibrary<S> {
         path: &'a str,
     ) -> BoxFuture<'a, Result<Option<Vec<Entry>>, LibraryError>> {
         Box::pin(async move {
+            if let Some(rel) = ready_rel(path) {
+                let owned = rel.to_string();
+                let listing = self
+                    .blocking(move |catalog| catalog.ready_list_dir(&owned))
+                    .await?;
+                return Ok(listing.map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|entry| {
+                            let path = served_path(&entry.path);
+                            let (size, mtime) = match (entry.kind, self.pinned(&path)) {
+                                (EntryKind::File, Some(pinned)) => pinned,
+                                _ => (entry.size, entry.mtime),
+                            };
+                            Entry {
+                                name: entry.name,
+                                path,
+                                kind: kind_of(entry.kind),
+                                size,
+                                mtime,
+                            }
+                        })
+                        .collect()
+                }));
+            }
+            let root = path == "/";
             let path = path.to_string();
             let listing = self
                 .blocking(move |catalog| catalog.list_dir(&path))
                 .await?;
             Ok(listing.map(|entries| {
-                entries
+                let mut entries: Vec<Entry> = entries
                     .into_iter()
+                    .filter(|entry| !(root && entry.path == READY_ROOT))
                     .map(|entry| Entry {
                         name: entry.name,
                         path: entry.path,
@@ -207,7 +513,18 @@ impl<S: ByteSource> Library for CatalogLibrary<S> {
                         size: entry.size,
                         mtime: entry.mtime,
                     })
-                    .collect()
+                    .collect();
+                if root {
+                    entries.push(Entry {
+                        name: READY_ROOT.trim_start_matches('/').to_string(),
+                        path: READY_ROOT.to_string(),
+                        kind: Kind::Dir,
+                        size: 0,
+                        mtime: 0,
+                    });
+                    entries.sort_by(|a, b| a.name.cmp(&b.name));
+                }
+                entries
             }))
         })
     }
@@ -217,6 +534,9 @@ impl<S: ByteSource> Library for CatalogLibrary<S> {
         path: &'a str,
     ) -> BoxFuture<'a, Result<Option<Box<dyn FileReader>>, LibraryError>> {
         Box::pin(async move {
+            if let Some(rel) = ready_rel(path) {
+                return self.open_ready(path, rel).await;
+            }
             let owned = path.to_string();
             let row = self.blocking(move |catalog| catalog.member(&owned)).await?;
             let Some(row) = row.filter(|row| row.state == State::Ready) else {
@@ -234,22 +554,13 @@ impl<S: ByteSource> Library for CatalogLibrary<S> {
                     ),
                 ));
             }
-            *self
-                .active
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(release_id.clone())
-                .or_default() += 1;
-            let reader: Box<dyn FileReader> = Box::new(CatalogReader {
+            Ok(Some(self.reader(
                 member,
-                size: row.size,
-                member_id: row.id,
+                row.size,
+                Some(row.id),
                 release_id,
-                catalog: self.catalog.clone(),
-                active: self.active.clone(),
-                runtime: self.runtime.clone(),
-            });
-            Ok(Some(reader))
+                None,
+            )))
         })
     }
 }
@@ -257,11 +568,14 @@ impl<S: ByteSource> Library for CatalogLibrary<S> {
 struct CatalogReader<S: ByteSource> {
     member: Arc<EngineMember<S>>,
     size: u64,
-    member_id: i64,
+    /// The `members` row, for the auditor; `None` for a ready-tree file.
+    member_id: Option<i64>,
     release_id: String,
     catalog: Catalog,
     active: Active,
     runtime: tokio::runtime::Handle,
+    /// Holds a ready path on this member until the reader goes away.
+    _pin: Option<PinGuard<S>>,
 }
 
 impl<S: ByteSource> FileReader for CatalogReader<S> {
@@ -280,22 +594,24 @@ impl<S: ByteSource> FileReader for CatalogReader<S> {
                 Err(error) => {
                     log::warn!(
                         "nzbvfs-http: read title_id={} release={} offset={offset} len={} failed: {error}",
-                        self.member_id,
+                        self.member_id
+                            .map_or_else(|| "-".to_string(), |id| id.to_string()),
                         self.release_id,
                         buf.len()
                     );
-                    if matches!(error, ReadError::Article(ArticleError::Missing { .. })) {
+                    if let Some(member_id) = self.member_id
+                        && matches!(error, ReadError::Article(ArticleError::Missing { .. }))
+                    {
                         // As the FUSE read does: a playback read that finds an
                         // article gone makes the title suspect for the auditor.
                         let now = nzbvfs_engine::audit::now_secs();
                         if let Err(mark) = self.catalog.mark_suspect(
-                            self.member_id,
+                            member_id,
                             now,
                             "playback read: article missing",
                         ) {
                             log::warn!(
-                                "nzbvfs-http: cannot mark title_id={} suspect: {mark}",
-                                self.member_id
+                                "nzbvfs-http: cannot mark title_id={member_id} suspect: {mark}"
                             );
                         }
                     }

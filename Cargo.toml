@@ -16,6 +16,7 @@ members = [
     "crates/nzbvfs-indexer",
     "crates/nzbvfs-release",
     "crates/nzbvfs-sync",
+    "crates/nzbvfs-ready",
     "crates/nzbvfs",
     "crates/nzbvfs-fixture",
 ]
@@ -60,6 +61,7 @@ nzbvfs-http = { path = "crates/nzbvfs-http" }
 nzbvfs-sab = { path = "crates/nzbvfs-sab" }
 nzbvfs-arr = { path = "crates/nzbvfs-arr" }
 nzbvfs-sync = { path = "crates/nzbvfs-sync" }
+nzbvfs-ready = { path = "crates/nzbvfs-ready" }
 nzbvfs-fixture = { path = "crates/nzbvfs-fixture" }
 
 [patch.crates-io]

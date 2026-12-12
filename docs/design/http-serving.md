@@ -61,6 +61,36 @@ explicit `mkdir` rows are collections. Names are percent-encoded in `href`s.
 Request paths are percent-decoded, then normalised: `.` and empty components
 are dropped, `..` and NUL are refused with `400`.
 
+### 3.1 The ready tree (`/ready`, WI-5512)
+
+With `NZBVFS_READY_URL` set, `crates/nzbvfs-ready` follows nzbvault's Ready
+API (`/ready`, `/ready/changes` from the stored sequence) and publishes each
+bound slot in the catalogue's own `ready_*` tables (schema v10; never the SAB
+`members` rows). The server lists it under `/ready`, at Ether's paths, so a PMS
+library keeps its paths across the cutover:
+
+- `/ready/Movies/<Title> (<Year>)/<Title> (<Year>).<ext>`
+- `/ready/TV/<Show>/Season NN/<Show> - SxxEyy.<ext>`
+
+Names follow Ether's `libpath.Safe` and `readyExt`. Two titles that would
+share a directory (compared without case) get ` [tmdb-<id>]` (or tvdb/imdb)
+on the one bound second. Sizes
+are the member's exact size from the layout, never nzbvault's estimate.
+
+A rebind swaps the path in one transaction. A path that has a reader open, or
+had one within `READY_REBIND_GRACE` (30 s, so rclone's next ranged request
+counts as the same read), keeps serving the old member, with the old size in
+`stat` and listings; once idle it serves the new binding. An unrecoverable NZB
+is not published and is reported to `/ready/feedback` (reason `health`).
+Obfuscated postings get their real file names from the PAR2 set before the
+engine opens them.
+
+Settings: `NZBVFS_READY_TOKEN_FILE` (read token, required),
+`NZBVFS_READY_FEEDBACK_TOKEN_FILE` (verifier token; default the read token),
+`NZBVFS_READY_INTERVAL_SECS` (30), `NZBVFS_READY_PAGE_LIMIT` (500),
+`NZBVFS_READY_OPEN_CONCURRENCY` (2), `NZBVFS_READY_INTAKE_CONCURRENCY` (8),
+`NZBVFS_READY_RETRY_SECS` (60), `NZBVFS_READY_TIMEOUT_SECS` (60).
+
 ## 4. Wire behaviour
 
 | Method | Behaviour |
