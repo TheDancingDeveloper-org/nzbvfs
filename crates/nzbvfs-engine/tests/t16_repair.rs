@@ -863,3 +863,75 @@ async fn a_failed_repair_wakes_the_waiting_read() {
     ));
     assert!(counters.snapshot().failed >= 1);
 }
+
+/// A source that records every message-id it fetches, to prove which
+/// articles an open path downloads (WI-5531 review).
+struct RecordingSource {
+    inner: Arc<AtlasArticleSource>,
+    fetched: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl ByteSource for RecordingSource {
+    async fn fetch(
+        &self,
+        id: &MessageId,
+        hint: SizeHint,
+    ) -> Result<Decoded, nzbvfs_engine::ArticleError> {
+        self.fetched.lock().unwrap().push(id.as_str().to_string());
+        self.inner.fetch(id, hint).await
+    }
+}
+
+#[tokio::test]
+async fn open_without_parity_fetches_no_recovery_volumes_on_a_repair_engine() {
+    let data = media_bytes(200 * 1024);
+    let harness = harness(data, true).await;
+    let par2_ids: std::collections::HashSet<String> = harness
+        .posted
+        .iter()
+        .filter(|(name, _)| name.ends_with(".par2"))
+        .flat_map(|(_, ids)| ids.iter().cloned())
+        .collect();
+    assert!(!par2_ids.is_empty(), "the fixture must carry PAR2 articles");
+
+    let fetched = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let source = Arc::new(RecordingSource {
+        inner: harness.source.clone(),
+        fetched: fetched.clone(),
+    });
+    let policy = RepairPolicy::new(64, Duration::from_secs(10), Arc::new(NullRepairSink));
+    let engine = Engine::with_repair(source, 8, policy);
+
+    let ready = engine
+        .open_named_without_parity("ready", "ready", &harness.nzb)
+        .await
+        .unwrap();
+    assert!(
+        ready.layout().parity.is_none(),
+        "the no-parity open must not discover a recovery set"
+    );
+    let par2_fetched = fetched
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|id| par2_ids.contains(*id))
+        .count();
+    assert_eq!(par2_fetched, 0, "the no-parity open fetched PAR2 articles");
+
+    let full = engine
+        .open_named("full", "full", &harness.nzb)
+        .await
+        .unwrap();
+    assert!(
+        full.layout().parity.is_some(),
+        "open_named on a repair engine still discovers parity"
+    );
+    assert!(
+        fetched
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| par2_ids.contains(id)),
+        "open_named fetched the PAR2 index"
+    );
+}
