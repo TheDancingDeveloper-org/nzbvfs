@@ -5,11 +5,14 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use atlas::config::UsenetServer;
 use common::*;
-use nzbvfs_article::{AtlasArticleSource, SourceConfig};
+use nzbvfs_article::{
+    ArticleError, ArticleSource, AtlasArticleSource, Decoded, MessageId, Presence, SizeHint,
+    SourceConfig,
+};
 use nzbvfs_catalog::Catalog;
 use nzbvfs_engine::Engine;
 use nzbvfs_nzb::Nzb;
@@ -203,19 +206,53 @@ async fn no_video_member_is_unplayable_and_missing_articles_are_transient() {
     let facts = probe(&nntp, &nzb).await.unwrap();
     assert_eq!((facts.kind.as_str(), facts.video), ("unplayable", false));
     assert!(facts.reason.is_some() && facts.head_sha256.is_empty());
+}
 
-    // No PAR2 and a middle article gone: a probe gives no facts (exit 1).
-    let data = media_bytes(100 * 1024, 24);
-    let (nzb, posted) = post(&nntp.store, &[("Broken.mkv".into(), data)]);
-    nntp.store
-        .remove(&posted[0].articles[3].message_id)
-        .unwrap();
-    match probe(&nntp, &nzb).await {
-        Err(ProbeFailure::Transient(message)) => {
-            assert!(message.contains("missing"), "{message}")
-        }
-        other => panic!("{other:?}"),
+/// Counts STATs (`exists`), so a test can see the intake check did not run.
+struct Statted<S> {
+    inner: S,
+    stats: Arc<AtomicU64>,
+}
+
+impl<S: ArticleSource> ArticleSource for Statted<S> {
+    async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+        self.inner.fetch(id, hint).await
     }
+
+    async fn exists(&self, id: &MessageId) -> Presence {
+        self.stats.fetch_add(1, Ordering::Relaxed);
+        self.inner.exists(id).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plain_mkv_probe_runs_no_stats_even_with_a_middle_article_gone() {
+    let nntp = Nntp::start().await;
+    // No PAR2 and a middle article gone: the old intake check escalated to a
+    // full STAT pass and refused it. The probe now reads only what it needs.
+    let data = media_bytes(400 * 1024, 24);
+    let (nzb, posted) = post(&nntp.store, &[("Broken.mkv".into(), data.clone())]);
+    nntp.store
+        .remove(&posted[0].articles[posted[0].articles.len() / 2].message_id)
+        .unwrap();
+    let mut server = UsenetServer::new("127.0.0.1", "fixture", "fixture", nntp.server.port());
+    server.ssl = Some(false);
+    server.compress = Some(false);
+    server.connections = Some(4);
+    let stats = Arc::new(AtomicU64::new(0));
+    let counted = Counted::new(Statted {
+        inner: AtlasArticleSource::with_config(&[server], SourceConfig::default()),
+        stats: stats.clone(),
+    });
+    let fetched = counted.counter();
+    let engine = Arc::new(Engine::with_default_capacity(Arc::new(counted)));
+    let nzb = Nzb::parse_bytes(&nzb).unwrap();
+    let facts = facts::probe(engine, "probe", nzb, &ProbeOptions::default(), &fetched)
+        .await
+        .unwrap();
+    assert_eq!(facts.kind, "direct", "{facts:?}");
+    assert_eq!(facts.size, data.len() as i64);
+    assert_eq!(stats.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

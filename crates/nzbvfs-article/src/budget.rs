@@ -21,9 +21,11 @@
 //! * **Demand.** Per server: urgent and read-ahead requests in flight and
 //!   queued at the gate, plus a small keep-warm while a reader was active in
 //!   the last few seconds, capped at the server's configured connections.
-//!   Intake and background never count, except that while they have work
-//!   and no reader does the server asks for a trickle of one socket, so a
-//!   grant that follows demand cannot starve them forever.
+//!   Intake requests add up to an intake cap (`NZBVFS_BUDGET_INTAKE_MAX`,
+//!   default 16; they still queue behind urgent and read-ahead at the gate).
+//!   Background never counts, except that while it has work and no reader
+//!   does the server asks for a trickle of one socket, so a grant that
+//!   follows demand cannot starve it forever.
 //!
 //! The budget client in `nzbvfs-ready` reports the demand and applies the
 //! grants. Without a budget (no `NZBVFS_BUDGET_URL`) no gate exists and the
@@ -31,7 +33,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -47,6 +49,9 @@ pub const KEEP_WARM: usize = 2;
 pub const ACTIVE_LINGER: Duration = Duration::from_secs(5);
 /// The default floor grant per server when nzbvault cannot be reached.
 pub const DEFAULT_FLOOR: usize = 8;
+/// The default most sockets intake work adds to a server's demand
+/// (`NZBVFS_BUDGET_INTAKE_MAX`).
+pub const DEFAULT_INTAKE_CAP: usize = 16;
 
 /// The sockets behind one server's gate (the Atlas pool), so the budget can
 /// count them and close idle ones when the grant falls.
@@ -141,18 +146,24 @@ impl GateState {
         self.peak_in_use = self.peak_in_use.max(self.total_in_use());
     }
 
-    fn demand(&self, ceiling: usize, now: Instant) -> usize {
+    fn demand(&self, ceiling: usize, intake_cap: usize, now: Instant) -> usize {
         let busy: usize = (0..4)
             .filter(|&c| counts_as_demand(c))
             .map(|c| self.in_use[c] + self.queues[c].len())
             .sum();
         let reader_active = busy > 0 || self.lingering(now);
         let warm = if reader_active { KEEP_WARM } else { 0 };
-        // Intake and background never add demand of their own, but while
-        // they have work and no reader does they ask for a trickle of one
-        // socket, or a grant that follows demand would starve them forever.
+        // Intake asks for up to `intake_cap` sockets of its own; it still
+        // queues behind urgent and read-ahead at the gate, and nzbvault
+        // arbitrates the grant.
+        let intake_class = class_index(FetchClass::Intake);
+        let intake = (self.in_use[intake_class] + self.queues[intake_class].len()).min(intake_cap);
+        // Background (and intake with a cap of 0) never adds demand of its
+        // own, but while it has work and no reader does it asks for a
+        // trickle of one socket, or a grant that follows demand would starve
+        // it forever.
         let trickle = usize::from(self.housekeeping() > 0);
-        (busy + warm).max(trickle).min(ceiling)
+        (busy + warm + intake).max(trickle).min(ceiling)
     }
 
     /// Intake and background requests in flight or queued.
@@ -224,6 +235,8 @@ pub struct ServerBudget {
 /// The per-server socket budget. Cheap to share: hold it in an `Arc`.
 pub struct SocketBudget {
     floor: usize,
+    /// Most sockets intake work adds to a server's demand.
+    intake_cap: AtomicUsize,
     gates: Mutex<BTreeMap<String, Arc<Gate>>>,
     source: AtomicU8,
     /// Bumped when demand rises past the grant, so the budget client reports
@@ -249,6 +262,7 @@ impl SocketBudget {
     pub fn new(floor: usize) -> Self {
         SocketBudget {
             floor: floor.max(1),
+            intake_cap: AtomicUsize::new(DEFAULT_INTAKE_CAP),
             gates: Mutex::new(BTreeMap::new()),
             source: AtomicU8::new(GrantSource::Startup.as_u8()),
             demand_signal: Mutex::new(0),
@@ -260,6 +274,16 @@ impl SocketBudget {
 
     pub fn floor(&self) -> usize {
         self.floor
+    }
+
+    /// Most sockets intake work adds to a server's demand (still capped at
+    /// the server's ceiling). 0 keeps the old trickle of one socket.
+    pub fn set_intake_cap(&self, cap: usize) {
+        self.intake_cap.store(cap, Ordering::Relaxed);
+    }
+
+    pub fn intake_cap(&self) -> usize {
+        self.intake_cap.load(Ordering::Relaxed)
     }
 
     pub fn source(&self) -> GrantSource {
@@ -340,12 +364,16 @@ impl SocketBudget {
 
     pub fn demand_at(&self, now: Instant) -> (BTreeMap<String, usize>, bool) {
         let gates: Vec<Arc<Gate>> = self.gates().values().cloned().collect();
+        let intake_cap = self.intake_cap();
         let mut out = BTreeMap::new();
         let mut active = false;
         for gate in gates {
             let state = gate.lock();
             active |= state.active_at(now);
-            out.insert(gate.label.clone(), state.demand(gate.ceiling, now));
+            out.insert(
+                gate.label.clone(),
+                state.demand(gate.ceiling, intake_cap, now),
+            );
         }
         (out, active)
     }
@@ -353,10 +381,11 @@ impl SocketBudget {
     /// Whether some active server is granted less than it wants.
     pub fn starved(&self) -> bool {
         let now = Instant::now();
+        let intake_cap = self.intake_cap();
         let gates: Vec<Arc<Gate>> = self.gates().values().cloned().collect();
         gates.iter().any(|gate| {
             let state = gate.lock();
-            state.demand(gate.ceiling, now) > state.grant
+            state.demand(gate.ceiling, intake_cap, now) > state.grant
         })
     }
 
@@ -430,7 +459,7 @@ impl SocketBudget {
                     server: gate.label.clone(),
                     ceiling: gate.ceiling,
                     grant: state.grant,
-                    demand: state.demand(gate.ceiling, now),
+                    demand: state.demand(gate.ceiling, self.intake_cap(), now),
                     in_use: state.total_in_use(),
                     peak_in_use: state.peak_in_use,
                     waiting: std::array::from_fn(|c| state.queues[c].len()),
@@ -572,7 +601,6 @@ impl Drop for BudgetPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     struct Sockets {
         open: AtomicUsize,
@@ -653,8 +681,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(5)).await;
         let urgent = spawn_acquire(&budget, FetchClass::Urgent, &order, "urgent");
         tokio::time::sleep(Duration::from_millis(5)).await;
-        // Intake and background do not count as demand.
-        assert_eq!(budget.snapshot()[0].demand, 3 + KEEP_WARM);
+        // Intake counts (up to its cap); background does not.
+        assert_eq!(budget.snapshot()[0].demand, 4 + KEEP_WARM);
         drop(holder);
         for task in [urgent, ra, intake, bg] {
             drop(task.await.unwrap());
@@ -748,6 +776,40 @@ mod tests {
         budget.set_grant("s", 1);
         drop(bg.await.unwrap());
         assert_eq!(budget.demand().0["s"], 0);
+    }
+
+    #[tokio::test]
+    async fn intake_demand_scales_to_its_cap_and_still_yields_at_the_gate() {
+        let budget = Arc::new(SocketBudget::new(1));
+        budget.register("s", 20, None);
+        budget.set_grant("s", 0);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let intake: Vec<_> = (0..6)
+            .map(|_| spawn_acquire(&budget, FetchClass::Intake, &order, "intake"))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(budget.intake_cap(), DEFAULT_INTAKE_CAP);
+        assert_eq!(budget.demand().0["s"], 6);
+        budget.set_intake_cap(4);
+        assert_eq!(budget.demand().0["s"], 4);
+        budget.set_intake_cap(0);
+        assert_eq!(budget.demand().0["s"], 1, "a cap of 0 is the old trickle");
+        budget.set_intake_cap(16);
+        // Urgent and read-ahead still go first at the gate.
+        let ra = spawn_acquire(&budget, FetchClass::Readahead, &order, "ra");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let urgent = spawn_acquire(&budget, FetchClass::Urgent, &order, "urgent");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(budget.demand().0["s"], 2 + KEEP_WARM + 6);
+        budget.set_grant("s", 2);
+        drop(urgent.await.unwrap());
+        drop(ra.await.unwrap());
+        for task in intake {
+            drop(task.await.unwrap());
+        }
+        let order = order.lock().unwrap();
+        assert_eq!(order[..2], ["urgent", "ra"]);
+        assert_eq!(order.len(), 8);
     }
 
     #[test]

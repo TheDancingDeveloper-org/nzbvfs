@@ -39,7 +39,9 @@
 //! (WI-5520, ED-11, atlas client only): nzbvfs reports its socket demand per
 //! server to nzbvault's arbiter and opens only as many sockets as it is
 //! granted, urgent reads first. `NZBVFS_BUDGET_FLOOR` (default 8) is the
-//! grant per server while nzbvault cannot be reached. The token is
+//! grant per server while nzbvault cannot be reached.
+//! `NZBVFS_BUDGET_INTAKE_MAX` (default 16, 0 = a trickle of one) is the most
+//! sockets intake work adds to a server's demand. The token is
 //! `NZBVFS_BUDGET_TOKEN_FILE`, else the ready feedback token, else the ready
 //! read token. Unset, the pool behaves as before.
 //!
@@ -576,11 +578,14 @@ async fn run() -> io::Result<()> {
     let budget = match nzbvfs_ready::budget_from_env()? {
         Some(settings) if client == NntpClient::Atlas => {
             let budget = Arc::new(nzbvfs_article::SocketBudget::new(settings.floor));
+            budget.set_intake_cap(settings.intake_max);
             nzbvfs_article::telemetry::global().register_budget(budget.clone());
             log::info!(
-                "nzbvfs: connection budget on (NZBVFS_BUDGET_URL={}): floor {} per server",
+                "nzbvfs: connection budget on (NZBVFS_BUDGET_URL={}): floor {} per server, \
+                 intake up to {}",
                 settings.url,
-                settings.floor
+                settings.floor,
+                settings.intake_max
             );
             Some((budget, settings))
         }

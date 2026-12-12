@@ -347,15 +347,42 @@ impl<S: ByteSource> Engine<S> {
         release_name: &str,
         nzb: &Nzb,
     ) -> Result<Arc<Release<S>>, OpenError> {
+        self.open_inner(release_id, release_name, nzb, true).await
+    }
+
+    /// [`Engine::open_named`] without PAR2 recovery: no recovery set is
+    /// discovered or downloaded, even when the engine has a repair policy.
+    /// For callers (ready sync, probe) that report unreadable releases
+    /// upstream instead of repairing them inline.
+    pub async fn open_named_without_parity(
+        &self,
+        release_id: &str,
+        release_name: &str,
+        nzb: &Nzb,
+    ) -> Result<Arc<Release<S>>, OpenError> {
+        self.open_inner(release_id, release_name, nzb, false).await
+    }
+
+    async fn open_inner(
+        &self,
+        release_id: &str,
+        release_name: &str,
+        nzb: &Nzb,
+        with_parity: bool,
+    ) -> Result<Arc<Release<S>>, OpenError> {
         if let Some(release) = self.cached(release_id)? {
             return Ok(release);
         }
         let status = Arc::new(RepairStatus::default());
-        let context = self.repair.as_ref().map(|policy| RepairContext {
-            policy,
-            status: &status,
-            release: release_name,
-        });
+        let context = self
+            .repair
+            .as_ref()
+            .filter(|_| with_parity)
+            .map(|policy| RepairContext {
+                policy,
+                status: &status,
+                release: release_name,
+            });
         let (layout, members) = open::build(self.source.clone(), nzb, context).await?;
         // A fresh import replaces any earlier release under this id.
         self.recheck.forget(release_id);
