@@ -22,8 +22,15 @@ if ! printf '%s' "$servers" \
     exit 1
 fi
 
+# NZBVFS_NO_FUSE=1 (WI-5530): headless HTTP/WebDAV, no mount, so the fuse
+# section is optional and is written only when NZBVFS_COMPLETE_DIR is set.
+no_fuse=0
+case $(printf '%s' "${NZBVFS_NO_FUSE:-}" | tr '[:upper:]' '[:lower:]') in
+    1|true|yes) no_fuse=1 ;;
+esac
+
 complete_dir=${NZBVFS_COMPLETE_DIR:-}
-if [ -z "$complete_dir" ]; then
+if [ -z "$complete_dir" ] && [ "$no_fuse" != 1 ]; then
     echo "nzbvfs: NZBVFS_COMPLETE_DIR is required" >&2
     exit 1
 fi
@@ -70,14 +77,15 @@ if ! jq -n \
     --argjson gid "$gid" \
     '{
         usenet: { servers: $servers },
-        cache: { dir: $cache_dir, budget_bytes: $cache_bytes },
+        cache: { dir: $cache_dir, budget_bytes: $cache_bytes }
+    } + if $complete_dir == "" then {} else {
         fuse: {
             mountpoint: $mountpoint,
             complete_dir: $complete_dir,
             uid: $uid,
             gid: $gid
         }
-    }' >"$tmp" 2>/dev/null; then
+    } end' >"$tmp" 2>/dev/null; then
     echo "nzbvfs: could not assemble the configuration" >&2
     exit 1
 fi

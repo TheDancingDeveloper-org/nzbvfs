@@ -42,6 +42,12 @@
 //! grant per server while nzbvault cannot be reached. The token is
 //! `NZBVFS_BUDGET_TOKEN_FILE`, else the ready feedback token, else the ready
 //! read token. Unset, the pool behaves as before.
+//!
+//! `NZBVFS_NO_FUSE` (`1`/`true`/`yes`) runs headless (WI-5530, ED-3): no FUSE
+//! mount, so no `/dev/fuse` or privileges, and the `fuse` section may be
+//! absent. The SAB API, HTTP/WebDAV, ready intake and budget client run as
+//! usual until SIGTERM/SIGINT. Startup is refused unless `NZBVFS_HTTP_LISTEN`
+//! or `NZBVFS_API_KEY` is set, so headless mode never idles serving nothing.
 
 use std::env;
 use std::fs;
@@ -414,6 +420,12 @@ async fn run() -> io::Result<()> {
     let resolver = nzbvfs_sab::SettingsResolver::new(raw);
     let setting = |key: &str| resolver.value(&catalogue, key);
     apply_provider_settings(&mut config.usenet.servers, &setting)?;
+    let no_fuse = env_flag("NZBVFS_NO_FUSE", false)?;
+    check_headless_outputs(
+        no_fuse,
+        env::var("NZBVFS_HTTP_LISTEN").is_ok_and(|listen| !listen.trim().is_empty()),
+        setting("sab.api_key").is_some_and(|key| !key.is_empty()),
+    )?;
     let fuse_mountpoint = setting("mount.path")
         .map(PathBuf::from)
         .or_else(|| config.fuse.as_ref().and_then(|f| f.mountpoint.clone()));
@@ -432,7 +444,9 @@ async fn run() -> io::Result<()> {
         .map_or((default_uid(), default_gid()), |f| (f.uid, f.gid));
     let fuse = Fuse {
         mountpoint: fuse_mountpoint,
-        complete_dir: fuse_complete_dir.ok_or_else(|| {
+        complete_dir: fuse_complete_dir
+            .or_else(|| no_fuse.then(|| PathBuf::from(HEADLESS_COMPLETE_DIR)))
+            .ok_or_else(|| {
             invalid(format!(
                 "{} has no `fuse.complete_dir` and NZBVFS_COMPLETE_DIR is not set: nothing to mount",
                 config_path.display()
@@ -809,6 +823,7 @@ async fn run() -> io::Result<()> {
     let mountpoint = env::var_os("NZBVFS_MOUNT")
         .map(PathBuf::from)
         .or_else(|| fuse.mountpoint.clone())
+        .or_else(|| no_fuse.then(|| PathBuf::from(HEADLESS_MOUNT_PATH)))
         .ok_or_else(|| {
             invalid("the `fuse` section has no `mountpoint` and NZBVFS_MOUNT is not set")
         })?;
@@ -942,6 +957,21 @@ async fn run() -> io::Result<()> {
         tokio::spawn(sync.run(ready.interval));
     }
 
+    if no_fuse {
+        eprintln!("nzbvfs: NZBVFS_NO_FUSE set: serving headless, no FUSE mount");
+        match sab {
+            Some((service, listener)) => {
+                tokio::select! {
+                    result = service.serve(listener) => result?,
+                    result = shutdown_signal() => result?,
+                }
+            }
+            None => shutdown_signal().await?,
+        }
+        eprintln!("nzbvfs: shutting down");
+        return Ok(());
+    }
+
     eprintln!(
         "nzbvfs: mounting {} with complete_dir {} from {}",
         mount_config.mount_path.display(),
@@ -962,6 +992,33 @@ async fn run() -> io::Result<()> {
             }
         }
         None => mount(catalogue, engine, mount_config, mount_handle).await?,
+    }
+    Ok(())
+}
+
+/// Headless defaults: SAB still reports a complete_dir and mount path, though
+/// nothing is mounted there.
+const HEADLESS_COMPLETE_DIR: &str = "complete";
+const HEADLESS_MOUNT_PATH: &str = "/mnt/nzbvfs";
+
+/// Headless mode must serve something: the HTTP/WebDAV listener or the SAB API.
+fn check_headless_outputs(no_fuse: bool, http_listen: bool, api_key: bool) -> io::Result<()> {
+    if no_fuse && !http_listen && !api_key {
+        return Err(invalid(
+            "NZBVFS_NO_FUSE is set but neither NZBVFS_HTTP_LISTEN nor NZBVFS_API_KEY is: nothing to serve",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve on SIGTERM or SIGINT.
+async fn shutdown_signal() -> io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
     }
     Ok(())
 }
@@ -1205,6 +1262,39 @@ mod tests {
     }
 
     use super::parse_flag;
+
+    #[test]
+    fn headless_mode_needs_http_or_sab() {
+        use super::check_headless_outputs;
+        // Off: unchanged behaviour whatever else is set.
+        assert!(check_headless_outputs(false, false, false).is_ok());
+        assert!(check_headless_outputs(true, true, false).is_ok());
+        assert!(check_headless_outputs(true, false, true).is_ok());
+        let e = check_headless_outputs(true, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("NZBVFS_HTTP_LISTEN") && e.contains("NZBVFS_API_KEY"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn no_fuse_flag_accepts_truthy_values() {
+        for on in ["1", "true", "TRUE", "yes", "Yes"] {
+            assert_eq!(parse_flag(on), Some(true), "{on}");
+        }
+    }
+
+    #[test]
+    fn config_loads_without_a_fuse_section() {
+        let config: super::Config = serde_json::from_str(
+            r#"{"usenet":{"servers":[{"host":"h","port":563,"username":"u","password":"p","key":"k"}]}}"#,
+        )
+        .unwrap();
+        assert!(config.fuse.is_none());
+        assert_eq!(config.usenet.servers.len(), 1);
+    }
 
     #[test]
     fn fair_share_flag_parses() {
