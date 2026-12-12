@@ -458,13 +458,18 @@ impl<S: ByteSource> ReadySync<S> {
         // Owned items: a stream over `&ReadyItem` makes this future fail
         // `tokio::spawn`'s higher-ranked `Send` check (the `nzbvfs` binary
         // did not build).
-        let opened: Vec<Option<PreOpened>> = stream::iter(items.iter().cloned())
-            .map(|item| async move { self.pre_open(&item).await })
-            .buffered(self.config.open_concurrency.max(1))
-            .collect()
-            .await;
+        // `buffer_unordered` so a slow NZB open does not head-of-line block
+        // the other concurrency slots. Carry the slot index with each item so
+        // results can be re-sorted into deterministic `apply_with` order.
+        let mut indexed: Vec<(usize, Option<PreOpened>)> =
+            stream::iter(items.iter().cloned().enumerate())
+                .map(|(index, item)| async move { (index, self.pre_open(&item).await) })
+                .buffer_unordered(self.config.open_concurrency.max(1))
+                .collect()
+                .await;
+        indexed.sort_by_key(|(index, _)| *index);
         let mut results = Vec::with_capacity(items.len());
-        for (item, opened) in items.iter().zip(opened) {
+        for ((_, opened), item) in indexed.into_iter().zip(items.iter()) {
             results.push(self.apply_with(item, opened).await);
         }
         results

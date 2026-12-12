@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use atlas::archive;
+use futures_util::StreamExt;
+use futures_util::stream;
 use nzbvfs_nzb::{Nzb, NzbFile};
 
 use crate::classify::{self, Analysis};
@@ -177,11 +179,15 @@ async fn open_rar<S: ByteSource>(
         .cloned()
         .ok_or_else(|| invalid("last RAR volume was not probed"))?;
 
+    // Compare the two continuation volumes with each other: in a RAR5 set
+    // with many volumes, volume 0's main-archive header differs from
+    // continuation volumes (vol_number absent, archive comment, etc.) so its
+    // data_start is routinely different. What matters for the uniform-middle
+    // fast path is that the continuation volumes (1 and count-1) agree.
     let starts_agree = second
         .as_ref()
-        .map(|second| second.head.data_start == first.head.data_start)
-        .unwrap_or(true)
-        && last.head.data_start == first.head.data_start;
+        .map(|second| second.head.data_start == last.head.data_start)
+        .unwrap_or(true);
 
     if count == 1 {
         starts.push(first.head.data_start);
@@ -203,12 +209,13 @@ async fn open_rar<S: ByteSource>(
     }
 
     if starts.is_empty() {
-        for (index, volume) in volumes.iter().enumerate() {
-            let probe = probe_rar(volume.clone(), format, password).await?;
-            check_same_member(&BTreeMap::from([(index, probe.clone())]), &first.head)?;
+        walk_every_volume(&volumes, format, password, &first.head, &mut probes).await?;
+        for index in 0..count {
+            let probe = probes
+                .get(&index)
+                .ok_or_else(|| invalid("RAR volume probe missing after walk"))?;
             starts.push(probe.head.data_start);
             lens.push(probe.head.data_len);
-            probes.insert(index, probe);
         }
     }
 
@@ -224,12 +231,13 @@ async fn open_rar<S: ByteSource>(
         // is exact or the open fails, never a guess.
         starts.clear();
         lens.clear();
-        for (index, volume) in volumes.iter().enumerate() {
-            let probe = probe_rar(volume.clone(), format, password).await?;
-            check_same_member(&BTreeMap::from([(index, probe.clone())]), &first.head)?;
+        walk_every_volume(&volumes, format, password, &first.head, &mut probes).await?;
+        for index in 0..count {
+            let probe = probes
+                .get(&index)
+                .ok_or_else(|| invalid("RAR volume probe missing after walk"))?;
             starts.push(probe.head.data_start);
             lens.push(probe.head.data_len);
-            probes.insert(index, probe);
         }
         let walked = sum_u64(&lens)?;
         if let Some(declared) = declared
@@ -365,6 +373,40 @@ fn unpad(lens: &mut [u64], declared: Option<u64>) -> Result<(), OpenError> {
             "encrypted RAR volumes' data lengths do not cover the member size",
         )),
     }
+}
+
+/// Probe every volume that is not already in `probes`, concurrently, then
+/// verify each probe belongs to the same member as `first`. Reuses entries
+/// already in `probes` (indices 0, 1, count-1 from the fast-path probe set)
+/// without re-fetching their head articles.
+async fn walk_every_volume<S: ByteSource>(
+    volumes: &[Arc<Volume<S>>],
+    format: RarFormat,
+    password: &Password,
+    first: &RarFileHead,
+    probes: &mut BTreeMap<usize, Probe<S>>,
+) -> Result<(), OpenError> {
+    let pending: Vec<(usize, Arc<Volume<S>>)> = volumes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !probes.contains_key(index))
+        .map(|(index, volume)| (index, volume.clone()))
+        .collect();
+    let probed: Vec<(usize, Probe<S>)> = stream::iter(pending)
+        .map(|(index, volume)| async move {
+            let probe = probe_rar(volume, format, password).await?;
+            Ok::<(usize, Probe<S>), OpenError>((index, probe))
+        })
+        .buffer_unordered(16)
+        .collect::<Vec<Result<(usize, Probe<S>), OpenError>>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, OpenError>>()?;
+    for (index, probe) in probed {
+        probes.insert(index, probe);
+    }
+    check_same_member(probes, first)?;
+    Ok(())
 }
 
 fn probe_indices(count: usize) -> Vec<usize> {
@@ -619,4 +661,25 @@ async fn finish<S: ByteSource>(
         .map(|member| Arc::new(Member::new(member.clone(), volumes.clone(), key)))
         .collect();
     Ok((Arc::new(layout), members))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_indices_covers_only_the_boundary_volumes() {
+        assert_eq!(probe_indices(0), Vec::<usize>::new());
+        assert_eq!(probe_indices(1), vec![0]);
+        assert_eq!(probe_indices(2), vec![0, 1]);
+        assert_eq!(probe_indices(3), vec![0, 1, 2]);
+        assert_eq!(probe_indices(100), vec![0, 1, 99]);
+        // The real-world WI-5532 case: a 100-volume RAR5 release only ever
+        // fetches heads for volumes 0, 1, and 99 on the fast path.
+        let indices = probe_indices(100);
+        assert_eq!(indices.len(), 3);
+        assert_eq!(indices[0], 0);
+        assert_eq!(indices[1], 1);
+        assert_eq!(indices[2], 99);
+    }
 }
