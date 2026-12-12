@@ -204,11 +204,15 @@ impl BudgetApi for HttpBudgetApi {
 /// - `NZBVFS_BUDGET_FLOOR`: the grant per server while nzbvault cannot be
 ///   reached (default 8, at least 1).
 /// - `NZBVFS_BUDGET_TIMEOUT_SECS`: per HTTP request (default 2).
+/// - `NZBVFS_BUDGET_INTAKE_MAX`: most sockets intake work adds to a server's
+///   demand (default 16, capped at the server's connections; 0 keeps the
+///   old trickle of one).
 #[derive(Clone)]
 pub struct BudgetEnv {
     pub url: String,
     pub token: String,
     pub floor: usize,
+    pub intake_max: usize,
     pub timeout: Duration,
 }
 
@@ -217,6 +221,7 @@ impl std::fmt::Debug for BudgetEnv {
         f.debug_struct("BudgetEnv")
             .field("url", &self.url)
             .field("floor", &self.floor)
+            .field("intake_max", &self.intake_max)
             .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
@@ -276,6 +281,10 @@ pub fn budget_from_env() -> io::Result<Option<BudgetEnv>> {
         url,
         token,
         floor: floor as usize,
+        intake_max: crate::number(
+            "NZBVFS_BUDGET_INTAKE_MAX",
+            nzbvfs_article::budget::DEFAULT_INTAKE_CAP as u64,
+        )? as usize,
         timeout: Duration::from_secs(crate::number("NZBVFS_BUDGET_TIMEOUT_SECS", 2)?.max(1)),
     }))
 }

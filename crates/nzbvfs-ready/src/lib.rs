@@ -45,7 +45,7 @@ pub use client::HttpReadyApi;
 pub use feedback::ReadFeedback;
 pub use sync::{
     Applied, OpenFailure, ReadySync, SyncConfig, SyncError, SyncReport, choose_member,
-    open_and_check,
+    open_and_check, open_for_ready,
 };
 
 /// Ready intake settings from the environment. `None` when
@@ -153,9 +153,10 @@ pub fn config_from_env() -> io::Result<Option<ReadyEnv>> {
         timeout: Duration::from_secs(number("NZBVFS_READY_TIMEOUT_SECS", 60)?.max(1)),
         sync: SyncConfig {
             page_limit: page_limit as usize,
-            open_concurrency: number("NZBVFS_READY_OPEN_CONCURRENCY", 2)?.max(1) as usize,
+            open_concurrency: number("NZBVFS_READY_OPEN_CONCURRENCY", 8)?.max(1) as usize,
             intake_concurrency: number("NZBVFS_READY_INTAKE_CONCURRENCY", 8)?.max(1) as usize,
             retry_after: Duration::from_secs(number("NZBVFS_READY_RETRY_SECS", 60)?),
+            check_intake: number("NZBVFS_READY_CHECK_INTAKE", 0)? != 0,
         },
     }))
 }

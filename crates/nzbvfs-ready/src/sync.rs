@@ -23,6 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use futures_util::stream;
+use nzbvfs_article::{FetchClass, priority::with_class};
 use nzbvfs_catalog::{
     Catalog, CatalogError, ReadyBinding, ReadyFailure, ReadyNzb, ready_release_id,
 };
@@ -47,15 +48,20 @@ pub struct SyncConfig {
     pub intake_concurrency: usize,
     /// How long a transiently failed slot waits before its next try.
     pub retry_after: Duration,
+    /// Run the intake completeness check (STATs) after each open. Off by
+    /// default: nzbvault's verifier already checked availability, and read
+    /// failures go back through `/ready/feedback`.
+    pub check_intake: bool,
 }
 
 impl Default for SyncConfig {
     fn default() -> Self {
         SyncConfig {
             page_limit: 500,
-            open_concurrency: 2,
+            open_concurrency: 8,
             intake_concurrency: 8,
             retry_after: Duration::from_secs(60),
+            check_intake: false,
         }
     }
 }
@@ -688,15 +694,16 @@ impl<S: ByteSource> ReadySync<S> {
         let release_id = ready_release_id(sha);
         let open_name = name.clone();
         let concurrency = self.config.intake_concurrency.max(1);
+        let check_intake = self.config.check_intake;
         let handle = tokio::runtime::Handle::current();
         let opened = tokio::task::spawn_blocking(move || {
-            handle.block_on(open_and_check(
-                engine,
-                release_id,
-                open_name,
-                nzb,
-                concurrency,
-            ))
+            handle.block_on(with_class(FetchClass::Intake, async move {
+                if check_intake {
+                    open_and_check(engine, release_id, open_name, nzb, concurrency).await
+                } else {
+                    open_for_ready(engine, release_id, open_name, nzb).await
+                }
+            }))
         })
         .await
         .unwrap_or_else(|error| Err(OpenFailure::Transient(format!("open task: {error}"))));
@@ -765,24 +772,10 @@ pub async fn open_and_check<S: ByteSource>(
     engine: Arc<Engine<S>>,
     release_id: String,
     name: String,
-    mut nzb: Nzb,
+    nzb: Nzb,
     concurrency: usize,
 ) -> Result<Arc<Release<S>>, OpenFailure> {
-    match crate::deobfuscate::deobfuscate(engine.source().as_ref(), &mut nzb).await {
-        Ok(_) => {}
-        Err(error) if error.is_transient() => {
-            return Err(OpenFailure::Transient(format!("deobfuscate: {error}")));
-        }
-        // A missing PAR2 or head article: the open below gives the verdict.
-        Err(error) => log::warn!("nzbvfs-ready: {name}: deobfuscation skipped: {error}"),
-    }
-    let release = match engine.open_named(&release_id, &name, &nzb).await {
-        Ok(release) => release,
-        Err(OpenError::Article(error)) if error.is_transient() => {
-            return Err(OpenFailure::Transient(format!("open: {error}")));
-        }
-        Err(error) => return Err(OpenFailure::Open(error)),
-    };
+    let release = open_with(engine.clone(), release_id, name, nzb, true).await?;
     let report = completeness::check_intake_for(
         engine.source().as_ref(),
         release.layout(),
@@ -794,6 +787,51 @@ pub async fn open_and_check<S: ByteSource>(
     match report.verdict {
         Verdict::Unrecoverable { message } => Err(OpenFailure::Incomplete(message)),
         _ => Ok(release),
+    }
+}
+
+/// The ready open: deobfuscation and `Engine::open_named_without_parity`,
+/// with no completeness STAT pass and no PAR2 recovery discovery. Ready NZBs
+/// were already verified available by nzbvault, and unreadable ones are
+/// reported through `/ready/feedback` rather than repaired inline. Only
+/// [`OpenFailure::Transient`] is worth retrying; the future is not `Send`.
+pub async fn open_for_ready<S: ByteSource>(
+    engine: Arc<Engine<S>>,
+    release_id: String,
+    name: String,
+    nzb: Nzb,
+) -> Result<Arc<Release<S>>, OpenFailure> {
+    open_with(engine, release_id, name, nzb, false).await
+}
+
+async fn open_with<S: ByteSource>(
+    engine: Arc<Engine<S>>,
+    release_id: String,
+    name: String,
+    mut nzb: Nzb,
+    with_parity: bool,
+) -> Result<Arc<Release<S>>, OpenFailure> {
+    match crate::deobfuscate::deobfuscate(engine.source().as_ref(), &mut nzb).await {
+        Ok(_) => {}
+        Err(error) if error.is_transient() => {
+            return Err(OpenFailure::Transient(format!("deobfuscate: {error}")));
+        }
+        // A missing PAR2 or head article: the open below gives the verdict.
+        Err(error) => log::warn!("nzbvfs-ready: {name}: deobfuscation skipped: {error}"),
+    }
+    let opened = if with_parity {
+        engine.open_named(&release_id, &name, &nzb).await
+    } else {
+        engine
+            .open_named_without_parity(&release_id, &name, &nzb)
+            .await
+    };
+    match opened {
+        Ok(release) => Ok(release),
+        Err(OpenError::Article(error)) if error.is_transient() => {
+            Err(OpenFailure::Transient(format!("open: {error}")))
+        }
+        Err(error) => Err(OpenFailure::Open(error)),
     }
 }
 

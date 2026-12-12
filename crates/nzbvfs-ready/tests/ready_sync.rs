@@ -19,6 +19,7 @@ fn config(page_limit: usize) -> SyncConfig {
         open_concurrency: 2,
         intake_concurrency: 4,
         retry_after: Duration::ZERO,
+        check_intake: false,
     }
 }
 
@@ -206,7 +207,11 @@ async fn an_unrecoverable_nzb_is_not_published_and_is_reported() {
 
     let catalog = Catalog::open_in_memory().unwrap();
     let api: Arc<dyn ReadyApi> = vault.clone();
-    let sync = ReadySync::new(catalog.clone(), nntp.engine(), api, config(500));
+    let checked = SyncConfig {
+        check_intake: true,
+        ..config(500)
+    };
+    let sync = ReadySync::new(catalog.clone(), nntp.engine(), api, checked);
     let report = sync.sync_once().await.unwrap();
     assert_eq!((report.bound, report.failed), (0, 1), "{report:?}");
     assert!(catalog.ready_slots().unwrap().is_empty());
@@ -222,6 +227,31 @@ async fn an_unrecoverable_nzb_is_not_published_and_is_reported() {
     sync.full_sync().await.unwrap();
     assert_eq!(vault.fetches.load(Ordering::SeqCst), fetches);
     assert_eq!(vault.feedback.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_default_a_ready_open_skips_the_intake_stat_pass() {
+    let nntp = Nntp::start().await;
+    let vault = Vault::new();
+    let data = media_bytes(100 * 1024, 6);
+    let (nzb, posted) = post(&nntp.store, &[("Gap.mkv".into(), data.clone())]);
+    // A middle article gone: the intake check would refuse it, but the
+    // default ready open does not STAT (nzbvault already verified it).
+    nntp.store
+        .remove(&posted[0].articles[3].message_id)
+        .unwrap();
+    let sha = vault.add_nzb(nzb);
+    vault.bind(movie("m1", "Gap", 2010, &sha, "Gap.mkv", data.len()));
+
+    let catalog = Catalog::open_in_memory().unwrap();
+    let api: Arc<dyn ReadyApi> = vault.clone();
+    assert!(!SyncConfig::default().check_intake);
+    assert_eq!(SyncConfig::default().open_concurrency, 8);
+    let sync = ReadySync::new(catalog.clone(), nntp.engine(), api, config(500));
+    let report = sync.sync_once().await.unwrap();
+    assert_eq!((report.bound, report.failed), (1, 0), "{report:?}");
+    assert!(catalog.ready_slot("m1").unwrap().is_some());
+    assert!(vault.feedback.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

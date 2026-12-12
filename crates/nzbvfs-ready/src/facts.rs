@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::api::ReadyItem;
-use crate::sync::{OpenFailure, choose_member, is_video, open_and_check};
+use crate::sync::{OpenFailure, choose_member, is_video, open_for_ready};
 
 /// The facts schema this probe writes (`facts_version`).
 pub const FACTS_VERSION: i64 = 1;
@@ -253,14 +253,7 @@ pub async fn probe<S: ByteSource>(
     if nzb.files.is_empty() {
         return Err(ProbeFailure::BadInput("NZB lists no files".into()));
     }
-    let opened = open_and_check(
-        engine,
-        release_id.to_string(),
-        release_id.to_string(),
-        nzb,
-        options.intake_concurrency.max(1),
-    )
-    .await;
+    let opened = open_for_ready(engine, release_id.to_string(), release_id.to_string(), nzb).await;
     let release = match opened {
         Ok(release) => release,
         Err(failure) => {

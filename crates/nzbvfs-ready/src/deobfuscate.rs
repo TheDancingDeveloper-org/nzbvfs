@@ -11,12 +11,15 @@
 
 use std::collections::HashMap;
 
+use futures_util::{StreamExt, TryStreamExt, stream};
 use md5::{Digest, Md5};
 use nzbvfs_engine::{ArticleError, ByteSource, SizeHint, subject_name};
 use nzbvfs_nzb::Nzb;
 
 /// Bytes the PAR2 16 KiB hash covers.
 const HASH16K: usize = 16 * 1024;
+/// Unrecognised file heads fetched at once.
+const HEAD_CONCURRENCY: usize = 8;
 /// Largest PAR2 file read whole while looking for file descriptions.
 const MAX_PAR2_BYTES: u64 = 8 * 1024 * 1024;
 const PACKET_MAGIC: &[u8; 8] = b"PAR2\0PKT";
@@ -161,10 +164,18 @@ pub async fn deobfuscate<S: ByteSource>(source: &S, nzb: &mut Nzb) -> Result<usi
 
     // The heads of the unrecognised files: hashed below, and a PAR2 posted
     // under a random name shows itself by its magic.
-    let mut heads: HashMap<usize, Vec<u8>> = HashMap::new();
-    for &index in &unknown {
-        heads.insert(index, head(source, nzb, index, HASH16K as u64).await?);
-    }
+    // Fetched HEAD_CONCURRENCY at a time: a fully obfuscated posting has
+    // dozens of volumes, and one head after another left intake idle.
+    let shared: &Nzb = nzb;
+    let heads: HashMap<usize, Vec<u8>> = stream::iter(unknown.iter().copied())
+        .map(|index| async move {
+            head(source, shared, index, HASH16K as u64)
+                .await
+                .map(|bytes| (index, bytes))
+        })
+        .buffer_unordered(HEAD_CONCURRENCY)
+        .try_collect()
+        .await?;
     let mut par2: Vec<usize> = (0..names.len())
         .filter(|&i| {
             is_par2_name(&names[i])
@@ -273,5 +284,51 @@ mod tests {
         assert!(is_recognised("Movie.mkv"));
         assert!(!is_recognised("a1b2c3d4e5f6"));
         assert!(!is_recognised("a1b2c3.bin"));
+    }
+
+    /// Records the most fetches in flight at once; every fetch fails after a
+    /// short wait, so the pass stops after the first wave.
+    #[derive(Default)]
+    struct Wide {
+        now: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ByteSource for Wide {
+        async fn fetch(
+            &self,
+            _id: &nzbvfs_nzb::MessageId,
+            _hint: SizeHint,
+        ) -> Result<nzbvfs_engine::Decoded, ArticleError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.now.fetch_add(1, SeqCst) + 1;
+            self.peak.fetch_max(now, SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            self.now.fetch_sub(1, SeqCst);
+            Err(ArticleError::Timeout)
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_heads_are_fetched_concurrently_and_bounded() {
+        let mut xml = String::from(
+            "<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">",
+        );
+        for i in 0..20 {
+            xml.push_str(&format!(
+                "<file poster=\"p\" date=\"0\" subject=\"&quot;{i:032x}&quot; yEnc (1/1)\">\
+                 <groups><group>a.b</group></groups><segments>\
+                 <segment bytes=\"100\" number=\"1\">h{i}@x</segment></segments></file>"
+            ));
+        }
+        xml.push_str("</nzb>");
+        let mut nzb = Nzb::parse_bytes(xml.as_bytes()).unwrap();
+        let source = Wide::default();
+        let result = deobfuscate(&source, &mut nzb).await;
+        assert!(matches!(result, Err(ArticleError::Timeout)), "{result:?}");
+        assert_eq!(
+            source.peak.load(std::sync::atomic::Ordering::SeqCst),
+            HEAD_CONCURRENCY
+        );
     }
 }
