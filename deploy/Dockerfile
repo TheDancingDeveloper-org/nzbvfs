@@ -63,6 +63,7 @@ RUN install -d -o abc -g abc -m 0755 \
 # The binary is set to 0755 explicitly: the runtime user is `abc`, and a
 # non-root user must be able to execute it whatever umask the build used.
 COPY --chmod=0755 --from=builder /src/target/release/nzbvfs /usr/local/bin/nzbvfs
+COPY --chmod=0755 --from=builder /src/target/release/nzbvfs-probe /usr/local/bin/nzbvfs-probe
 COPY deploy/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
