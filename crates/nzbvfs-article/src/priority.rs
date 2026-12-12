@@ -746,7 +746,13 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
         let counter = self.counter_for(phase);
         counter.fetch_add(1, Ordering::Relaxed);
         let started = tokio::time::Instant::now();
-        let result = self.inner.fetch(id, hint).await;
+        // WI-5520: a promoted entry runs on its read-ahead task, but a reader
+        // now waits on it, so it asks the connection budget as urgent.
+        let result = if phase == PROMOTED {
+            with_class(FetchClass::Urgent, self.inner.fetch(id, hint)).await
+        } else {
+            self.inner.fetch(id, hint).await
+        };
         if result.is_ok() {
             self.hedger.record(started.elapsed());
         }

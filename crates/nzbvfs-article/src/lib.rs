@@ -9,6 +9,7 @@
 
 mod a4f;
 mod atlas;
+pub mod budget;
 mod error;
 mod metrics;
 mod miss;
@@ -23,6 +24,7 @@ mod yenc;
 
 pub use a4f::A4fArticleSource;
 pub use atlas::{AtlasArticleSource, SizeHint, SourceConfig};
+pub use budget::{BudgetPermit, GrantSource, IdleSockets, ServerBudget, SocketBudget};
 pub use error::ArticleError;
 pub use metrics::{ArticleMetrics, Metrics};
 pub use miss::{Clock, MissCache, SystemClock};

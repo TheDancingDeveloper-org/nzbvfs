@@ -5,6 +5,7 @@ use atlas::config::UsenetServer;
 use atlas::nntp::{BackgroundBody, BackgroundRead, NntpError, Pool, says_absent};
 
 use crate::Presence;
+use crate::budget::{BudgetPermit, IdleSockets, SocketBudget};
 use crate::error::ArticleError;
 use crate::metrics::{ArticleMetrics, Metrics};
 use crate::miss::{Clock, MissCache, SystemClock};
@@ -71,7 +72,22 @@ impl Default for SourceConfig {
 
 struct Server {
     label: String,
-    pool: Pool,
+    pool: Arc<Pool>,
+}
+
+/// WI-5520: a one-server Atlas pool's sockets, as the budget sees them.
+struct PoolSockets(Arc<Pool>);
+
+impl IdleSockets for PoolSockets {
+    fn open(&self) -> usize {
+        self.0.server_stats().first().map_or(0, |stat| stat.open)
+    }
+
+    fn close_idle(&self) {
+        // Drops the idle connections only; a lease in use goes back to the
+        // pool (and is closed on the next trim) when its request finishes.
+        self.0.disconnect();
+    }
 }
 
 enum Attempt {
@@ -99,6 +115,8 @@ pub struct AtlasArticleSource {
     config: SourceConfig,
     misses: MissCache,
     metrics: ArticleMetrics,
+    /// WI-5520: the connection budget every request asks first, if any.
+    budget: Option<Arc<SocketBudget>>,
 }
 
 impl AtlasArticleSource {
@@ -124,7 +142,10 @@ impl AtlasArticleSource {
                     // for the background path's idle-server condition.
                     .with_body_patience(Duration::ZERO)
                     .with_body_tries(config.body_deadline, 0);
-                Server { label, pool }
+                Server {
+                    label,
+                    pool: Arc::new(pool),
+                }
             })
             .collect();
 
@@ -133,6 +154,40 @@ impl AtlasArticleSource {
             misses: MissCache::with_clock(config.miss_ttl, config.clock.clone()),
             config,
             metrics: ArticleMetrics::default(),
+            budget: None,
+        }
+    }
+
+    /// WI-5520: put every server under `budget`. Each request then waits for
+    /// a permit from its server's gate, so the sockets in use per server stay
+    /// at or below the grant, and idle sockets above a falling grant are
+    /// closed. The server's configured connections are the ceiling.
+    pub fn with_budget(mut self, budget: Arc<SocketBudget>) -> Self {
+        for server in &self.servers {
+            let ceiling = server.pool.connections(0);
+            budget.register(
+                &server.label,
+                ceiling,
+                Some(Arc::new(PoolSockets(server.pool.clone())) as Arc<dyn IdleSockets>),
+            );
+        }
+        self.budget = Some(budget);
+        self
+    }
+
+    /// The labels the servers are known by (the budget's server ids).
+    pub fn server_labels(&self) -> Vec<String> {
+        self.servers.iter().map(|s| s.label.clone()).collect()
+    }
+
+    async fn permit(&self, server: &Server) -> Option<BudgetPermit> {
+        match &self.budget {
+            Some(budget) => {
+                budget
+                    .acquire(&server.label, crate::priority::current_class())
+                    .await
+            }
+            None => None,
         }
     }
 
@@ -149,10 +204,14 @@ impl AtlasArticleSource {
     }
 
     async fn attempt(&self, server: &Server, id: &crate::MessageId, max_body: usize) -> Attempt {
+        let permit = self.permit(server).await;
         let read = server
             .pool
             .background_read(id.as_str(), max_body, BackgroundRead::Raw)
             .await;
+        // The connection is back in the pool: give the socket back before
+        // decoding, so a waiting request can use it.
+        drop(permit);
         match read {
             Ok(BackgroundBody::Body(raw)) => {
                 let decode = std::time::Instant::now();
@@ -248,6 +307,7 @@ impl crate::ArticleSource for AtlasArticleSource {
 impl AtlasArticleSource {
     async fn probe(&self, server: &Server, id: &crate::MessageId) -> Probe {
         // STAT transfers no body, so the byte cap does not apply; zero says so.
+        let _permit = self.permit(server).await;
         match server
             .pool
             .background_read(id.as_str(), 0, BackgroundRead::Stat)

@@ -10,6 +10,7 @@ repository.workspace = true
 futures-util = "0.3"
 log = "0.4"
 md5 = { package = "md-5", version = "0.10" }
+nzbvfs-article.workspace = true
 nzbvfs-catalog.workspace = true
 nzbvfs-engine.workspace = true
 nzbvfs-http.workspace = true
@@ -22,7 +23,6 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 atlas.workspace = true
-nzbvfs-article.workspace = true
 nzbvfs-fixture.workspace = true
 par-rs.workspace = true
 rusqlite = { version = "=0.40.2", features = ["bundled"] }

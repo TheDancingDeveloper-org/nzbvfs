@@ -19,8 +19,11 @@
 //! - [`ReadFeedback`]: tells nzbvault, once per slot and binding rev, about
 //!   a ready path whose reads fail for good (WI-5513, ED-2).
 //! - [`config_from_env`]: `NZBVFS_READY_URL`, `NZBVFS_READY_TOKEN_FILE`, ...
+//! - [`budget`]: the connection-budget client (WI-5520, ED-11): demand to
+//!   nzbvault, grants back, `NZBVFS_BUDGET_URL` and `NZBVFS_BUDGET_FLOOR`.
 
 pub mod api;
+pub mod budget;
 mod client;
 pub mod deobfuscate;
 pub mod facts;
@@ -37,6 +40,7 @@ pub use api::{
     ApiError, ChangesOutcome, ChangesPage, Feedback, ListOutcome, ReadyApi, ReadyChange, ReadyItem,
     ReadyPage,
 };
+pub use budget::{BudgetClient, BudgetEnv, HttpBudgetApi, budget_from_env};
 pub use client::HttpReadyApi;
 pub use feedback::ReadFeedback;
 pub use sync::{
