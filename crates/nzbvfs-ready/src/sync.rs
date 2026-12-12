@@ -820,6 +820,15 @@ mod tests {
     use super::*;
     use nzbvfs_engine::{Container, MemberLayout};
 
+    fn assert_send<T: Send>(_: T) {}
+
+    /// `nzbvfs` spawns `run` on tokio, so its future must stay `Send`
+    /// (a borrowing closure over `buffered` once broke that).
+    #[allow(dead_code)]
+    fn run_future_is_send<S: ByteSource + Send + Sync + 'static>(sync: Arc<ReadySync<S>>) {
+        assert_send(sync.run(Duration::from_secs(1)));
+    }
+
     fn layout(members: &[(&str, u64)]) -> Layout {
         Layout {
             version: nzbvfs_engine::LAYOUT_VERSION,
