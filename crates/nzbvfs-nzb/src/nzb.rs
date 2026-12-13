@@ -303,15 +303,12 @@ impl FileBuilder {
                 self.subject
             )));
         }
+        // Real indexer NZBs occasionally repeat the same `<segment number="N">`
+        // inside a `<file>` (often on an unused `.par2`, or a re-posted RAR
+        // segment). Ether and SABnzbd open these cleanly, so keep the first
+        // occurrence of each number rather than failing the whole NZB.
         self.segments.sort_by_key(|segment| segment.number);
-        for pair in self.segments.windows(2) {
-            if pair[0].number == pair[1].number {
-                return Err(NzbError::Invalid(format!(
-                    "file {:?} repeats segment number {}",
-                    self.subject, pair[0].number
-                )));
-            }
-        }
+        self.segments.dedup_by_key(|segment| segment.number);
         let posted_at = parse_date(&self.date);
         Ok(NzbFile {
             poster: self.poster,

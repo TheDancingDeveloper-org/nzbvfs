@@ -682,6 +682,12 @@ pub(crate) async fn expected_end<S: ByteSource>(
     let length = volume.length().map_err(OpenError::from)?;
     let mut pos = data_end;
     for _ in 0..MAX_BLOCKS {
+        if pos == length && format == RarFormat::Rar4 {
+            // RAR4's ENDARC (0x7B) block is optional; standard scene 50 MB
+            // volumes created with `rar -en` end cleanly right after the file
+            // data block, with `data_start + data_len == volume.length()`.
+            return Ok(length);
+        }
         if pos >= length {
             return Err(mismatch(
                 pos,
@@ -1307,5 +1313,61 @@ mod tests {
             "an understated length must not reach the end block"
         );
         assert!(end_at < length);
+    }
+
+    /// A [`ByteSource`] whose `fetch` is never expected to be called. The
+    /// `expected_end` cases exercised here short-circuit on the `pos` vs
+    /// `length` comparison before any `read_at`.
+    struct NeverFetched;
+
+    impl crate::source::ByteSource for NeverFetched {
+        async fn fetch(
+            &self,
+            _id: &crate::source::MessageId,
+            _hint: crate::source::SizeHint,
+        ) -> Result<crate::source::Decoded, crate::source::ArticleError> {
+            panic!("NeverFetched.fetch must not be called")
+        }
+    }
+
+    fn empty_volume(length: u64) -> Volume<NeverFetched> {
+        let segments = vec![crate::layout::SegmentRef {
+            message_id: "<x@y>".into(),
+            number: 1,
+            encoded_bytes: length.max(1),
+        }];
+        let volume = Volume::new("v".into(), segments, std::sync::Arc::new(NeverFetched)).unwrap();
+        volume.set_length(length).unwrap();
+        volume
+    }
+
+    #[tokio::test]
+    async fn rar4_data_ending_at_volume_end_without_endarc_is_accepted() {
+        let length = 50_000_000;
+        let volume = empty_volume(length);
+        let got = expected_end(&volume, RarFormat::Rar4, None, length)
+            .await
+            .expect("RAR4 pos == length is ok (ENDARC is optional)");
+        assert_eq!(got, length);
+    }
+
+    #[tokio::test]
+    async fn rar4_data_past_volume_end_is_still_a_mismatch() {
+        let length = 50_000_000;
+        let volume = empty_volume(length);
+        let error = expected_end(&volume, RarFormat::Rar4, None, length + 1)
+            .await
+            .expect_err("RAR4 pos > length remains a size mismatch");
+        assert!(error.to_string().contains("volume end or later"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn rar5_data_ending_at_volume_end_without_endarc_is_refused() {
+        let length = 50_000_000;
+        let volume = empty_volume(length);
+        let error = expected_end(&volume, RarFormat::Rar5, None, length)
+            .await
+            .expect_err("RAR5 pos == length is a mismatch (ENDARC is mandatory)");
+        assert!(error.to_string().contains("volume end or later"), "{error}");
     }
 }
