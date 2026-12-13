@@ -108,7 +108,10 @@ fn an_obfuscated_namespace_prefixed_nzb_parses() {
 }
 
 #[test]
-fn a_repeated_segment_number_is_refused() {
+fn a_repeated_segment_number_is_deduplicated() {
+    // Real indexer NZBs repeat segment numbers on unused .par2 files and
+    // re-posted RAR segments; Ether and SABnzbd open these cleanly, so
+    // `Nzb::parse` keeps the first occurrence rather than failing.
     let xml = r#"<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
   <file poster="p" date="0" subject="s">
     <segments>
@@ -117,11 +120,12 @@ fn a_repeated_segment_number_is_refused() {
     </segments>
   </file>
 </nzb>"#;
-    let error = Nzb::parse_str(xml).unwrap_err();
-    assert!(
-        error.to_string().contains("repeats segment number"),
-        "{error}"
-    );
+    let nzb = Nzb::parse_str(xml).unwrap();
+    assert_eq!(nzb.files.len(), 1);
+    let file = &nzb.files[0];
+    assert_eq!(file.segments.len(), 1, "duplicate segment number kept once");
+    assert_eq!(file.segments[0].number, 1);
+    assert_eq!(file.segments[0].message_id.as_str(), "<a@b>");
 }
 
 #[test]
