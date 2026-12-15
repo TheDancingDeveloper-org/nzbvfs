@@ -25,7 +25,7 @@ concurrency:
 jobs:
   check:
     name: check
-    runs-on: [self-hosted]
+    runs-on: [rust-unpriv]
     # Backstop only (WI-4843). PRs build the touched crates, so they finish well
     # inside 30; the merge queue builds the whole workspace and also saves the
     # cache, so it gets more. See docs/ci.md.
@@ -148,7 +148,7 @@ jobs:
 
   arr-sync:
     name: arr-sync
-    runs-on: [self-hosted]
+    runs-on: ci-small
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -167,7 +167,7 @@ jobs:
 
   bench:
     name: bench
-    runs-on: [self-hosted]
+    runs-on: ci-small
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -190,7 +190,7 @@ jobs:
   # exception for nntmux-yenc, which declares none (WI-4568).
   licenses:
     name: licenses
-    runs-on: [self-hosted]
+    runs-on: [rust-unpriv]
     timeout-minutes: 15
     continue-on-error: true
     steps:
