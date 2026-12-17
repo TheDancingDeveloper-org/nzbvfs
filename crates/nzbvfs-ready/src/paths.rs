@@ -101,12 +101,71 @@ fn disambiguator(item: &ReadyItem) -> String {
     safe(&title_key(item))
 }
 
+/// Whether a title is clearly obfuscated or garbage (a hex hash, a UUID, a
+/// random alphanumeric token, or nothing readable), as left by a failed
+/// deobfuscation. Deliberately conservative: short, numeric and stylised
+/// titles (`1917`, `M3GAN`, `F1`, `Se7en`, `WALL-E`, `9-1-1`) pass.
+pub fn is_obfuscated_or_bad_name(title: &str) -> bool {
+    let title = title.trim();
+    if !title.chars().any(char::is_alphanumeric) {
+        return true;
+    }
+    let is_sep = |c: char| c.is_whitespace() || matches!(c, '.' | '_' | '-');
+    let tokens: Vec<&str> = title.split(is_sep).filter(|t| !t.is_empty()).collect();
+    // A long hex (or all-digit) run is a hash, alone or inside a title.
+    let long_hash = |t: &str| {
+        t.len() >= 12
+            && t.bytes().all(|b| b.is_ascii_hexdigit())
+            && (t.bytes().all(|b| b.is_ascii_digit())
+                || (t.bytes().any(|b| b.is_ascii_digit())
+                    && t.bytes().any(|b| b.is_ascii_alphabetic())))
+    };
+    if tokens.iter().any(|t| long_hash(t)) {
+        return true;
+    }
+    // A UUID, or a hash cut up with separators and nothing else.
+    let compact: String = title.chars().filter(|c| !is_sep(*c)).collect();
+    if !title.chars().any(char::is_whitespace)
+        && compact.len() >= 20
+        && compact.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return true;
+    }
+    // One long token with no separators: random mixed-case or alphanumeric.
+    if let [token] = tokens.as_slice() {
+        let chars: Vec<char> = token.chars().collect();
+        if chars.len() >= 10 && chars.iter().all(char::is_ascii_alphanumeric) {
+            let has_digit = chars.iter().any(char::is_ascii_digit);
+            let has_alpha = chars.iter().any(char::is_ascii_alphabetic);
+            let inner_upper = chars[1..].iter().filter(|c| c.is_ascii_uppercase()).count();
+            let kind_changes = chars
+                .windows(2)
+                .filter(|w| w[0].is_ascii_digit() != w[1].is_ascii_digit())
+                .count();
+            let case_changes = chars
+                .windows(2)
+                .filter(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+                .count();
+            if has_digit && has_alpha && (kind_changes >= 3 || inner_upper >= 2) {
+                return true;
+            }
+            if !has_digit && case_changes >= 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The slot's path, or why it has none. `disambiguate` appends ` [<id>]` to
 /// the title's directory (and a movie's file name) when another title
 /// already owns the plain name.
 pub fn slot_path(item: &ReadyItem, ext: &str, disambiguate: bool) -> Result<SlotPath, String> {
     if item.title.trim().is_empty() {
         return Err("item has no title".into());
+    }
+    if is_obfuscated_or_bad_name(&item.title) {
+        return Err(format!("obfuscated or garbage title {:?}", item.title));
     }
     let key = title_key(item);
     let suffix = |name: String| {
@@ -237,5 +296,61 @@ mod tests {
         assert!(slot_path(&episode, "mkv", false).is_err());
         episode.media_type = "music".into();
         assert!(slot_path(&episode, "mkv", false).is_err());
+    }
+
+    #[test]
+    fn obfuscated_names_are_rejected() {
+        for bad in [
+            "844b08cd1dd8ac7adaf919d93dd26c54",
+            "03a6fa1134b8cc355f92a5877ccc24492a8d4066aaa711e1d45f0ca89a8c4974",
+            "ZQwbfjr32DYzwcqh",
+            "32esrdtfygi8ouij",
+            "aB3kP9xQ2mR7nT4v",
+            "aBcDeFgHiJkLmN",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "Some Movie 844b08cd1dd8ac7adaf919d93dd26c54",
+            "",
+            "  ",
+            "...---",
+        ] {
+            assert!(is_obfuscated_or_bad_name(bad), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn legitimate_titles_are_kept() {
+        for good in [
+            "1917",
+            "300",
+            "2012",
+            "9",
+            "2001 A Space Odyssey",
+            "28 Days Later",
+            "M3GAN",
+            "F1",
+            "Se7en",
+            "THX 1138",
+            "District 9",
+            "WALL-E",
+            "30 Rock",
+            "9-1-1",
+            "Interstellar",
+            "Fahrenheit451",
+            "The.Lord.of.the.Rings",
+            "Blade Runner 2049",
+            "Mr. Robot",
+            "Bad Boys II",
+        ] {
+            assert!(!is_obfuscated_or_bad_name(good), "{good:?} should be kept");
+        }
+    }
+
+    #[test]
+    fn an_obfuscated_title_has_no_path() {
+        let mut item = movie("ZQwbfjr32DYzwcqh", 2020);
+        assert!(slot_path(&item, "mkv", false).is_err());
+        item.title = "M3GAN".into();
+        item.year = 2022;
+        assert!(slot_path(&item, "mkv", false).is_ok());
     }
 }
