@@ -925,7 +925,7 @@ async fn run() -> io::Result<()> {
     let ready = nzbvfs_ready::config_from_env()?;
     let ready_api: Option<Arc<dyn nzbvfs_ready::ReadyApi>> = ready
         .as_ref()
-        .map(|ready| Arc::new(ready.client()) as Arc<dyn nzbvfs_ready::ReadyApi>);
+        .map(|ready| ready.api());
 
     // WI-4500 POC, off unless NZBVFS_HTTP_LISTEN is set: the same tree over
     // read-only HTTP/WebDAV for an rclone mount. FUSE below stays the default.
