@@ -923,9 +923,8 @@ async fn run() -> io::Result<()> {
     // WI-5512 (ED-1), off unless NZBVFS_READY_URL is set: follow nzbvault's
     // Ready API into the catalogue's ready tree.
     let ready = nzbvfs_ready::config_from_env()?;
-    let ready_api: Option<Arc<dyn nzbvfs_ready::ReadyApi>> = ready
-        .as_ref()
-        .map(|ready| ready.api());
+    let ready_api: Option<Arc<dyn nzbvfs_ready::ReadyApi>> =
+        ready.as_ref().map(|ready| ready.api());
 
     // WI-4500 POC, off unless NZBVFS_HTTP_LISTEN is set: the same tree over
     // read-only HTTP/WebDAV for an rclone mount. FUSE below stays the default.
