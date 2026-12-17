@@ -134,6 +134,9 @@ pub fn is_obfuscated_or_bad_name(title: &str) -> bool {
     // One long token with no separators: random mixed-case or alphanumeric.
     if let [token] = tokens.as_slice() {
         let chars: Vec<char> = token.chars().collect();
+        if chars.iter().all(|c| c.is_alphabetic()) && is_consonant_salad(&chars) {
+            return true;
+        }
         if chars.len() >= 10 && chars.iter().all(char::is_ascii_alphanumeric) {
             let has_digit = chars.iter().any(char::is_ascii_digit);
             let has_alpha = chars.iter().any(char::is_ascii_alphabetic);
@@ -155,6 +158,44 @@ pub fn is_obfuscated_or_bad_name(title: &str) -> bool {
         }
     }
     false
+}
+
+/// An unbroken all-letter token that cannot be a word: 20 or more letters, or
+/// 12 or more with a vowel ratio under 20% or a run of 6 consonants.
+fn is_consonant_salad(chars: &[char]) -> bool {
+    if chars.len() >= 20 {
+        return true;
+    }
+    if chars.len() < 12 {
+        return false;
+    }
+    let is_vowel = |c: &char| matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
+    let vowels = chars.iter().filter(|c| is_vowel(c)).count();
+    if vowels * 5 < chars.len() {
+        return true;
+    }
+    let mut run = 0;
+    for c in chars {
+        run = if is_vowel(c) { 0 } else { run + 1 };
+        if run >= 6 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The title a ready slot path was built from: the top directory name with
+/// its ` [id]` disambiguator and ` (year)` suffix removed.
+pub fn title_of_slot_path(path: &str) -> &str {
+    let dir = path.trim_start_matches('/').split('/').nth(1).unwrap_or("");
+    let strip = |s: &str, open: char, close: char| -> usize {
+        match (s.strip_suffix(close), s.rfind(open)) {
+            (Some(_), Some(i)) if i > 0 => i,
+            _ => s.len(),
+        }
+    };
+    let dir = dir[..strip(dir, '[', ']')].trim_end();
+    dir[..strip(dir, '(', ')')].trim_end()
 }
 
 /// The slot's path, or why it has none. `disambiguate` appends ` [<id>]` to
@@ -312,6 +353,9 @@ mod tests {
             "",
             "  ",
             "...---",
+            "Nbtrretetnbmbtevcvbcwermtnbrwcqnrmtrbcwe",
+            "BcccVczxvzxcrqrewRwerwrwetwtwetrwert",
+            "Qwrtpsdfghjklz",
         ] {
             assert!(is_obfuscated_or_bad_name(bad), "{bad:?} should be rejected");
         }
@@ -340,9 +384,29 @@ mod tests {
             "Blade Runner 2049",
             "Mr. Robot",
             "Bad Boys II",
+            "Overcompensating",
+            "Oppenheimer",
+            "Schwarzenegger",
         ] {
             assert!(!is_obfuscated_or_bad_name(good), "{good:?} should be kept");
         }
+    }
+
+    #[test]
+    fn slot_path_titles_are_recovered() {
+        assert_eq!(
+            title_of_slot_path("/Movies/Heat (1995)/Heat (1995).mkv"),
+            "Heat"
+        );
+        assert_eq!(
+            title_of_slot_path("/TV/Show [ab12]/Season 01/x.mkv"),
+            "Show"
+        );
+        assert_eq!(
+            title_of_slot_path("/Movies/1917 (2019) [tmdb-1]/a.mkv"),
+            "1917"
+        );
+        assert_eq!(title_of_slot_path("/Movies/(2019)/a.mkv"), "(2019)");
     }
 
     #[test]

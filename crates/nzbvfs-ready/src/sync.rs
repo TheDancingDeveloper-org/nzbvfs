@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 use crate::api::{
     ApiError, ChangesOutcome, Feedback, ListOutcome, PLANNER, ReadyApi, ReadyChange, ReadyItem,
 };
-use crate::paths::{ready_ext, slot_path};
+use crate::paths::{is_obfuscated_or_bad_name, ready_ext, slot_path, title_of_slot_path};
 
 /// Tuning for the syncer.
 #[derive(Clone, Debug)]
@@ -228,6 +228,27 @@ pub fn choose_member(layout: &Layout, item: &ReadyItem) -> Option<usize> {
     largest(true).or_else(|| largest(false))
 }
 
+/// Delete, in place, every bound slot (and its failure row, and any NZB left
+/// unbound) whose title fails [`is_obfuscated_or_bad_name`], left by an older,
+/// laxer filter. Valid rows stay. Returns how many slots went.
+pub fn prune_bad_names(catalog: &Catalog) -> Result<usize, SyncError> {
+    let mut pruned = 0;
+    for binding in catalog.ready_slots()? {
+        if is_obfuscated_or_bad_name(title_of_slot_path(&binding.path))
+            && catalog.ready_unbind(&binding.slot)?
+        {
+            pruned += 1;
+        }
+    }
+    if pruned > 0 {
+        catalog.ready_collect_nzbs()?;
+        log::info!("ready: pruned {pruned} obfuscated catalogue row(s)");
+    } else {
+        log::debug!("ready: no obfuscated catalogue rows to prune");
+    }
+    Ok(pruned)
+}
+
 impl<S: ByteSource> ReadySync<S> {
     pub fn new(
         catalog: Catalog,
@@ -235,13 +256,23 @@ impl<S: ByteSource> ReadySync<S> {
         api: Arc<dyn ReadyApi>,
         config: SyncConfig,
     ) -> Self {
-        ReadySync {
+        let sync = ReadySync {
             catalog,
             engine,
             api,
             config,
             pages: Mutex::new(PageCache::new()),
+        };
+        if let Err(error) = sync.prune_bad_names() {
+            log::warn!("ready: pruning obfuscated rows failed: {error}");
         }
+        sync
+    }
+
+    /// Delete, in place, every bound slot whose title fails
+    /// [`is_obfuscated_or_bad_name`] (see [`prune_bad_names`]).
+    pub fn prune_bad_names(&self) -> Result<usize, SyncError> {
+        prune_bad_names(&self.catalog)
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -888,6 +919,79 @@ mod tests {
             parity: None,
             crypt: None,
         }
+    }
+
+    fn bind(catalog: &Catalog, slot: &str, path: &str, sha: &str) {
+        let mut l = layout(&[("inner.mkv", 10)]);
+        l.members[0].chunks.push(nzbvfs_engine::Chunk {
+            volume: 0,
+            data_start: 0,
+            len: 10,
+            iv: None,
+        });
+        l.volumes.push(nzbvfs_engine::VolumeLayout {
+            name: "inner.mkv".into(),
+            length: 10,
+            segments: vec![nzbvfs_engine::SegmentRef {
+                message_id: "<f@nzbvfs.invalid>".into(),
+                number: 1,
+                encoded_bytes: 10,
+            }],
+        });
+        let binding = ReadyBinding {
+            slot: slot.into(),
+            path: path.into(),
+            title_key: "k".into(),
+            release_id: ready_release_id(sha),
+            nzb_sha256: sha.into(),
+            member_index: 0,
+            size: 10,
+            mtime: 1,
+            binding_rev: 1,
+        };
+        catalog
+            .ready_bind(
+                &binding,
+                Some(ReadyNzb {
+                    sha256: sha,
+                    nzb_blob: b"<nzb/>",
+                    layout: &l,
+                    release_name: "inner.mkv",
+                }),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn startup_prune_removes_bad_rows_and_keeps_good_ones() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        bind(&catalog, "g1", "/Movies/Heat (1995)/Heat (1995).mkv", "aa");
+        bind(&catalog, "g2", "/Movies/1917 (2019)/1917 (2019).mkv", "bb");
+        bind(
+            &catalog,
+            "b1",
+            "/Movies/Nbtrretetnbmbtevcvbcwermtnbrwcqnrmtrbcwe/Nbtrretetnbmbtevcvbcwermtnbrwcqnrmtrbcwe.mkv",
+            "cc",
+        );
+        bind(
+            &catalog,
+            "b2",
+            "/TV/BcccVczxvzxcrqrewRwerwrwetwtwetrwert/S/x.mkv",
+            "dd",
+        );
+
+        assert_eq!(prune_bad_names(&catalog).unwrap(), 2);
+        let mut slots: Vec<String> = catalog
+            .ready_slots()
+            .unwrap()
+            .into_iter()
+            .map(|b| b.slot)
+            .collect();
+        slots.sort();
+        assert_eq!(slots, ["g1", "g2"]);
+        assert!(catalog.ready_nzb_layout("cc").unwrap().is_none());
+        assert!(catalog.ready_nzb_layout("aa").unwrap().is_some());
+        assert_eq!(prune_bad_names(&catalog).unwrap(), 0);
     }
 
     fn item(inner: &str, size: i64) -> ReadyItem {
