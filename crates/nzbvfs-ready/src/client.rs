@@ -5,11 +5,11 @@ use std::time::Duration;
 use crate::api::{ApiError, ChangesOutcome, ChangesPage, Feedback, ListOutcome, ReadyApi};
 
 /// The API prefix nzbvault serves under.
-const PREFIX: &str = "/api/v1";
+pub(crate) const PREFIX: &str = "/api/v1";
 /// Largest NZB accepted from nzbvault.
-const MAX_NZB_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_NZB_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest JSON page accepted.
-const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
 
 /// nzbvault over HTTP. Tokens travel only in the `Authorization` header and
 /// never appear in an error message.
@@ -76,12 +76,12 @@ impl HttpReadyApi {
     }
 }
 
-fn transport_error(url: &str, error: &ureq::Error) -> ApiError {
+pub(crate) fn transport_error(url: &str, error: &ureq::Error) -> ApiError {
     // Every transport failure (refused, reset, timeout, DNS) may pass.
     ApiError::transient(format!("{url}: {error}"))
 }
 
-fn status_error(url: &str, status: u16) -> ApiError {
+pub(crate) fn status_error(url: &str, status: u16) -> ApiError {
     let message = format!("{url}: HTTP {status}");
     if status == 429 || status >= 500 || status == 408 {
         ApiError::transient(message)
@@ -90,7 +90,7 @@ fn status_error(url: &str, status: u16) -> ApiError {
     }
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(
     url: &str,
     response: ureq::http::Response<ureq::Body>,
 ) -> Result<T, ApiError> {
@@ -114,7 +114,7 @@ fn ready_seq(response: &ureq::http::Response<ureq::Body>) -> i64 {
 }
 
 /// Percent-encode a query value or path segment (RFC 3986 unreserved kept).
-fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
