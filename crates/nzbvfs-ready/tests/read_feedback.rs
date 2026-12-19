@@ -214,6 +214,7 @@ fn a_failed_post_is_retried_and_a_sent_one_is_not() {
             binding_rev: 3,
         },
         reason: ReadyFailureReason::MissingArticles,
+        offset: Some(4096),
         actual_size: None,
         detail: "article missing".into(),
     };
