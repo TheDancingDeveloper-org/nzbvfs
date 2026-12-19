@@ -153,6 +153,8 @@ fn the_client_speaks_nzbvaults_ready_api() {
         advertised_size: 0,
         actual_size: 0,
         planner: "nzbvfs".into(),
+        detail: String::new(),
+        offset: 0,
     })
     .unwrap();
 

@@ -133,6 +133,10 @@ pub struct Feedback {
     pub actual_size: i64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub planner: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub offset: i64,
 }
 
 /// The `planner` nzbvfs names itself as in feedback.

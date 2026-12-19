@@ -12,13 +12,15 @@ use std::time::Duration;
 use common::*;
 use nzbvfs_catalog::Catalog;
 use nzbvfs_ready::{
-    ApiError, ChangesOutcome, HttpExplorerApi, ReadyApi, ReadySync, SyncConfig, explorer,
+    ApiError, ChangesOutcome, HttpExplorerApi, ReadyApi, ReadyItem, ReadySync, SyncConfig, explorer,
 };
 
 #[derive(Debug, Clone)]
 struct Seen {
     line: String,
     key: Option<String>,
+    auth: Option<String>,
+    body: String,
 }
 
 /// Answer each request with `respond(request)`; record what came in.
@@ -38,6 +40,8 @@ fn serve(
             let mut request = Seen {
                 line: line.trim().to_string(),
                 key: None,
+                auth: None,
+                body: String::new(),
             };
             let mut length = 0usize;
             loop {
@@ -50,12 +54,14 @@ fn serve(
                 let (name, value) = header.split_once(':').unwrap();
                 match name.to_ascii_lowercase().as_str() {
                     "x-api-key" => request.key = Some(value.trim().into()),
+                    "authorization" => request.auth = Some(value.trim().into()),
                     "content-length" => length = value.trim().parse().unwrap(),
                     _ => {}
                 }
             }
             let mut body = vec![0u8; length];
             reader.read_exact(&mut body).unwrap();
+            request.body = String::from_utf8(body.clone()).unwrap();
             let (status, body) = respond(&request);
             log.lock().unwrap().push(request);
             let out = format!(
@@ -221,6 +227,88 @@ fn an_empty_list_clears_nothing_the_feed_cannot_refill() {
         other => panic!("{other:?}"),
     }
     assert!(explorer::to_ready_item(&Default::default()).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bad_name_is_rejected_without_fetching_or_opening() {
+    let nntp = Nntp::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+
+    let bytes = media_bytes(20 * 1024, 9);
+    let (nzb, _) = post(&nntp.store, &[("bad.mkv".into(), bytes.clone())]);
+    let sha = sha_hex(&nzb);
+    let (base, seen) = serve(move |request| {
+        if request.line.contains("/api/v1/nzb/") {
+            (200, nzb.clone())
+        } else {
+            (
+                200,
+                br#"{"items":[],"removed":[],"next_cursor":null,"has_more":false}"#.to_vec(),
+            )
+        }
+    });
+    let item = ReadyItem {
+        slot: sha.clone(),
+        release_id: sha.clone(),
+        nzb_sha256: sha.clone(),
+        title: "a1b2c3d4e5f60708090a0b0c".into(),
+        media_type: "movie".into(),
+        year: 2000,
+        container: "mkv".into(),
+        ..ReadyItem::default()
+    };
+    let catalog = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+    let api: Arc<dyn ReadyApi> = Arc::new(HttpExplorerApi::new(
+        &base,
+        "sekrit".into(),
+        Duration::from_secs(5),
+    ));
+    let sync = ReadySync::new(catalog.clone(), nntp.engine(), api, SyncConfig::default());
+    let applied = sync.apply(&item).await.unwrap();
+
+    assert!(
+        matches!(applied, nzbvfs_ready::Applied::Failed { .. }),
+        "{applied:?}"
+    );
+    assert!(catalog.ready_slot(&item.slot).unwrap().is_none());
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .all(|request| !request.line.contains("/api/v1/nzb/")),
+        "a rejected name must not fetch the NZB"
+    );
+}
+
+#[test]
+fn feedback_posts_the_explorer_body_and_bearer_auth() {
+    let (base, seen) = serve(|_| (204, Vec::new()));
+    let api = HttpExplorerApi::new(&base, "sekrit".into(), Duration::from_secs(5));
+    let feedback = nzbvfs_ready::Feedback {
+        release_id: id(7),
+        nzb_sha256: id(7),
+        reason: "missing_articles".into(),
+        advertised_size: 0,
+        actual_size: 0,
+        planner: String::new(),
+        detail: "article missing".into(),
+        offset: 4096,
+    };
+    api.feedback(&feedback).unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].line, "POST /api/v1/ready/feedback HTTP/1.1");
+    assert_eq!(seen[0].key, None);
+    assert_eq!(seen[0].auth.as_deref(), Some("Bearer sekrit"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&seen[0].body).unwrap(),
+        serde_json::json!({
+            "id": id(7),
+            "reason": "missing_articles",
+            "detail": "article missing",
+            "offset": 4096,
+        })
+    );
 }
 
 /// Whether the mock's path part of `line` is `/api/v1/ready` with `since`.

@@ -726,6 +726,9 @@ impl<S: ByteSource> ReadySync<S> {
         if self.skip(item).ok()? {
             return None;
         }
+        if slot_path(item, &ready_ext(&item.container), false).is_err() {
+            return None;
+        }
         let sha = item.nzb_sha256.trim().to_ascii_lowercase();
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -791,6 +794,12 @@ impl<S: ByteSource> ReadySync<S> {
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(Applied::Failed {
                 error: format!("bad nzb_sha256 {:?}", item.nzb_sha256),
+                reported: false,
+            });
+        }
+        if let Err(error) = slot_path(item, &ready_ext(&item.container), false) {
+            return Ok(Applied::Failed {
+                error,
                 reported: false,
             });
         }
@@ -1179,6 +1188,8 @@ impl<S: ByteSource> ReadySync<S> {
             advertised_size: 0,
             actual_size: 0,
             planner: PLANNER.into(),
+            detail: error.clone(),
+            offset: 0,
         };
         let reported = match self.call(move |api| api.feedback(&feedback)).await {
             Ok(()) => true,
