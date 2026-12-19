@@ -38,7 +38,9 @@ pub use health::LibraryRow;
 pub use migrate::SCHEMA_VERSION;
 pub use mirror::{ExternalSource, MirrorArr, MirrorItem, MirrorState};
 pub use model::{DirEntry, EntryKind, Member, NewMember, RebindConflict, Stat, State};
-pub use ready::{READY_ROOTS, ReadyBinding, ReadyFailure, ReadyFile, ReadyNzb, ready_release_id};
+pub use ready::{
+    READY_ROOTS, ReadyBinding, ReadyCandidate, ReadyFailure, ReadyFile, ReadyNzb, ready_release_id,
+};
 pub use redact::redact_secrets;
 pub use repair_jobs::{RepairJob, RepairJobState};
 pub use settings::CANDIDATES_ENABLED_KEY;

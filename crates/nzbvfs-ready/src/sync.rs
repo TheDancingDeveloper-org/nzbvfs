@@ -25,7 +25,7 @@ use futures_util::StreamExt;
 use futures_util::stream;
 use nzbvfs_article::{FetchClass, priority::with_class};
 use nzbvfs_catalog::{
-    Catalog, CatalogError, ReadyBinding, ReadyFailure, ReadyNzb, ready_release_id,
+    Catalog, CatalogError, ReadyBinding, ReadyCandidate, ReadyFailure, ReadyNzb, ready_release_id,
 };
 use nzbvfs_engine::completeness::{self, Verdict};
 use nzbvfs_engine::{ByteSource, Engine, Layout, OpenError, Release};
@@ -35,7 +35,11 @@ use sha2::{Digest, Sha256};
 use crate::api::{
     ApiError, ChangesOutcome, Feedback, ListOutcome, PLANNER, ReadyApi, ReadyChange, ReadyItem,
 };
-use crate::paths::{is_obfuscated_or_bad_name, ready_ext, slot_path, title_of_slot_path};
+use crate::paths::{
+    IdLinks, episode_tag, is_obfuscated_or_bad_name, links_of, ready_ext, slot_path,
+    title_of_slot_path, title_slot_key,
+};
+use crate::rank::RankConfig;
 
 /// Tuning for the syncer.
 #[derive(Clone, Debug)]
@@ -52,6 +56,13 @@ pub struct SyncConfig {
     /// default: nzbvault's verifier already checked availability, and read
     /// failures go back through `/ready/feedback`.
     pub check_intake: bool,
+    /// One slot per title (WI-5816), for a source whose slots are releases
+    /// (nzb-explorer): every release is a candidate of its title, the best
+    /// one that opens is bound at the title's path, and the rest stand by
+    /// for an upgrade or a failover. Off for nzbvault, which binds titles.
+    pub one_slot_per_title: bool,
+    /// How a title's candidates are ranked (`NZBVFS_READY_RANK`).
+    pub rank: RankConfig,
 }
 
 impl Default for SyncConfig {
@@ -62,6 +73,8 @@ impl Default for SyncConfig {
             intake_concurrency: 8,
             retry_after: Duration::from_secs(60),
             check_intake: false,
+            one_slot_per_title: false,
+            rank: RankConfig::default(),
         }
     }
 }
@@ -249,6 +262,169 @@ pub fn prune_bad_names(catalog: &Catalog) -> Result<usize, SyncError> {
     Ok(pruned)
 }
 
+/// A title's slot: its [`title_slot_key`] and [`episode_tag`].
+type TitleSlot = (String, String);
+
+/// One title's election: its candidates best first, the slots bound for it
+/// now, and the best-ranked bound candidate.
+struct TitlePlan {
+    key: TitleSlot,
+    ranked: Vec<ReadyItem>,
+    bound: Vec<String>,
+    current: Option<String>,
+}
+
+impl TitlePlan {
+    /// The candidate the election tries first, when that is not the one
+    /// already bound.
+    fn first_to_open(&self) -> Option<&ReadyItem> {
+        let first = self.ranked.first()?;
+        (self.current.as_deref() != Some(first.slot.as_str())).then_some(first)
+    }
+}
+
+/// The catalogue's id links as a map.
+fn id_links(catalog: &Catalog) -> Result<IdLinks, SyncError> {
+    Ok(catalog
+        .ready_id_links()?
+        .into_iter()
+        .map(|(media, alias, canonical)| ((media, alias), canonical))
+        .collect())
+}
+
+/// A stored candidate's item, keyed to its title (so its path's title key
+/// and disambiguator are the title's, whichever release serves it).
+fn candidate_item(json: &str, key: &TitleSlot) -> Option<ReadyItem> {
+    let mut item: ReadyItem = serde_json::from_str(json).ok()?;
+    item.title_id = key.0.clone();
+    Some(item)
+}
+
+/// Publish an opened (or stored) NZB's member at the item's slot path,
+/// replacing the `replace` slots in the same transaction. With
+/// `conflict_retries` a path another slot holds is retried later (one slot
+/// per title: the holder is usually about to move) instead of failing.
+fn publish(
+    catalog: &Catalog,
+    item: &ReadyItem,
+    sha: &str,
+    layout: &Layout,
+    opened: Option<(Layout, Vec<u8>, String)>,
+    replace: &[String],
+    conflict_retries: bool,
+) -> Result<Applied, SyncError> {
+    let Some(index) = choose_member(layout, item) else {
+        return Ok(Applied::Failed {
+            error: "the NZB has no member to serve".into(),
+            reported: false,
+        });
+    };
+    let member = &layout.members[index];
+    if item.size > 0 && member.size != item.size as u64 {
+        log::warn!(
+            "nzbvfs-ready: slot={} advertised size {} differs from member {:?} size {}; serving the member's",
+            item.slot,
+            item.size,
+            member.name,
+            member.size
+        );
+    }
+    let ext = ready_ext(&item.container);
+    let mut path = match slot_path(item, &ext, false) {
+        Ok(path) => path,
+        Err(error) => {
+            return Ok(Applied::Failed {
+                error,
+                reported: false,
+            });
+        }
+    };
+    if catalog.ready_dir_owned_by_other_except(&path.top_dir, &path.title_key, replace)? {
+        path = slot_path(item, &ext, true).map_err(SyncError::Task)?;
+    }
+    let binding = ReadyBinding {
+        slot: item.slot.clone(),
+        path: path.path.clone(),
+        title_key: path.title_key,
+        release_id: item.release_id.clone(),
+        nzb_sha256: sha.to_string(),
+        member_index: index as u32,
+        size: member.size,
+        mtime: mtime_of(item),
+        binding_rev: item.binding_rev,
+    };
+    let nzb = opened.as_ref().map(|(layout, blob, name)| ReadyNzb {
+        sha256: sha,
+        nzb_blob: blob,
+        layout,
+        release_name: name,
+    });
+    match catalog.ready_bind_replacing(&binding, nzb, replace) {
+        Ok(()) => Ok(Applied::Bound {
+            path: path.path,
+            opened: opened.is_some(),
+        }),
+        Err(CatalogError::AlreadyExists(path) | CatalogError::NotADirectory(path)) => {
+            let error = format!("another slot owns {path:?}");
+            Ok(if conflict_retries {
+                Applied::Retry { error }
+            } else {
+                Applied::Failed {
+                    error,
+                    reported: false,
+                }
+            })
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// One slot per title (WI-5816): where several releases of one title are
+/// bound (the duplicate `[tmdb-…]`/`[tt…]` folders an older syncer left),
+/// keep the best-ranked one, move it to the title's path and unbind the
+/// rest, in one transaction per title. Every bound release has opened, so
+/// only the rank decides. Returns how many bindings went.
+pub fn collapse_duplicate_titles(catalog: &Catalog, rank: &RankConfig) -> Result<usize, SyncError> {
+    let mut titles: BTreeMap<TitleSlot, Vec<ReadyItem>> = BTreeMap::new();
+    for candidate in catalog.ready_candidates()? {
+        if catalog.ready_slot(&candidate.slot)?.is_none() {
+            continue;
+        }
+        let key = (candidate.title_key.clone(), candidate.episode.clone());
+        if let Some(item) = candidate_item(&candidate.item_json, &key) {
+            titles.entry(key).or_default().push(item);
+        }
+    }
+    let mut collapsed = 0;
+    for ((title, episode), mut items) in titles {
+        if items.len() < 2 {
+            continue;
+        }
+        let bound: Vec<String> = items.iter().map(|item| item.slot.clone()).collect();
+        rank.sort(&mut items);
+        let best = &items[0];
+        let sha = best.nzb_sha256.trim().to_ascii_lowercase();
+        let Some((layout, _)) = catalog.ready_nzb_layout(&sha)? else {
+            continue;
+        };
+        match publish(catalog, best, &sha, &layout, None, &bound, true)? {
+            Applied::Bound { path, .. } => {
+                log::info!(
+                    "nzbvfs-ready: title={title} episode={episode:?}: kept slot={} at {path:?}, unbound {} duplicate(s)",
+                    best.slot,
+                    bound.len() - 1
+                );
+                collapsed += bound.len() - 1;
+            }
+            other => log::warn!("nzbvfs-ready: title={title}: collapse failed: {other:?}"),
+        }
+    }
+    if collapsed > 0 {
+        catalog.ready_collect_nzbs()?;
+    }
+    Ok(collapsed)
+}
+
 impl<S: ByteSource> ReadySync<S> {
     pub fn new(
         catalog: Catalog,
@@ -265,6 +441,11 @@ impl<S: ByteSource> ReadySync<S> {
         };
         if let Err(error) = sync.prune_bad_names() {
             log::warn!("ready: pruning obfuscated rows failed: {error}");
+        }
+        if sync.config.one_slot_per_title
+            && let Err(error) = sync.prepare_titles()
+        {
+            log::warn!("ready: preparing one slot per title failed: {error}");
         }
         sync
     }
@@ -384,8 +565,12 @@ impl<S: ByteSource> ReadySync<S> {
             };
             first_seq.get_or_insert(seq);
             seen.extend(slots);
-            for applied in self.apply_all(items).await {
-                report.count(&applied?);
+            if self.config.one_slot_per_title {
+                self.apply_titles(items, Vec::new(), &mut report).await?;
+            } else {
+                for applied in self.apply_all(items).await {
+                    report.count(&applied?);
+                }
             }
             if next.is_empty() {
                 break;
@@ -393,6 +578,23 @@ impl<S: ByteSource> ReadySync<S> {
             cursor = next;
         }
 
+        if self.config.one_slot_per_title {
+            // Whatever the source no longer lists leaves its title, which
+            // fails over to a standby.
+            let mut removed: BTreeSet<String> = BTreeSet::new();
+            for candidate in self.catalog.ready_candidates()? {
+                if !seen.contains(&candidate.slot) {
+                    removed.insert(candidate.slot);
+                }
+            }
+            for binding in self.catalog.ready_slots()? {
+                if !seen.contains(&binding.slot) {
+                    removed.insert(binding.slot);
+                }
+            }
+            self.apply_titles(Vec::new(), removed.into_iter().collect(), &mut report)
+                .await?;
+        }
         for binding in self.catalog.ready_slots()? {
             if !seen.contains(&binding.slot) && self.catalog.ready_unbind(&binding.slot)? {
                 report.unbound += 1;
@@ -435,20 +637,26 @@ impl<S: ByteSource> ReadySync<S> {
                 last.insert(change.slot.clone(), change);
             }
             let mut binds = Vec::new();
+            let mut removed = Vec::new();
             for (slot, change) in last {
                 match (change.action.as_str(), change.item) {
                     ("bind", Some(item)) => binds.push(item),
-                    _ => {
-                        // An unbind, or a bind whose slot is unbound again.
-                        if self.catalog.ready_unbind(&slot)? {
-                            report.unbound += 1;
-                        }
-                        self.catalog.ready_forget_failure(&slot)?;
-                    }
+                    // An unbind, or a bind whose slot is unbound again.
+                    _ => removed.push(slot),
                 }
             }
-            for applied in self.apply_all(binds).await {
-                report.count(&applied?);
+            if self.config.one_slot_per_title {
+                self.apply_titles(binds, removed, &mut report).await?;
+            } else {
+                for slot in removed {
+                    if self.catalog.ready_unbind(&slot)? {
+                        report.unbound += 1;
+                    }
+                    self.catalog.ready_forget_failure(&slot)?;
+                }
+                for applied in self.apply_all(binds).await {
+                    report.count(&applied?);
+                }
             }
             self.catalog.ready_collect_nzbs()?;
             if page.next_seq > seq {
@@ -473,8 +681,14 @@ impl<S: ByteSource> ReadySync<S> {
             .filter(|failure| failure.retry && failure.failed_at <= due)
             .filter_map(|failure| serde_json::from_str(failure.item_json.as_deref()?).ok())
             .collect();
-        for applied in self.apply_all(items).await {
-            report.count(&applied?);
+        if self.config.one_slot_per_title {
+            if !items.is_empty() {
+                self.apply_titles(items, Vec::new(), report).await?;
+            }
+        } else {
+            for applied in self.apply_all(items).await {
+                report.count(&applied?);
+            }
         }
         self.catalog.ready_collect_nzbs()?;
         Ok(())
@@ -554,49 +768,25 @@ impl<S: ByteSource> ReadySync<S> {
         if self.skip(item)? {
             return Ok(Applied::Unchanged);
         }
-        let applied = self.bind(item, opened).await?;
-        match &applied {
-            Applied::Failed { error, .. } | Applied::Retry { error } => {
-                let retry = matches!(applied, Applied::Retry { .. });
-                log::warn!(
-                    "nzbvfs-ready: slot={} release={} sha={} {}: {error}",
-                    item.slot,
-                    item.release_id,
-                    item.nzb_sha256,
-                    if retry {
-                        "retry later"
-                    } else {
-                        "not published"
-                    }
-                );
-                if !retry {
-                    // The slot shows nothing rather than a binding nzbvault
-                    // has moved away from. A transient failure keeps the old
-                    // binding serving until the new one opens.
-                    self.catalog.ready_unbind(&item.slot)?;
-                }
-                self.catalog.ready_record_failure(&ReadyFailure {
-                    slot: item.slot.clone(),
-                    nzb_sha256: item.nzb_sha256.clone(),
-                    binding_rev: item.binding_rev,
-                    error: error.clone(),
-                    failed_at: now_secs(),
-                    retry,
-                    item_json: retry.then(|| serde_json::to_string(item).unwrap_or_default()),
-                })?;
-            }
-            Applied::Bound { path, opened } => log::info!(
-                "nzbvfs-ready: slot={} bound path={path:?} sha={} rev={} opened={opened}",
-                item.slot,
-                item.nzb_sha256,
-                item.binding_rev
-            ),
-            Applied::Unchanged => {}
+        let applied = self.bind(item, opened, &[]).await?;
+        if matches!(applied, Applied::Failed { .. }) {
+            // The slot shows nothing rather than a binding nzbvault has moved
+            // away from. A transient failure keeps the old binding serving
+            // until the new one opens.
+            self.catalog.ready_unbind(&item.slot)?;
         }
+        self.record(item, &applied)?;
         Ok(applied)
     }
 
-    async fn bind(&self, item: &ReadyItem, pre: Option<PreOpened>) -> Result<Applied, SyncError> {
+    /// Open (unless stored) and publish one item. `replace` are the slots
+    /// this bind takes the title's place from (one slot per title).
+    async fn bind(
+        &self,
+        item: &ReadyItem,
+        pre: Option<PreOpened>,
+        replace: &[String],
+    ) -> Result<Applied, SyncError> {
         let sha = item.nzb_sha256.trim().to_ascii_lowercase();
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(Applied::Failed {
@@ -616,68 +806,260 @@ impl<S: ByteSource> ReadySync<S> {
                 Err(applied) => return Ok(applied),
             },
         };
-        let Some(index) = choose_member(&layout, item) else {
-            return Ok(Applied::Failed {
-                error: "the NZB has no member to serve".into(),
-                reported: false,
-            });
-        };
-        let member = &layout.members[index];
-        if item.size > 0 && member.size != item.size as u64 {
-            log::warn!(
-                "nzbvfs-ready: slot={} advertised size {} differs from member {:?} size {}; serving the member's",
+        publish(
+            &self.catalog,
+            item,
+            &sha,
+            &layout,
+            opened,
+            replace,
+            self.config.one_slot_per_title,
+        )
+    }
+
+    /// Log an outcome and remember a failure (a transient one with its item,
+    /// for a retry).
+    fn record(&self, item: &ReadyItem, applied: &Applied) -> Result<(), SyncError> {
+        match applied {
+            Applied::Failed { error, .. } | Applied::Retry { error } => {
+                let retry = matches!(applied, Applied::Retry { .. });
+                log::warn!(
+                    "nzbvfs-ready: slot={} release={} sha={} {}: {error}",
+                    item.slot,
+                    item.release_id,
+                    item.nzb_sha256,
+                    if retry {
+                        "retry later"
+                    } else {
+                        "not published"
+                    }
+                );
+                self.catalog.ready_record_failure(&ReadyFailure {
+                    slot: item.slot.clone(),
+                    nzb_sha256: item.nzb_sha256.clone(),
+                    binding_rev: item.binding_rev,
+                    error: error.clone(),
+                    failed_at: now_secs(),
+                    retry,
+                    item_json: retry.then(|| serde_json::to_string(item).unwrap_or_default()),
+                })?;
+            }
+            Applied::Bound { path, opened } => log::info!(
+                "nzbvfs-ready: slot={} bound path={path:?} sha={} rev={} opened={opened}",
                 item.slot,
-                item.size,
-                member.name,
-                member.size
-            );
+                item.nzb_sha256,
+                item.binding_rev
+            ),
+            Applied::Unchanged => {}
         }
-        let ext = ready_ext(&item.container);
-        let mut path = match slot_path(item, &ext, false) {
-            Ok(path) => path,
-            Err(error) => {
-                return Ok(Applied::Failed {
-                    error,
-                    reported: false,
-                });
+        Ok(())
+    }
+
+    /// Whether a final failure is remembered for this item as it stands.
+    fn failed_for_good(&self, item: &ReadyItem) -> Result<bool, SyncError> {
+        Ok(self.catalog.ready_failure(&item.slot)?.is_some_and(|f| {
+            !f.retry && f.nzb_sha256 == item.nzb_sha256 && f.binding_rev == item.binding_rev
+        }))
+    }
+
+    /// One slot per title: store `binds` as candidates of their titles,
+    /// forget `removed`, then elect every title either touched.
+    async fn apply_titles(
+        &self,
+        binds: Vec<ReadyItem>,
+        removed: Vec<String>,
+        report: &mut SyncReport,
+    ) -> Result<(), SyncError> {
+        let mut links = id_links(&self.catalog)?;
+        let mut dirty: BTreeSet<TitleSlot> = BTreeSet::new();
+        let mut gone: BTreeMap<TitleSlot, Vec<String>> = BTreeMap::new();
+        for slot in removed {
+            match self.catalog.ready_remove_candidate(&slot)? {
+                Some(candidate) => {
+                    let key = (candidate.title_key, candidate.episode);
+                    gone.entry(key.clone()).or_default().push(slot.clone());
+                    dirty.insert(key);
+                }
+                // Bound before titles were tracked: nothing stands by for it.
+                None => {
+                    if self.catalog.ready_unbind(&slot)? {
+                        report.unbound += 1;
+                    }
+                }
             }
-        };
-        if self
-            .catalog
-            .ready_dir_owned_by_other(&path.top_dir, &path.title_key)?
-        {
-            path = slot_path(item, &ext, true).map_err(SyncError::Task)?;
+            self.catalog.ready_forget_failure(&slot)?;
         }
-        let binding = ReadyBinding {
-            slot: item.slot.clone(),
-            path: path.path.clone(),
-            title_key: path.title_key,
-            release_id: item.release_id.clone(),
-            nzb_sha256: sha.clone(),
-            member_index: index as u32,
-            size: member.size,
-            mtime: mtime_of(item),
-            binding_rev: item.binding_rev,
-        };
-        let nzb = opened.as_ref().map(|(layout, blob, name)| ReadyNzb {
-            sha256: &sha,
-            nzb_blob: blob,
-            layout,
-            release_name: name,
-        });
-        match self.catalog.ready_bind(&binding, nzb) {
-            Ok(()) => Ok(Applied::Bound {
-                path: path.path,
-                opened: opened.is_some(),
-            }),
-            Err(CatalogError::AlreadyExists(path) | CatalogError::NotADirectory(path)) => {
-                Ok(Applied::Failed {
-                    error: format!("another slot owns {path:?}"),
-                    reported: false,
-                })
+        for item in binds {
+            for (media, alias, canonical) in links_of(&item, &links) {
+                if self.catalog.ready_link_id(&media, &alias, &canonical)? {
+                    let from = format!("{media}:{alias}");
+                    let to = format!("{media}:{canonical}");
+                    for episode in self.catalog.ready_rekey_candidates(&from, &to)? {
+                        dirty.insert((to.clone(), episode));
+                    }
+                    links.insert((media, alias), canonical);
+                }
             }
-            Err(error) => Err(error.into()),
+            let key = (title_slot_key(&item, &links), episode_tag(&item));
+            if let Some(old) = self.catalog.ready_candidate(&item.slot)? {
+                let old = (old.title_key, old.episode);
+                if old != key {
+                    // Re-identified: its old title elects without it.
+                    dirty.insert(old);
+                }
+            }
+            let item_json =
+                serde_json::to_string(&item).map_err(|error| SyncError::Task(error.to_string()))?;
+            self.catalog.ready_put_candidate(&ReadyCandidate {
+                slot: item.slot.clone(),
+                title_key: key.0.clone(),
+                episode: key.1.clone(),
+                item_json,
+                updated_at: now_secs(),
+            })?;
+            dirty.insert(key);
         }
+
+        let mut plans = Vec::with_capacity(dirty.len());
+        for key in dirty {
+            let gone = gone.remove(&key).unwrap_or_default();
+            plans.push(self.plan(key, gone)?);
+        }
+        // Each title's first choice opens concurrently; the elections then run
+        // in title order, so which title gets a contested plain directory does
+        // not depend on which open finishes first.
+        let firsts: Vec<ReadyItem> = plans
+            .iter()
+            .filter_map(|plan| plan.first_to_open().cloned())
+            .collect();
+        let mut opened: HashMap<String, PreOpened> = stream::iter(firsts)
+            .map(|item| async move {
+                let pre = self.pre_open(&item).await;
+                (item.slot, pre)
+            })
+            .buffer_unordered(self.config.open_concurrency.max(1))
+            .filter_map(|(slot, pre)| async move { pre.map(|pre| (slot, pre)) })
+            .collect()
+            .await;
+        for plan in plans {
+            self.elect(plan, &mut opened, report).await?;
+        }
+        Ok(())
+    }
+
+    /// A title's ranked candidates (final failures left out) and what is
+    /// bound for it now.
+    fn plan(&self, key: TitleSlot, gone: Vec<String>) -> Result<TitlePlan, SyncError> {
+        let mut ranked = Vec::new();
+        let mut bound = Vec::new();
+        for candidate in self.catalog.ready_title_candidates(&key.0, &key.1)? {
+            if self.catalog.ready_slot(&candidate.slot)?.is_some() {
+                bound.push(candidate.slot.clone());
+            }
+            let Some(item) = candidate_item(&candidate.item_json, &key) else {
+                log::warn!("nzbvfs-ready: slot={} unreadable candidate", candidate.slot);
+                continue;
+            };
+            if !self.failed_for_good(&item)? {
+                ranked.push(item);
+            }
+        }
+        for slot in gone {
+            if !bound.contains(&slot) && self.catalog.ready_slot(&slot)?.is_some() {
+                bound.push(slot);
+            }
+        }
+        self.config.rank.sort(&mut ranked);
+        let current = ranked
+            .iter()
+            .find(|item| bound.contains(&item.slot))
+            .map(|item| item.slot.clone());
+        Ok(TitlePlan {
+            key,
+            ranked,
+            bound,
+            current,
+        })
+    }
+
+    /// Bind the best candidate that opens at the title's path, replacing
+    /// whatever was bound for it: an upgrade when a better release opens, a
+    /// failover when the bound one is gone, a collapse when several were
+    /// bound. With nothing better, the current binding stays.
+    async fn elect(
+        &self,
+        plan: TitlePlan,
+        opened: &mut HashMap<String, PreOpened>,
+        report: &mut SyncReport,
+    ) -> Result<(), SyncError> {
+        let TitlePlan {
+            key,
+            ranked,
+            bound,
+            current,
+        } = plan;
+        for item in &ranked {
+            let is_current = current.as_deref() == Some(item.slot.as_str());
+            if is_current
+                && bound.len() == 1
+                && let Some(row) = self.catalog.ready_slot(&item.slot)?
+                && row.nzb_sha256 == item.nzb_sha256
+                && row.binding_rev == item.binding_rev
+                && row.title_key == key.0
+            {
+                report.count(&Applied::Unchanged);
+                return Ok(());
+            }
+            let pre = opened.remove(&item.slot);
+            let applied = self.bind(item, pre, &bound).await?;
+            self.record(item, &applied)?;
+            report.count(&applied);
+            match applied {
+                Applied::Bound { .. } => {
+                    let replaced = bound.iter().filter(|slot| **slot != item.slot).count();
+                    if replaced > 0 {
+                        log::info!(
+                            "nzbvfs-ready: title={} episode={:?} now served by slot={} ({replaced} replaced)",
+                            key.0,
+                            key.1,
+                            item.slot
+                        );
+                    }
+                    report.unbound += replaced;
+                    return Ok(());
+                }
+                // The current binding keeps serving through a transient fault.
+                Applied::Retry { .. } if is_current => return Ok(()),
+                _ => {}
+            }
+        }
+        // No candidate opens: nothing is served for the title.
+        for slot in &bound {
+            if self.catalog.ready_unbind(slot)? {
+                report.unbound += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// One slot per title, at startup: an older catalogue with bindings but no
+    /// candidates replays the feed from the start (bindings stay; stored NZBs
+    /// need no NNTP), so every title is ranked; duplicate bindings of one
+    /// title collapse into one.
+    fn prepare_titles(&self) -> Result<(), SyncError> {
+        if self.catalog.ready_candidates()?.is_empty() {
+            if !self.catalog.ready_slots()?.is_empty()
+                && matches!(self.catalog.ready_seq()?, Some(seq) if seq > 0)
+            {
+                log::info!(
+                    "nzbvfs-ready: one slot per title: replaying the feed to rank the existing bindings"
+                );
+                self.catalog.set_ready_seq(0, now_secs())?;
+            }
+            return Ok(());
+        }
+        collapse_duplicate_titles(&self.catalog, &self.config.rank)?;
+        Ok(())
     }
 
     /// Fetch, verify, open and check one NZB. `Err` is the outcome to report.
@@ -992,6 +1374,90 @@ mod tests {
         assert!(catalog.ready_nzb_layout("cc").unwrap().is_none());
         assert!(catalog.ready_nzb_layout("aa").unwrap().is_some());
         assert_eq!(prune_bad_names(&catalog).unwrap(), 0);
+    }
+
+    fn candidate(catalog: &Catalog, slot: &str, name: &str, sha: &str) {
+        let item = ReadyItem {
+            slot: slot.into(),
+            media_type: "movie".into(),
+            title: "The Bourne Legacy".into(),
+            year: 2012,
+            tmdb_id: 49040,
+            release_id: ready_release_id(sha),
+            nzb_sha256: sha.into(),
+            container: "mkv".into(),
+            binding_rev: 1,
+            release_name: name.into(),
+            posted_name: name.into(),
+            ..ReadyItem::default()
+        };
+        catalog
+            .ready_put_candidate(&ReadyCandidate {
+                slot: slot.into(),
+                title_key: "movie:tmdb:49040".into(),
+                episode: String::new(),
+                item_json: serde_json::to_string(&item).unwrap(),
+                updated_at: 1,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn duplicate_bindings_of_one_title_collapse_to_the_best() {
+        let catalog = Catalog::open_in_memory().unwrap();
+        // The old syncer: the NORDiC release took the plain folder, a better
+        // English one a second, disambiguated folder; another title's one
+        // binding is left alone.
+        let plain = "/Movies/The Bourne Legacy (2012)/The Bourne Legacy (2012).mkv";
+        bind(&catalog, "nordic", plain, "aa");
+        bind(
+            &catalog,
+            "don",
+            "/Movies/The Bourne Legacy (2012) [tmdb-49040]/The Bourne Legacy (2012) [tmdb-49040].mkv",
+            "bb",
+        );
+        bind(
+            &catalog,
+            "heat",
+            "/Movies/Heat (1995)/Heat (1995).mkv",
+            "cc",
+        );
+        candidate(
+            &catalog,
+            "nordic",
+            "The.Bourne.Legacy.2012.NORDiC.1080p.WEB.H264-NORD",
+            "aa",
+        );
+        candidate(
+            &catalog,
+            "don",
+            "The.Bourne.Legacy.2012.1080p.BluRay.x264-DON",
+            "bb",
+        );
+
+        assert_eq!(
+            collapse_duplicate_titles(&catalog, &RankConfig::default()).unwrap(),
+            1
+        );
+        let slots = catalog.ready_slots().unwrap();
+        let paths: Vec<(&str, &str)> = slots
+            .iter()
+            .map(|b| (b.slot.as_str(), b.path.as_str()))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                ("don", plain),
+                ("heat", "/Movies/Heat (1995)/Heat (1995).mkv")
+            ]
+        );
+        assert_eq!(slots[0].title_key, "movie:tmdb:49040");
+        // The loser's NZB is collected; nothing more to collapse.
+        assert!(catalog.ready_nzb_layout("aa").unwrap().is_none());
+        assert_eq!(
+            collapse_duplicate_titles(&catalog, &RankConfig::default()).unwrap(),
+            0
+        );
     }
 
     fn item(inner: &str, size: i64) -> ReadyItem {

@@ -48,6 +48,16 @@ pub struct ReadyItem {
     pub slot_since: i64,
     #[serde(default)]
     pub binding_rev: i64,
+    /// The release's real name, which [`crate::rank`] reads language,
+    /// resolution and source tags from (WI-5816). nzbvault leaves it empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_name: String,
+    /// The name the release was posted under (may be obfuscated).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub posted_name: String,
+    /// The whole release's size in bytes (`size` is the served member's).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub release_size: i64,
 }
 
 fn is_zero(value: &i64) -> bool {

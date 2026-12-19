@@ -297,6 +297,9 @@ pub fn to_ready_item(item: &ExplorerItem) -> Result<ReadyItem, String> {
         .map(str::trim)
         .filter(|n| !n.is_empty());
     let source = named.unwrap_or(&item.title);
+    ready.release_name = source.trim().to_string();
+    ready.posted_name = item.title.trim().to_string();
+    ready.release_size = item.size_bytes.max(0);
     let canonical = item
         .canonical_title
         .as_deref()
