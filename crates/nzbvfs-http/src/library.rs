@@ -142,6 +142,7 @@ pub struct ReadyReadFailure {
     pub path: String,
     pub binding: ReadyBinding,
     pub reason: ReadyFailureReason,
+    pub offset: Option<u64>,
     /// The member's size by its layout, for a size mismatch found at open.
     pub actual_size: Option<u64>,
     pub detail: String,
@@ -293,6 +294,7 @@ impl<S: ByteSource> CatalogLibrary<S> {
                     path: path.to_string(),
                     binding: file.binding.clone(),
                     reason: ReadyFailureReason::SizeMismatch,
+                    offset: None,
                     actual_size: Some(member.size()),
                     detail: detail.clone(),
                 });
@@ -708,6 +710,7 @@ impl<S: ByteSource> FileReader for CatalogReader<S> {
                             path: path.clone(),
                             binding: binding.clone(),
                             reason,
+                            offset: Some(offset),
                             actual_size: None,
                             detail: error.to_string(),
                         });
