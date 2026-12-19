@@ -293,7 +293,8 @@ fn feedback_posts_the_explorer_body_with_the_api_key() {
         actual_size: 0,
         planner: String::new(),
         detail: "article missing".into(),
-        offset: 4096,
+        offset: Some(4096),
+        kind: nzbvfs_ready::FeedbackKind::MissingArticles,
     };
     api.feedback(&feedback).unwrap();
     let seen = seen.lock().unwrap();
@@ -354,7 +355,10 @@ async fn unrecoverable_missing_articles_use_the_explorer_vocabulary() {
     let sync = ReadySync::new(catalog, nntp.engine(), api, config);
     let applied = sync.apply(&item).await.unwrap();
     assert!(
-        matches!(applied, nzbvfs_ready::Applied::Failed { reported: true, .. }),
+        matches!(
+            applied,
+            nzbvfs_ready::Applied::Failed { reported: true, .. }
+        ),
         "{applied:?}"
     );
 
@@ -368,7 +372,10 @@ async fn unrecoverable_missing_articles_use_the_explorer_vocabulary() {
     let body = serde_json::from_str::<serde_json::Value>(&report.body).unwrap();
     assert_eq!(body["id"], sha);
     assert_eq!(body["reason"], "missing_articles");
-    assert!(body.get("offset").is_none(), "no byte offset for this failure: {body}");
+    assert!(
+        body.get("offset").is_none(),
+        "no byte offset for this failure: {body}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -403,7 +410,10 @@ async fn unrecoverable_layout_failure_uses_the_explorer_vocabulary() {
     let sync = ReadySync::new(catalog, nntp.engine(), api, SyncConfig::default());
     let applied = sync.apply(&item).await.unwrap();
     assert!(
-        matches!(applied, nzbvfs_ready::Applied::Failed { reported: true, .. }),
+        matches!(
+            applied,
+            nzbvfs_ready::Applied::Failed { reported: true, .. }
+        ),
         "{applied:?}"
     );
 
@@ -417,7 +427,10 @@ async fn unrecoverable_layout_failure_uses_the_explorer_vocabulary() {
     let body = serde_json::from_str::<serde_json::Value>(&report.body).unwrap();
     assert_eq!(body["id"], sha);
     assert_eq!(body["reason"], "layout");
-    assert!(body.get("offset").is_none(), "no byte offset for this failure: {body}");
+    assert!(
+        body.get("offset").is_none(),
+        "no byte offset for this failure: {body}"
+    );
 }
 
 /// Whether the mock's path part of `line` is `/api/v1/ready` with `since`.

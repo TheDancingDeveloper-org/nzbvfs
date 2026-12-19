@@ -309,7 +309,7 @@ impl ReadyApi for HttpExplorerApi {
 }
 
 fn explorer_reason(feedback: &Feedback) -> &'static str {
-        match feedback.kind {
+    match feedback.kind {
         FeedbackKind::MissingArticles => "missing_articles",
         FeedbackKind::Layout | FeedbackKind::SizeMismatch => "layout",
         FeedbackKind::ReadError | FeedbackKind::Other => "read_error",

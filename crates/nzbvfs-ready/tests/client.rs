@@ -150,11 +150,12 @@ fn the_client_speaks_nzbvaults_ready_api() {
         release_id: "r1".into(),
         nzb_sha256: "ab".into(),
         reason: "health".into(),
+        kind: nzbvfs_ready::FeedbackKind::MissingArticles,
         advertised_size: 0,
         actual_size: 0,
         planner: "nzbvfs".into(),
         detail: String::new(),
-        offset: 0,
+        offset: None,
     })
     .unwrap();
 

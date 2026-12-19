@@ -95,8 +95,6 @@ pub struct ReadyChange {
     pub slot: String,
     #[serde(default)]
     pub reason: String,
-    #[serde(skip)]
-    pub kind: FeedbackKind,
     #[serde(default)]
     pub binding_rev: i64,
     /// A bind's binding *now*, when the slot is still bound.
@@ -129,6 +127,8 @@ pub struct Feedback {
     pub nzb_sha256: String,
     /// `health` or `size_mismatch`.
     pub reason: String,
+    #[serde(skip)]
+    pub kind: FeedbackKind,
     #[serde(skip_serializing_if = "is_zero")]
     pub advertised_size: i64,
     #[serde(skip_serializing_if = "is_zero")]
