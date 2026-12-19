@@ -531,24 +531,27 @@ impl<S: ByteSource> Engine<S> {
             }
             let (store, member, limit) = (store.clone(), member.clone(), self.probe_limit.clone());
             let release_id = release_id.to_string();
-            spawned.push(tokio::spawn(async move {
-                let Ok(_permit) = limit.acquire_owned().await else {
-                    return;
-                };
-                let result = async {
-                    let ranges =
-                        probe::plan_ranges(member.as_ref(), member.size(), store.member_cap())
-                            .await?;
-                    store.put(&key, ranges)
-                }
-                .await;
-                if let Err(error) = result {
-                    log::warn!(
-                        "nzbvfs: probe pass for {release_id} member {:?} failed: {error}",
-                        member.name()
-                    );
-                }
-            }));
+            spawned.push(tokio::spawn(nzbvfs_article::priority::with_class(
+                nzbvfs_article::priority::FetchClass::Intake,
+                async move {
+                    let Ok(_permit) = limit.acquire_owned().await else {
+                        return;
+                    };
+                    let result = async {
+                        let ranges =
+                            probe::plan_ranges(member.as_ref(), member.size(), store.member_cap())
+                                .await?;
+                        store.put(&key, ranges)
+                    }
+                    .await;
+                    if let Err(error) = result {
+                        log::warn!(
+                            "nzbvfs: probe pass for {release_id} member {:?} failed: {error}",
+                            member.name()
+                        );
+                    }
+                },
+            )));
         }
         if let Ok(mut jobs) = self.probe_jobs.lock() {
             jobs.retain(|job| !job.is_finished());
