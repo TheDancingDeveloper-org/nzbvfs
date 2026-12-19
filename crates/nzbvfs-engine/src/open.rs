@@ -267,15 +267,16 @@ async fn open_rar<S: ByteSource>(
     }
 
     let sum = sum_u64(&lens)?;
-    let declared = first.head.member_size;
+    let (declared, sizes_disagree) = declared_member_size(&probes, &first.head, &last.head);
     if encrypted {
         unpad(&mut lens, declared)?;
-    } else if declared.map_or(count > 2, |declared| declared != sum) {
+    } else if sizes_disagree || declared.map_or(count > 2, |declared| declared != sum) {
         // Either the probe-and-assume-uniform guess disagrees with the
         // header's own whole-member size, or the header declares none (a
         // RAR4/RAR5 unknown-size flag) so nothing checks the guess for the
-        // unprobed middle volumes. Walk every volume's head: a member size
-        // is exact or the open fails, never a guess.
+        // unprobed middle volumes, or the volumes declare different sizes
+        // (a provisional first-volume size). Walk every volume's head: a
+        // member size is exact or the open fails, never a guess.
         starts.clear();
         lens.clear();
         walk_every_volume(&volumes, format, password, &first.head, &mut probes).await?;
@@ -487,14 +488,32 @@ fn check_same_member<S: ByteSource>(
                 "RAR volume {index} and volume 0 disagree on encryption"
             )));
         }
-        if probe.head.member_size != first.member_size {
-            return Err(invalid(format!(
-                "RAR volume {index} declares member size {:?}, volume 0 declares {:?}",
-                probe.head.member_size, first.member_size
-            )));
-        }
     }
     Ok(())
+}
+
+/// The member size the set declares, and whether its volumes disagree on it.
+///
+/// Archivers write a provisional unpacked size (or the "unknown" flag) into
+/// the first volume and correct it only in the volume being written when the
+/// member ends, since finished volumes are not rewritten (WI-5818: three live
+/// RAR5 sets whose volume 0 declares a 4096-aligned ~0.88 of the size that the
+/// last volume declares and the data areas bear out). The last volume's size
+/// is the authority. A disagreement is never trusted on its own: the caller
+/// walks every volume and requires the data areas to sum to it exactly.
+fn declared_member_size<S: ByteSource>(
+    probes: &BTreeMap<usize, Probe<S>>,
+    first: &RarFileHead,
+    last: &RarFileHead,
+) -> (Option<u64>, bool) {
+    let disagree = probes
+        .values()
+        .any(|probe| probe.head.member_size != first.member_size);
+    if disagree {
+        (last.member_size.or(first.member_size), true)
+    } else {
+        (first.member_size, false)
+    }
 }
 
 async fn probe_rar<S: ByteSource>(
