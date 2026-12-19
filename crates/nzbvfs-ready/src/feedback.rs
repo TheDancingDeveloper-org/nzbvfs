@@ -41,6 +41,8 @@ pub fn feedback_for(failure: &ReadyReadFailure) -> Feedback {
             0
         },
         planner: PLANNER.into(),
+        detail: failure.detail.clone(),
+        offset: 0,
     }
 }
 
