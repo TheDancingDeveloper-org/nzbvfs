@@ -36,7 +36,7 @@ use crate::api::{
     ApiError, ChangesOutcome, Feedback, ListOutcome, PLANNER, ReadyApi, ReadyChange, ReadyItem,
 };
 use crate::paths::{
-    IdLinks, episode_tag, is_obfuscated_or_bad_name, links_of, ready_ext, slot_path,
+    IdLinks, episode_tag, is_obfuscated_or_bad_name, links_of, names_title, ready_ext, slot_path,
     title_of_slot_path, title_slot_key,
 };
 use crate::rank::RankConfig;
@@ -894,13 +894,35 @@ impl<S: ByteSource> ReadySync<S> {
                 if self.catalog.ready_link_id(&media, &alias, &canonical)? {
                     let from = format!("{media}:{alias}");
                     let to = format!("{media}:{canonical}");
+                    log::info!(
+                        "nzbvfs-ready: learned id link {from} -> {to} (from slot={})",
+                        item.slot
+                    );
                     for episode in self.catalog.ready_rekey_candidates(&from, &to)? {
                         dirty.insert((to.clone(), episode));
                     }
+                    // Its bindings follow, so the title still owns its folder.
+                    self.catalog.ready_rekey_bindings(&from, &to)?;
                     links.insert((media, alias), canonical);
                 }
             }
             let key = (title_slot_key(&item, &links), episode_tag(&item));
+            // A binding under an older key of this same title (an older
+            // syncer's `tv:tmdb:N` for a show now keyed by tvdb): move the
+            // title's bindings to the new key before electing, or the
+            // siblings left under the old key would push each episode into a
+            // second, disambiguated folder.
+            if let Some(row) = self.catalog.ready_slot(&item.slot)?
+                && row.title_key != key.0
+                && names_title(&item, &row.title_key)
+            {
+                let moved = self.catalog.ready_rekey_bindings(&row.title_key, &key.0)?;
+                log::info!(
+                    "nzbvfs-ready: title {} is now keyed {} ({moved} binding(s) moved)",
+                    row.title_key,
+                    key.0
+                );
+            }
             if let Some(old) = self.catalog.ready_candidate(&item.slot)? {
                 let old = (old.title_key, old.episode);
                 if old != key {
@@ -1006,6 +1028,7 @@ impl<S: ByteSource> ReadySync<S> {
                 && row.nzb_sha256 == item.nzb_sha256
                 && row.binding_rev == item.binding_rev
                 && row.title_key == key.0
+                && self.at_home(item, &row.path, &key.0)?
             {
                 report.count(&Applied::Unchanged);
                 return Ok(());
@@ -1040,6 +1063,21 @@ impl<S: ByteSource> ReadySync<S> {
             }
         }
         Ok(())
+    }
+
+    /// Whether a binding at `path` is where its title belongs: the plain
+    /// path, or a disambiguated one while another title holds the plain
+    /// folder. A title whose `[tvdb-…]` folder is no longer needed moves home.
+    fn at_home(&self, item: &ReadyItem, path: &str, key: &str) -> Result<bool, SyncError> {
+        let Ok(plain) = slot_path(item, &ready_ext(&item.container), false) else {
+            return Ok(true);
+        };
+        if path == plain.path {
+            return Ok(true);
+        }
+        Ok(self
+            .catalog
+            .ready_dir_owned_by_other_except(&plain.top_dir, key, &[])?)
     }
 
     /// One slot per title, at startup: an older catalogue with bindings but no

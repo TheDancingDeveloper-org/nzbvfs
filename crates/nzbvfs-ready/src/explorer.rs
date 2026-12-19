@@ -35,28 +35,39 @@ use crate::client::{MAX_NZB_BYTES, PREFIX, encode, read_json, status_error, tran
 /// The most items nzb-explorer returns for one request.
 const MAX_LIMIT: usize = 1000;
 
+/// A JSON `null` reads as the type's default, like a missing key: the feed
+/// writes `null` for empty values (`"episodes": null` on every item).
+/// `Option` fields need no help; this is for the plain ones.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// One release of the feed (nzb-explorer `ready.rs`).
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ExplorerItem {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub title: String,
     /// Newznab category: 2xxx movies, 5xxx TV.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub category: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub size_bytes: i64,
     #[serde(default)]
     pub tmdb_id: Option<i64>,
     #[serde(default)]
     pub imdb_id: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub health_state: String,
     #[serde(default)]
     pub last_checked_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub updated_at: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub nzb_url: String,
     /// The identified release's real name (the posted `title` may be obfuscated).
     #[serde(default)]
@@ -72,7 +83,7 @@ pub struct ExplorerItem {
     pub season: Option<i64>,
     #[serde(default)]
     pub episode: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub episodes: Vec<i64>,
     #[serde(default)]
     pub tvdb_id: Option<i64>,
@@ -83,13 +94,13 @@ pub struct ExplorerItem {
 /// One `GET /ready` response.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ExplorerPage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub items: Vec<ExplorerItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub removed: Vec<String>,
     #[serde(default)]
     pub next_cursor: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub has_more: bool,
 }
 
@@ -642,6 +653,31 @@ mod tests {
             change(&mut b);
             assert_ne!(binding_rev(&a), binding_rev(&b));
         }
+    }
+
+    #[test]
+    fn a_page_with_every_optional_field_null_parses() {
+        let page: ExplorerPage = serde_json::from_str(
+            r#"{"items":[{"id":"x","title":"Heat.1995","category":2000,"size_bytes":null,
+                "tmdb_id":null,"imdb_id":null,"health_state":null,"last_checked_at":null,
+                "updated_at":null,"nzb_url":null,"name":null,"media_type":null,
+                "canonical_title":null,"year":null,"season":null,"episode":null,
+                "episodes":null,"tvdb_id":null,"identity_grade":null}],
+              "removed":null,"next_cursor":null,"has_more":null}"#,
+        )
+        .unwrap();
+        let item = &page.items[0];
+        assert!(item.episodes.is_empty() && item.name.is_none() && item.tvdb_id.is_none());
+        assert!(item.media_type.is_none() && item.canonical_title.is_none());
+        assert!(item.year.is_none() && item.season.is_none() && item.episode.is_none());
+        assert!(item.identity_grade.is_none() && item.health_state.is_empty());
+        assert!(page.removed.is_empty() && !page.has_more);
+        let ready = to_ready_item(&ExplorerItem {
+            id: "a".repeat(64),
+            ..item.clone()
+        })
+        .unwrap();
+        assert_eq!((ready.title.as_str(), ready.year), ("Heat", 1995));
     }
 
     #[test]

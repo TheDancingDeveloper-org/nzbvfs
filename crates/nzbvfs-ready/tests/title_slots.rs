@@ -222,3 +222,122 @@ async fn a_restart_keeps_the_standbys() {
     assert!(!report.full, "{report:?}");
     assert_eq!(tree(&catalog), [(PLAIN.to_string(), nordic)]);
 }
+
+/// One episode of a show, as the explorer source maps it: tvdb and tmdb ids,
+/// no title id.
+fn show_episode(slot: &str, ep: i64, sha: &str) -> ReadyItem {
+    ReadyItem {
+        slot: slot.into(),
+        media_type: "tv".into(),
+        title: "Game of Thrones".into(),
+        season: 1,
+        episode: ep,
+        tvdb_id: 121361,
+        tmdb_id: 1399,
+        release_id: format!("rel-{slot}"),
+        nzb_sha256: sha.into(),
+        container: "mkv".into(),
+        slot_since: 1_700_000_000,
+        release_name: format!("Game.of.Thrones.S01E{ep:02}.1080p.BluRay.x264-GRP"),
+        release_size: 1,
+        ..ReadyItem::default()
+    }
+}
+
+fn episode_path(dir: &str, ep: i64) -> String {
+    format!("/TV/{dir}/Season 01/{dir} - S01E{ep:02}.mkv")
+}
+
+/// Post one episode's file and register its NZB; returns the NZB sha.
+fn post_episode(nntp: &Nntp, vault: &Arc<Vault>, ep: i64) -> String {
+    let name = format!("Game.of.Thrones.S01E{ep:02}.1080p.BluRay.x264-GRP");
+    let bytes = media_bytes(40 * 1024 + ep as usize, ep as usize);
+    let (nzb, _) = post(&nntp.store, &[(format!("{name}.mkv"), bytes)]);
+    vault.add_nzb(nzb)
+}
+
+/// An older catalogue: three episodes of one show bound first-come by the
+/// pre-WI-5816 syncer, keyed `tv:tmdb:1399` (its title key preferred tmdb),
+/// with no candidates. Returns the tree as `(path, sha)`.
+async fn old_catalogue(
+    nntp: &Nntp,
+    vault: &Arc<Vault>,
+    db: &std::path::Path,
+) -> Vec<(String, String)> {
+    let mut shas = Vec::new();
+    for ep in 1..=3 {
+        let sha = post_episode(nntp, vault, ep);
+        vault.bind(show_episode(&format!("e{ep}"), ep, &sha));
+        shas.push((episode_path("Game of Thrones", ep), sha));
+    }
+    let catalog = Catalog::open(db).unwrap();
+    let api: Arc<dyn ReadyApi> = vault.clone();
+    let old = SyncConfig {
+        one_slot_per_title: false,
+        ..config()
+    };
+    let sync = ReadySync::new(catalog.clone(), nntp.engine(), api, old);
+    sync.sync_once().await.unwrap();
+    assert_eq!(tree(&catalog), shas);
+    for binding in catalog.ready_slots().unwrap() {
+        assert_eq!(binding.title_key, "tv:tmdb:1399");
+    }
+    assert!(catalog.ready_candidates().unwrap().is_empty());
+    shas
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_show_keyed_by_an_older_syncer_stays_in_one_folder_through_the_replay() {
+    let nntp = Nntp::start().await;
+    let vault = Vault::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("c.sqlite");
+    let shas = old_catalogue(&nntp, &vault, &db).await;
+
+    // Restart with one slot per title: the feed replays from the start and
+    // the show is now keyed by tvdb. Every episode stays where it was.
+    let catalog = Catalog::open(&db).unwrap();
+    let api: Arc<dyn ReadyApi> = vault.clone();
+    let sync = ReadySync::new(catalog.clone(), nntp.engine(), api, config());
+    assert_eq!(catalog.ready_seq().unwrap(), Some(0));
+    let report = sync.sync_once().await.unwrap();
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert_eq!(tree(&catalog), shas);
+    for binding in catalog.ready_slots().unwrap() {
+        assert_eq!(binding.title_key, "tv:tvdb:121361", "{binding:?}");
+    }
+
+    // A new episode joins the same folder.
+    let sha = post_episode(&nntp, &vault, 4);
+    vault.bind(show_episode("e4", 4, &sha));
+    sync.sync_once().await.unwrap();
+    let mut want = shas.clone();
+    want.push((episode_path("Game of Thrones", 4), sha));
+    assert_eq!(tree(&catalog), want);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_show_split_into_a_disambiguated_folder_moves_home() {
+    let nntp = Nntp::start().await;
+    let vault = Vault::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("c.sqlite");
+    let shas = old_catalogue(&nntp, &vault, &db).await;
+
+    // The split an earlier build left: E03 in `[tvdb-121361]` under the new
+    // key, its siblings in the plain folder under the old one.
+    let catalog = Catalog::open(&db).unwrap();
+    let mut split = catalog.ready_slot("e3").unwrap().unwrap();
+    split.path = episode_path("Game of Thrones [tvdb-121361]", 3);
+    split.title_key = "tv:tvdb:121361".into();
+    catalog
+        .ready_bind_replacing(&split, None, &["e3".to_string()])
+        .unwrap();
+    assert!(tree(&catalog).iter().any(|(path, _)| *path == split.path));
+
+    let api: Arc<dyn ReadyApi> = vault.clone();
+    let sync = ReadySync::new(catalog.clone(), nntp.engine(), api, config());
+    let report = sync.sync_once().await.unwrap();
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert_eq!(tree(&catalog), shas);
+}
