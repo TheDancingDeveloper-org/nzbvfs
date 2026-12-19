@@ -115,6 +115,33 @@ fn binding_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ReadyBinding, i64, 
     ))
 }
 
+/// A release offered for a title (WI-5816): every healthy release of a
+/// title is kept, the best one is bound and the rest wait as standbys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadyCandidate {
+    /// The upstream slot (for nzb-explorer, the release id).
+    pub slot: String,
+    /// The title, e.g. `movie:tmdb:949` or `tv:tvdb:73244`.
+    pub title_key: String,
+    /// `S01E02` for an episode, empty for a movie.
+    pub episode: String,
+    /// The upstream item.
+    pub item_json: String,
+    pub updated_at: i64,
+}
+
+const CANDIDATE_COLUMNS: &str = "slot, title_key, episode, item_json, updated_at";
+
+fn candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReadyCandidate> {
+    Ok(ReadyCandidate {
+        slot: row.get(0)?,
+        title_key: row.get(1)?,
+        episode: row.get(2)?,
+        item_json: row.get(3)?,
+        updated_at: row.get(4)?,
+    })
+}
+
 const FAILURE_COLUMNS: &str = "slot, nzb_sha256, binding_rev, error, failed_at, retry, item_json";
 
 fn failure_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReadyFailure> {
@@ -159,6 +186,19 @@ impl Catalog {
     /// advertises the exact size a read returns. A path another slot owns is
     /// [`CatalogError::AlreadyExists`]; nothing changes then.
     pub fn ready_bind(&self, binding: &ReadyBinding, nzb: Option<ReadyNzb<'_>>) -> Result<()> {
+        self.ready_bind_replacing(binding, nzb, &[])
+    }
+
+    /// [`Catalog::ready_bind`], removing the `replace` slots in the same
+    /// transaction (WI-5816): a title's path moves from one release to
+    /// another, or duplicate bindings of one title collapse, with no moment
+    /// where a reader sees neither. Nothing changes when the bind fails.
+    pub fn ready_bind_replacing(
+        &self,
+        binding: &ReadyBinding,
+        nzb: Option<ReadyNzb<'_>>,
+        replace: &[String],
+    ) -> Result<()> {
         let path = normalize(&binding.path)?;
         if path == "/" || READY_ROOTS.contains(&path.as_str()) {
             return Err(CatalogError::InvalidPath(format!(
@@ -230,6 +270,9 @@ impl Catalog {
                 "slot {:?}: size {} differs from the layout's {}",
                 binding.slot, binding.size, member.size
             )));
+        }
+        for slot in replace.iter().filter(|slot| **slot != binding.slot) {
+            tx.execute("DELETE FROM ready_slots WHERE slot = ?1", [slot])?;
         }
         check_ready_destination(&tx, &path, &binding.slot)?;
         let written = tx.execute(
@@ -311,14 +354,26 @@ impl Catalog {
     /// Whether a slot of another title already owns `dir` (compared without
     /// case, as a case-insensitive client sees it) or anything under it.
     pub fn ready_dir_owned_by_other(&self, dir: &str, title_key: &str) -> Result<bool> {
+        self.ready_dir_owned_by_other_except(dir, title_key, &[])
+    }
+
+    /// [`Catalog::ready_dir_owned_by_other`], ignoring the `except` slots
+    /// (the bindings a bind is about to replace).
+    pub fn ready_dir_owned_by_other_except(
+        &self,
+        dir: &str,
+        title_key: &str,
+        except: &[String],
+    ) -> Result<bool> {
         let dir = normalize(dir)?.to_lowercase();
         let connection = self.lock()?;
-        let mut statement = connection.prepare("SELECT path, title_key FROM ready_slots")?;
+        let mut statement = connection.prepare("SELECT slot, path, title_key FROM ready_slots")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            let path: String = row.get(0)?;
-            let owner: String = row.get(1)?;
-            if owner != title_key && within(&path.to_lowercase(), &dir) {
+            let slot: String = row.get(0)?;
+            let path: String = row.get(1)?;
+            let owner: String = row.get(2)?;
+            if owner != title_key && !except.contains(&slot) && within(&path.to_lowercase(), &dir) {
                 return Ok(true);
             }
         }
@@ -406,6 +461,121 @@ impl Catalog {
         let connection = self.lock()?;
         connection.execute("DELETE FROM ready_sync", [])?;
         Ok(())
+    }
+
+    /// Store (or update) a release offered for a title.
+    pub fn ready_put_candidate(&self, candidate: &ReadyCandidate) -> Result<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO ready_candidates (slot, title_key, episode, item_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(slot) DO UPDATE SET title_key = excluded.title_key,
+                 episode = excluded.episode, item_json = excluded.item_json,
+                 updated_at = excluded.updated_at",
+            params![
+                candidate.slot,
+                candidate.title_key,
+                candidate.episode,
+                candidate.item_json,
+                candidate.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// One stored candidate.
+    pub fn ready_candidate(&self, slot: &str) -> Result<Option<ReadyCandidate>> {
+        let connection = self.lock()?;
+        let sql = format!("SELECT {CANDIDATE_COLUMNS} FROM ready_candidates WHERE slot = ?1");
+        Ok(connection
+            .query_row(&sql, [slot], candidate_row)
+            .optional()?)
+    }
+
+    /// Forget a candidate; returns what was stored.
+    pub fn ready_remove_candidate(&self, slot: &str) -> Result<Option<ReadyCandidate>> {
+        let found = self.ready_candidate(slot)?;
+        if found.is_some() {
+            let connection = self.lock()?;
+            connection.execute("DELETE FROM ready_candidates WHERE slot = ?1", [slot])?;
+        }
+        Ok(found)
+    }
+
+    /// The candidates of one title (and episode), in slot order.
+    pub fn ready_title_candidates(
+        &self,
+        title_key: &str,
+        episode: &str,
+    ) -> Result<Vec<ReadyCandidate>> {
+        let connection = self.lock()?;
+        let sql = format!(
+            "SELECT {CANDIDATE_COLUMNS} FROM ready_candidates
+             WHERE title_key = ?1 AND episode = ?2 ORDER BY slot"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([title_key, episode], candidate_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Every candidate, in slot order.
+    pub fn ready_candidates(&self) -> Result<Vec<ReadyCandidate>> {
+        let connection = self.lock()?;
+        let sql = format!("SELECT {CANDIDATE_COLUMNS} FROM ready_candidates ORDER BY slot");
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([], candidate_row)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Move every candidate of title `from` to title `to` (the feed linked
+    /// two ids). Returns the episodes moved, each once.
+    pub fn ready_rekey_candidates(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let episodes: Vec<String> = {
+            let mut statement = tx.prepare(
+                "SELECT DISTINCT episode FROM ready_candidates WHERE title_key = ?1 ORDER BY episode",
+            )?;
+            let rows = statement.query_map([from], |row| row.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        tx.execute(
+            "UPDATE ready_candidates SET title_key = ?2 WHERE title_key = ?1",
+            [from, to],
+        )?;
+        tx.commit()?;
+        Ok(episodes)
+    }
+
+    /// Record that `alias` (e.g. `imdb:tt0113277`) names the same `media`
+    /// title as `canonical` (e.g. `tmdb:949`). Returns whether that is new.
+    pub fn ready_link_id(&self, media: &str, alias: &str, canonical: &str) -> Result<bool> {
+        let connection = self.lock()?;
+        let known: Option<String> = connection
+            .query_row(
+                "SELECT canonical FROM ready_id_links WHERE media = ?1 AND alias = ?2",
+                [media, alias],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if known.as_deref() == Some(canonical) {
+            return Ok(false);
+        }
+        connection.execute(
+            "INSERT INTO ready_id_links (media, alias, canonical) VALUES (?1, ?2, ?3)
+             ON CONFLICT(media, alias) DO UPDATE SET canonical = excluded.canonical",
+            [media, alias, canonical],
+        )?;
+        Ok(true)
+    }
+
+    /// Every id link, as `(media, alias, canonical)`.
+    pub fn ready_id_links(&self) -> Result<Vec<(String, String, String)>> {
+        let connection = self.lock()?;
+        let mut statement =
+            connection.prepare("SELECT media, alias, canonical FROM ready_id_links")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Stat a path of the ready tree (relative to its root).

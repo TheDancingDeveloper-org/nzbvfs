@@ -7,6 +7,8 @@
 //! Names go through [`safe`], a port of Ether's `libpath.Safe`, and the
 //! extension through [`ready_ext`], a port of Ether's `readyExt`.
 
+use std::collections::HashMap;
+
 use crate::api::ReadyItem;
 
 /// One cross-platform path component from a title (Ether `libpath.Safe`).
@@ -87,8 +89,145 @@ pub fn title_key(item: &ReadyItem) -> String {
     format!("slot:{}", item.slot)
 }
 
+/// Links between external ids the feed has shown to name one title (WI-5816):
+/// `(media, alias)` to `canonical`, e.g. `("movie", "imdb:tt0113277")` to
+/// `"tmdb:949"`.
+pub type IdLinks = HashMap<(String, String), String>;
+
+/// How much an id kind is preferred as a title's key (lower is better):
+/// movies by tmdb then imdb, TV by tvdb, then tmdb, then imdb.
+fn id_preference(media: &str, id: &str) -> usize {
+    let kind = id.split_once(':').map_or("", |(kind, _)| kind);
+    match (media, kind) {
+        ("tv", "tvdb") => 0,
+        ("tv", "tmdb") | ("movie", "tmdb") => 1,
+        (_, "imdb") => 2,
+        _ => 3,
+    }
+}
+
+fn media_of(item: &ReadyItem) -> &'static str {
+    if item.media_type == "tv" {
+        "tv"
+    } else {
+        "movie"
+    }
+}
+
+/// The external ids an item carries (`tmdb:949`, `imdb:tt0113277`, ...),
+/// best first.
+pub fn item_ids(item: &ReadyItem) -> Vec<String> {
+    let media = media_of(item);
+    let mut ids = Vec::new();
+    if item.tvdb_id > 0 && media == "tv" {
+        ids.push(format!("tvdb:{}", item.tvdb_id));
+    }
+    if item.tmdb_id > 0 {
+        ids.push(format!("tmdb:{}", item.tmdb_id));
+    }
+    let imdb = item.imdb_id.trim().to_ascii_lowercase();
+    if !imdb.is_empty() {
+        ids.push(format!("imdb:{imdb}"));
+    }
+    ids.sort_by_key(|id| id_preference(media, id));
+    ids
+}
+
+/// The best id an item's ids lead to through `links`, if it has any.
+fn canonical_id(item: &ReadyItem, links: &IdLinks) -> Option<String> {
+    let media = media_of(item);
+    let mut found: Vec<String> = Vec::new();
+    for id in item_ids(item) {
+        let mut id = id;
+        // Follow links a few hops (imdb -> tmdb -> tvdb at most).
+        for _ in 0..4 {
+            found.push(id.clone());
+            match links.get(&(media.to_string(), id.clone())) {
+                Some(next) if *next != id => id = next.clone(),
+                _ => break,
+            }
+        }
+        found.push(id);
+    }
+    found.into_iter().min_by(|a, b| {
+        id_preference(media, a)
+            .cmp(&id_preference(media, b))
+            .then_with(|| a.cmp(b))
+    })
+}
+
+/// The links an item teaches: each of its other ids names the same title as
+/// its canonical id. `(media, alias, canonical)`.
+pub fn links_of(item: &ReadyItem, links: &IdLinks) -> Vec<(String, String, String)> {
+    let Some(canonical) = canonical_id(item, links) else {
+        return Vec::new();
+    };
+    let media = media_of(item).to_string();
+    item_ids(item)
+        .into_iter()
+        .filter(|id| *id != canonical)
+        .map(|id| (media.clone(), id, canonical.clone()))
+        .collect()
+}
+
+/// Lowercase letters and digits, words separated by one space.
+pub fn normalised_title(title: &str) -> String {
+    title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The title a release belongs to, whichever release it is (WI-5816):
+/// `movie:tmdb:949`, `tv:tvdb:73244`, ... from its ids through `links`, so an
+/// imdb-only and a tmdb-only release of one film share a key once any release
+/// has shown both ids. With no id, the normalised title and year
+/// (`movie:title:heat:1995`). An episode's slot is this plus
+/// [`episode_tag`].
+pub fn title_slot_key(item: &ReadyItem, links: &IdLinks) -> String {
+    let media = media_of(item);
+    match canonical_id(item, links) {
+        Some(id) => format!("{media}:{id}"),
+        None if media == "tv" => format!("tv:title:{}", normalised_title(&item.title)),
+        None => format!(
+            "movie:title:{}:{}",
+            normalised_title(&item.title),
+            item.year.max(0)
+        ),
+    }
+}
+
+/// `S01E02` for an episode, empty for a movie.
+pub fn episode_tag(item: &ReadyItem) -> String {
+    if item.media_type == "tv" {
+        format!("S{:02}E{:02}", item.season, item.episode)
+    } else {
+        String::new()
+    }
+}
+
+/// The path tag of a [`title_slot_key`] that names an id
+/// (`movie:tmdb:949` is `tmdb-949`).
+fn key_tag(key: &str) -> Option<String> {
+    let mut parts = key.splitn(3, ':');
+    let (media, kind, value) = (parts.next()?, parts.next()?, parts.next()?);
+    if !matches!(media, "movie" | "tv") || value.is_empty() {
+        return None;
+    }
+    match kind {
+        "imdb" => Some(safe(value)),
+        "tmdb" | "tvdb" => Some(format!("{kind}-{}", safe(value))),
+        _ => None,
+    }
+}
+
 /// A short, path-safe tag that tells two same-named titles apart.
 fn disambiguator(item: &ReadyItem) -> String {
+    if let Some(tag) = key_tag(&item.title_id) {
+        return tag;
+    }
     if item.tmdb_id > 0 {
         return format!("tmdb-{}", item.tmdb_id);
     }
@@ -407,6 +546,109 @@ mod tests {
             "1917"
         );
         assert_eq!(title_of_slot_path("/Movies/(2019)/a.mkv"), "(2019)");
+    }
+
+    fn links_from(items: &[&ReadyItem]) -> IdLinks {
+        let mut links = IdLinks::new();
+        for item in items {
+            for (media, alias, canonical) in links_of(item, &links) {
+                links.insert((media, alias), canonical);
+            }
+        }
+        links
+    }
+
+    #[test]
+    fn imdb_only_and_tmdb_only_releases_share_a_key_once_linked() {
+        let nordic = ReadyItem {
+            media_type: "movie".into(),
+            title: "The Bourne Legacy".into(),
+            year: 2012,
+            imdb_id: "tt1194173".into(),
+            ..Default::default()
+        };
+        let tmdb_only = ReadyItem {
+            imdb_id: String::new(),
+            tmdb_id: 49040,
+            ..nordic.clone()
+        };
+        let both = ReadyItem {
+            tmdb_id: 49040,
+            ..nordic.clone()
+        };
+        // Unlinked, the two ids are two titles (the old duplicate folders).
+        let none = IdLinks::new();
+        assert_eq!(title_slot_key(&nordic, &none), "movie:imdb:tt1194173");
+        assert_eq!(title_slot_key(&tmdb_only, &none), "movie:tmdb:49040");
+        // One release with both ids links them.
+        let links = links_from(&[&both]);
+        assert_eq!(
+            links.get(&("movie".to_string(), "imdb:tt1194173".to_string())),
+            Some(&"tmdb:49040".to_string())
+        );
+        for item in [&nordic, &tmdb_only, &both] {
+            assert_eq!(title_slot_key(item, &links), "movie:tmdb:49040");
+            assert_eq!(episode_tag(item), "");
+        }
+    }
+
+    #[test]
+    fn titles_without_ids_key_by_normalised_title_and_year() {
+        let a = movie("Mission: Impossible", 1996);
+        let a = ReadyItem { tmdb_id: 0, ..a };
+        let b = ReadyItem {
+            title: "mission impossible".into(),
+            ..a.clone()
+        };
+        let links = IdLinks::new();
+        assert_eq!(
+            title_slot_key(&a, &links),
+            "movie:title:mission impossible:1996"
+        );
+        assert_eq!(title_slot_key(&a, &links), title_slot_key(&b, &links));
+        let other_year = ReadyItem { year: 1997, ..a };
+        assert_ne!(
+            title_slot_key(&other_year, &links),
+            title_slot_key(&b, &links)
+        );
+    }
+
+    #[test]
+    fn episodes_key_by_show_and_episode() {
+        let episode = ReadyItem {
+            media_type: "tv".into(),
+            title: "The Office US".into(),
+            season: 2,
+            episode: 7,
+            tmdb_id: 2316,
+            ..Default::default()
+        };
+        let with_tvdb = ReadyItem {
+            tvdb_id: 73244,
+            ..episode.clone()
+        };
+        let links = links_from(&[&with_tvdb]);
+        assert_eq!(title_slot_key(&with_tvdb, &links), "tv:tvdb:73244");
+        assert_eq!(title_slot_key(&episode, &links), "tv:tvdb:73244");
+        assert_eq!(episode_tag(&episode), "S02E07");
+    }
+
+    #[test]
+    fn a_keyed_title_is_disambiguated_by_its_key() {
+        // A tmdb-less release of a title keyed by tmdb still gets the
+        // title's tag, so every release of it shares one directory.
+        let item = ReadyItem {
+            title_id: "movie:tmdb:49040".into(),
+            tmdb_id: 0,
+            imdb_id: "tt1194173".into(),
+            ..movie("The Bourne Legacy", 2012)
+        };
+        let path = slot_path(&item, "mkv", true).unwrap();
+        assert_eq!(
+            path.top_dir,
+            "/Movies/The Bourne Legacy (2012) [tmdb-49040]"
+        );
+        assert_eq!(path.title_key, "movie:tmdb:49040");
     }
 
     #[test]
