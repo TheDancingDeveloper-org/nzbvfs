@@ -44,8 +44,8 @@ use std::io;
 use std::time::Duration;
 
 pub use api::{
-    ApiError, ChangesOutcome, ChangesPage, Feedback, ListOutcome, ReadyApi, ReadyChange, ReadyItem,
-    ReadyPage,
+    ApiError, ChangesOutcome, ChangesPage, Feedback, FeedbackKind, ListOutcome, ReadyApi,
+    ReadyChange, ReadyItem, ReadyPage,
 };
 pub use budget::{BudgetClient, BudgetEnv, HttpBudgetApi, budget_from_env};
 pub use client::HttpReadyApi;

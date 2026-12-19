@@ -14,10 +14,9 @@
 //!   `changes(0)`.
 //! - `fetch_nzb` is `GET <nzb_url>` (`/api/v1/nzb/{id}`). A release's id is the
 //!   SHA-256 of its NZB, so the id is the `nzb_sha256` the syncer verifies.
-//! - `feedback` is `POST /api/v1/ready/feedback` with a bearer token.
+//! - `feedback` is `POST /api/v1/ready/feedback` with the explorer API key.
 //!
-//! Feed and NZB requests carry the key only in `X-Api-Key`; feedback carries it
-//! as a bearer token. It never appears in an error message.
+//! Every request carries the key in `X-Api-Key`; errors never include it.
 //! nzb-explorer's items carry a release name and a newznab category, not a
 //! slot: [`to_ready_item`] reads the title and year (movies, 2xxx) or show
 //! and `SxxEyy` (TV, 5xxx) from the name.
@@ -28,8 +27,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
-    ApiError, ChangesOutcome, ChangesPage, Feedback, ListOutcome, ReadyApi, ReadyChange, ReadyItem,
-    ReadyPage,
+    ApiError, ChangesOutcome, ChangesPage, Feedback, FeedbackKind, ListOutcome, ReadyApi,
+    ReadyChange, ReadyItem, ReadyPage,
 };
 use crate::client::{MAX_NZB_BYTES, PREFIX, encode, read_json, status_error, transport_error};
 
@@ -109,7 +108,6 @@ pub struct ExplorerPage {
 pub struct HttpExplorerApi {
     base: String,
     key: String,
-    feedback_key: String,
     agent: ureq::Agent,
     /// The last full cursor returned, so a page boundary inside one
     /// microsecond resumes after the right id. A restart resumes from the
@@ -128,16 +126,6 @@ impl std::fmt::Debug for HttpExplorerApi {
 impl HttpExplorerApi {
     /// `base` is nzb-explorer's URL; a trailing `/api/v1` is accepted.
     pub fn new(base: &str, key: String, timeout: Duration) -> Self {
-        Self::with_feedback_key(base, key.clone(), key, timeout)
-    }
-
-    /// Construct the client with a separate bearer token for feedback.
-    pub fn with_feedback_key(
-        base: &str,
-        key: String,
-        feedback_key: String,
-        timeout: Duration,
-    ) -> Self {
         let base = base.trim().trim_end_matches('/');
         let base = base.strip_suffix(PREFIX).unwrap_or(base).to_string();
         let agent = ureq::Agent::config_builder()
@@ -148,7 +136,6 @@ impl HttpExplorerApi {
         HttpExplorerApi {
             base,
             key,
-            feedback_key,
             agent,
             last: Mutex::new(None),
         }
@@ -290,7 +277,8 @@ impl ReadyApi for HttpExplorerApi {
             id: &'a str,
             reason: &'a str,
             detail: &'a str,
-            offset: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            offset: Option<u64>,
         }
         let id = if feedback.release_id.trim().is_empty() {
             feedback.nzb_sha256.as_str()
@@ -299,7 +287,7 @@ impl ReadyApi for HttpExplorerApi {
         };
         let body = serde_json::to_vec(&ExplorerFeedback {
             id,
-            reason: &feedback.reason,
+            reason: explorer_reason(feedback),
             detail: &feedback.detail,
             offset: feedback.offset,
         })
@@ -309,7 +297,7 @@ impl ReadyApi for HttpExplorerApi {
             .agent
             .post(&url)
             .header("Content-Type", "application/json")
-            .header("Authorization", &format!("Bearer {}", self.feedback_key))
+            .header("X-Api-Key", &self.key)
             .header("User-Agent", "nzbvfs-ready/0.1")
             .send(&body[..])
             .map_err(|error| transport_error(&url, &error))?;
@@ -317,6 +305,14 @@ impl ReadyApi for HttpExplorerApi {
             200..=299 => Ok(()),
             status => Err(status_error(&url, status)),
         }
+    }
+}
+
+fn explorer_reason(feedback: &Feedback) -> &'static str {
+        match feedback.kind {
+        FeedbackKind::MissingArticles => "missing_articles",
+        FeedbackKind::Layout | FeedbackKind::SizeMismatch => "layout",
+        FeedbackKind::ReadError | FeedbackKind::Other => "read_error",
     }
 }
 

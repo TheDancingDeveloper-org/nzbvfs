@@ -95,6 +95,8 @@ pub struct ReadyChange {
     pub slot: String,
     #[serde(default)]
     pub reason: String,
+    #[serde(skip)]
+    pub kind: FeedbackKind,
     #[serde(default)]
     pub binding_rev: i64,
     /// A bind's binding *now*, when the slot is still bound.
@@ -135,8 +137,18 @@ pub struct Feedback {
     pub planner: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub detail: String,
-    #[serde(skip_serializing_if = "is_zero")]
-    pub offset: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FeedbackKind {
+    MissingArticles,
+    ReadError,
+    Layout,
+    SizeMismatch,
+    #[default]
+    Other,
 }
 
 /// The `planner` nzbvfs names itself as in feedback.

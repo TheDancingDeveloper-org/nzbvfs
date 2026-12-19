@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use nzbvfs_http::{ReadyFailureReason, ReadyFailureSink, ReadyReadFailure};
 
-use crate::api::{Feedback, PLANNER, ReadyApi};
+use crate::api::{Feedback, FeedbackKind, PLANNER, ReadyApi};
 
 /// nzbvault's reason for a ready-path read failure.
 pub fn wire_reason(reason: ReadyFailureReason) -> &'static str {
@@ -30,6 +30,10 @@ pub fn feedback_for(failure: &ReadyReadFailure) -> Feedback {
         release_id: failure.binding.release_id.clone(),
         nzb_sha256: failure.binding.nzb_sha256.clone(),
         reason: wire_reason(failure.reason).into(),
+        kind: match failure.reason {
+            ReadyFailureReason::MissingArticles => FeedbackKind::MissingArticles,
+            ReadyFailureReason::SizeMismatch => FeedbackKind::SizeMismatch,
+        },
         advertised_size: if size_mismatch {
             as_i64(failure.binding.size)
         } else {
@@ -42,7 +46,7 @@ pub fn feedback_for(failure: &ReadyReadFailure) -> Feedback {
         },
         planner: PLANNER.into(),
         detail: failure.detail.clone(),
-        offset: 0,
+        offset: failure.offset,
     }
 }
 

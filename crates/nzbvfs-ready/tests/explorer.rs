@@ -14,6 +14,7 @@ use nzbvfs_catalog::Catalog;
 use nzbvfs_ready::{
     ApiError, ChangesOutcome, HttpExplorerApi, ReadyApi, ReadyItem, ReadySync, SyncConfig, explorer,
 };
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone)]
 struct Seen {
@@ -281,13 +282,13 @@ async fn a_bad_name_is_rejected_without_fetching_or_opening() {
 }
 
 #[test]
-fn feedback_posts_the_explorer_body_and_bearer_auth() {
+fn feedback_posts_the_explorer_body_with_the_api_key() {
     let (base, seen) = serve(|_| (204, Vec::new()));
     let api = HttpExplorerApi::new(&base, "sekrit".into(), Duration::from_secs(5));
     let feedback = nzbvfs_ready::Feedback {
         release_id: id(7),
         nzb_sha256: id(7),
-        reason: "missing_articles".into(),
+        reason: "health".into(),
         advertised_size: 0,
         actual_size: 0,
         planner: String::new(),
@@ -298,8 +299,8 @@ fn feedback_posts_the_explorer_body_and_bearer_auth() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].line, "POST /api/v1/ready/feedback HTTP/1.1");
-    assert_eq!(seen[0].key, None);
-    assert_eq!(seen[0].auth.as_deref(), Some("Bearer sekrit"));
+    assert_eq!(seen[0].key.as_deref(), Some("sekrit"));
+    assert_eq!(seen[0].auth, None);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&seen[0].body).unwrap(),
         serde_json::json!({
@@ -309,6 +310,114 @@ fn feedback_posts_the_explorer_body_and_bearer_auth() {
             "offset": 4096,
         })
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unrecoverable_missing_articles_use_the_explorer_vocabulary() {
+    let nntp = Nntp::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let data = media_bytes(100 * 1024, 6);
+    let (nzb, posted) = post(&nntp.store, &[("Broken.mkv".into(), data.clone())]);
+    // The intake completeness check reports the missing article through the
+    // real ReadySync -> unrecoverable path.
+    nntp.store
+        .remove(&posted[0].articles[3].message_id)
+        .unwrap();
+    let sha = sha_hex(&nzb);
+    let (base, seen) = serve(move |request| {
+        if request.line.contains("/api/v1/nzb/") {
+            (200, nzb.clone())
+        } else {
+            (204, Vec::new())
+        }
+    });
+    let item = ReadyItem {
+        slot: sha.clone(),
+        release_id: sha.clone(),
+        nzb_sha256: sha.clone(),
+        title: "Broken".into(),
+        media_type: "movie".into(),
+        year: 2010,
+        container: "mkv".into(),
+        ..ReadyItem::default()
+    };
+    let catalog = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+    let api: Arc<dyn ReadyApi> = Arc::new(HttpExplorerApi::new(
+        &base,
+        "sekrit".into(),
+        Duration::from_secs(5),
+    ));
+    let config = SyncConfig {
+        check_intake: true,
+        ..SyncConfig::default()
+    };
+    let sync = ReadySync::new(catalog, nntp.engine(), api, config);
+    let applied = sync.apply(&item).await.unwrap();
+    assert!(
+        matches!(applied, nzbvfs_ready::Applied::Failed { reported: true, .. }),
+        "{applied:?}"
+    );
+
+    let seen = seen.lock().unwrap();
+    let report = seen
+        .iter()
+        .find(|request| request.line.starts_with("POST /api/v1/ready/feedback "))
+        .unwrap_or_else(|| panic!("no feedback request in {seen:?}"));
+    assert_eq!(report.key.as_deref(), Some("sekrit"));
+    assert_eq!(report.auth, None);
+    let body = serde_json::from_str::<serde_json::Value>(&report.body).unwrap();
+    assert_eq!(body["id"], sha);
+    assert_eq!(body["reason"], "missing_articles");
+    assert!(body.get("offset").is_none(), "no byte offset for this failure: {body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unrecoverable_layout_failure_uses_the_explorer_vocabulary() {
+    let nntp = Nntp::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let bytes = b"not an NZB".to_vec();
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    let (base, seen) = serve(move |request| {
+        if request.line.contains("/api/v1/nzb/") {
+            (200, bytes.clone())
+        } else {
+            (204, Vec::new())
+        }
+    });
+    let item = ReadyItem {
+        slot: sha.clone(),
+        release_id: sha.clone(),
+        nzb_sha256: sha.clone(),
+        title: "Broken".into(),
+        media_type: "movie".into(),
+        year: 2010,
+        container: "mkv".into(),
+        ..ReadyItem::default()
+    };
+    let catalog = Catalog::open(tmp.path().join("c.sqlite")).unwrap();
+    let api: Arc<dyn ReadyApi> = Arc::new(HttpExplorerApi::new(
+        &base,
+        "sekrit".into(),
+        Duration::from_secs(5),
+    ));
+    let sync = ReadySync::new(catalog, nntp.engine(), api, SyncConfig::default());
+    let applied = sync.apply(&item).await.unwrap();
+    assert!(
+        matches!(applied, nzbvfs_ready::Applied::Failed { reported: true, .. }),
+        "{applied:?}"
+    );
+
+    let seen = seen.lock().unwrap();
+    let report = seen
+        .iter()
+        .find(|request| request.line.starts_with("POST /api/v1/ready/feedback "))
+        .unwrap_or_else(|| panic!("no feedback request in {seen:?}"));
+    assert_eq!(report.key.as_deref(), Some("sekrit"));
+    assert_eq!(report.auth, None);
+    let body = serde_json::from_str::<serde_json::Value>(&report.body).unwrap();
+    assert_eq!(body["id"], sha);
+    assert_eq!(body["reason"], "layout");
+    assert!(body.get("offset").is_none(), "no byte offset for this failure: {body}");
 }
 
 /// Whether the mock's path part of `line` is `/api/v1/ready` with `since`.

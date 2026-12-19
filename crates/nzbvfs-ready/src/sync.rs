@@ -33,7 +33,8 @@ use nzbvfs_nzb::Nzb;
 use sha2::{Digest, Sha256};
 
 use crate::api::{
-    ApiError, ChangesOutcome, Feedback, ListOutcome, PLANNER, ReadyApi, ReadyChange, ReadyItem,
+    ApiError, ChangesOutcome, Feedback, FeedbackKind, ListOutcome, PLANNER, ReadyApi, ReadyChange,
+    ReadyItem,
 };
 use crate::paths::{
     IdLinks, episode_tag, is_obfuscated_or_bad_name, links_of, names_title, ready_ext, slot_path,
@@ -1149,7 +1150,13 @@ impl<S: ByteSource> ReadySync<S> {
             Ok(nzb) => nzb,
             Err(error) => {
                 return Err(self
-                    .unrecoverable(item, sha, format!("NZB is unusable: {error}"))
+                    .unrecoverable(
+                        item,
+                        sha,
+                        FeedbackKind::Layout,
+                        None,
+                        format!("NZB is unusable: {error}"),
+                    )
                     .await);
             }
         };
@@ -1175,21 +1182,44 @@ impl<S: ByteSource> ReadySync<S> {
         match opened {
             Ok(release) => Ok((release.layout().clone(), bytes, name)),
             Err(OpenFailure::Transient(error)) => Err(Applied::Retry { error }),
-            Err(failure) => Err(self.unrecoverable(item, sha, failure.to_string()).await),
+            Err(failure) => {
+                let kind = match &failure {
+                    OpenFailure::Transient(_) => unreachable!("transient handled above"),
+                    OpenFailure::Incomplete(_) => FeedbackKind::MissingArticles,
+                    OpenFailure::Open(
+                        OpenError::InvalidLayout { .. } | OpenError::SizeMismatch { .. },
+                    ) => FeedbackKind::Layout,
+                    OpenFailure::Open(OpenError::Unsupported { .. } | OpenError::Nzb { .. }) => {
+                        FeedbackKind::Layout
+                    }
+                    OpenFailure::Open(OpenError::Article(_)) => FeedbackKind::ReadError,
+                };
+                Err(self
+                    .unrecoverable(item, sha, kind, None, failure.to_string())
+                    .await)
+            }
         }
     }
 
     /// Report an unrecoverable binding to nzbvault and return the outcome.
-    async fn unrecoverable(&self, item: &ReadyItem, sha: &str, error: String) -> Applied {
+    async fn unrecoverable(
+        &self,
+        item: &ReadyItem,
+        sha: &str,
+        kind: FeedbackKind,
+        offset: Option<u64>,
+        error: String,
+    ) -> Applied {
         let feedback = Feedback {
             release_id: item.release_id.clone(),
             nzb_sha256: sha.to_string(),
             reason: "health".into(),
+            kind,
             advertised_size: 0,
             actual_size: 0,
             planner: PLANNER.into(),
             detail: error.clone(),
-            offset: 0,
+            offset,
         };
         let reported = match self.call(move |api| api.feedback(&feedback)).await {
             Ok(()) => true,
