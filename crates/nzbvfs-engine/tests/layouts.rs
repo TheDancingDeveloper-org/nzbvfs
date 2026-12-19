@@ -1245,3 +1245,68 @@ async fn a_continuation_volume_of_another_member_is_still_refused() {
         drop(server);
     }
 }
+
+/// WI-5818: a RAR5 set whose first volume declares a provisional member size.
+/// In the live sets (three Bourne releases) volume 0's size is 4096-aligned and
+/// about 0.876 of the real one; the last volume's is exact, and the volumes'
+/// data areas add up to it. `declared` holds every volume's declared size.
+async fn assert_opens_at_the_last_volumes_size(declared: Vec<Option<u64>>, data: &[u8]) {
+    let tmp = tempfile::tempdir().unwrap();
+    let count = declared.len();
+    let volumes = nzbvfs_fixture::rar::rar5_volumes_declaring(MEDIA, data, &declared);
+    let (source, server, nzb) = post_set(tmp.path(), volume_files(volumes)).await;
+
+    let release = Engine::with_default_capacity(source)
+        .open("provisional-size", &nzb)
+        .await
+        .expect("a provisional first-volume size must not refuse the set");
+    let member = release.member(0).unwrap();
+    assert_eq!(member.layout().chunks.len(), count);
+    let got = read_to_eof(member).await;
+    assert_exact(member, &got, data, &format!("{declared:?}"));
+    drop(server);
+}
+
+fn provisional(len: usize) -> u64 {
+    (len as u64 * 876 / 1000) / 4096 * 4096
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi5818_rar5_first_volume_provisional_size_opens_at_the_exact_size() {
+    let data = media_bytes(300 * 1024 + 831);
+    let real = Some(data.len() as u64);
+    let early = Some(provisional(data.len()));
+    // Two volumes, three (fast-path probe set) and five (unprobed middles,
+    // which repeat the provisional size).
+    assert_opens_at_the_last_volumes_size(vec![early, real], &data).await;
+    assert_opens_at_the_last_volumes_size(vec![early, early, real], &data).await;
+    assert_opens_at_the_last_volumes_size(vec![early, early, early, early, real], &data).await;
+    // Volume 0 flags the size unknown and only the last volume knows it.
+    assert_opens_at_the_last_volumes_size(vec![None, None, real], &data).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wi5818_a_last_volume_size_the_data_does_not_bear_out_is_still_refused() {
+    let data = media_bytes(300 * 1024 + 831);
+    let real = data.len() as u64;
+    for declared in [
+        // Volume 0 is right and the last volume is not.
+        vec![Some(real), Some(real), Some(real + 4096)],
+        vec![Some(real), Some(real), Some(real - 1000)],
+        // Both disagree with the data.
+        vec![Some(provisional(data.len())), Some(real), Some(real + 1)],
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let volumes = nzbvfs_fixture::rar::rar5_volumes_declaring(MEDIA, &data, &declared);
+        let (source, server, nzb) = post_set(tmp.path(), volume_files(volumes)).await;
+        let result = Engine::with_default_capacity(source)
+            .open("disagree", &nzb)
+            .await;
+        match result {
+            Err(OpenError::SizeMismatch { .. } | OpenError::InvalidLayout { .. }) => {}
+            Err(other) => panic!("{declared:?}: expected a size refusal, got {other}"),
+            Ok(_) => panic!("{declared:?}: sizes the data does not bear out must not open"),
+        }
+        drop(server);
+    }
+}
