@@ -1152,3 +1152,96 @@ async fn wi4499_unknown_header_size_never_guesses_uneven_middle_volumes() {
     assert_exact(member, &got, &data, "unknown-size uneven RAR5");
     drop(server);
 }
+
+const NFO: &str = "Episode.S01E01-GRP.nfo";
+
+fn nfo_bytes() -> Vec<u8> {
+    b"release notes: stored first, before the video\r\n".repeat(20)
+}
+
+fn volume_files(volumes: Vec<Vec<u8>>) -> Vec<(String, Vec<u8>)> {
+    volumes
+        .into_iter()
+        .enumerate()
+        .map(|(index, bytes)| (format!("Episode.S01E01.part{}.rar", index + 1), bytes))
+        .collect()
+}
+
+async fn assert_opens_with_leading_nfo(rar5: bool, volume_count: usize) {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = media_bytes(300 * 1024);
+    let mut volumes = if rar5 {
+        nzbvfs_fixture::rar::rar5_volumes(MEDIA, &data, volume_count)
+    } else {
+        nzbvfs_fixture::rar::rar4_volumes(MEDIA, &data, volume_count)
+    };
+    if rar5 {
+        nzbvfs_fixture::rar::rar5_add_leading_member(&mut volumes, NFO, &nfo_bytes());
+    } else {
+        nzbvfs_fixture::rar::rar4_add_leading_member(&mut volumes, NFO, &nfo_bytes());
+    }
+    let (source, server, nzb) = post_set(tmp.path(), volume_files(volumes)).await;
+
+    let release = Engine::with_default_capacity(source)
+        .open("nfo-first", &nzb)
+        .await
+        .expect("a small leading member must not invalidate the set");
+    let layout = release.layout();
+    assert_eq!(layout.members.len(), 1);
+    assert_eq!(layout.members[0].name, MEDIA);
+    assert_eq!(layout.members[0].size, data.len() as u64);
+    assert_eq!(layout.members[0].chunks.len(), volume_count);
+
+    let mut got = vec![0u8; data.len()];
+    let read = release
+        .member(0)
+        .unwrap()
+        .read_at(0, &mut got)
+        .await
+        .unwrap();
+    assert_eq!(read, data.len());
+    assert_eq!(got, data);
+    drop(server);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rar5_set_with_a_leading_nfo_maps_the_video_exactly() {
+    assert_opens_with_leading_nfo(true, 3).await;
+    assert_opens_with_leading_nfo(true, 5).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rar4_set_with_a_leading_nfo_maps_the_video_exactly() {
+    assert_opens_with_leading_nfo(false, 3).await;
+    assert_opens_with_leading_nfo(false, 5).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continuation_volume_of_another_member_is_still_refused() {
+    for rar5 in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = media_bytes(300 * 1024);
+        let build = |name: &str| {
+            if rar5 {
+                nzbvfs_fixture::rar::rar5_volumes(name, &data, 3)
+            } else {
+                nzbvfs_fixture::rar::rar4_volumes(name, &data, 3)
+            }
+        };
+        let mut volumes = build(MEDIA);
+        let other = build("Other.Release.mkv");
+        // Volume 1 carries a different member that is not a leading file.
+        volumes[1] = other[1].clone();
+        let (source, server, nzb) = post_set(tmp.path(), volume_files(volumes)).await;
+        let error = Engine::with_default_capacity(source)
+            .open("disagree", &nzb)
+            .await
+            .err()
+            .expect("volumes of different members must not open");
+        assert!(
+            matches!(error, OpenError::InvalidLayout { ref detail } if detail.contains("but volume 0 names")),
+            "expected InvalidLayout, got {error}"
+        );
+        drop(server);
+    }
+}

@@ -99,6 +99,11 @@ fn volume_for<S: ByteSource>(
 
 struct Probe<S: ByteSource> {
     volume: Arc<Volume<S>>,
+    /// The file blocks at the start of the volume, in order. A volume can
+    /// open with small members (`.nfo`, `.jpg`) before the one that spans
+    /// volumes.
+    heads: Vec<RarFileHead>,
+    /// The block of the set's member, once chosen from `heads`.
     head: RarFileHead,
     length: u64,
 }
@@ -107,8 +112,46 @@ impl<S: ByteSource> Clone for Probe<S> {
     fn clone(&self) -> Self {
         Probe {
             volume: self.volume.clone(),
+            heads: self.heads.clone(),
             head: self.head.clone(),
             length: self.length,
+        }
+    }
+}
+
+impl<S: ByteSource> Probe<S> {
+    /// Choose the set's member from the first volume: the one that continues
+    /// into the next volume, else (a single volume) the largest.
+    fn select_primary(&mut self, count: usize) {
+        let chosen = if count > 1 {
+            self.heads
+                .iter()
+                .rev()
+                .find(|head| head.split_after)
+                .or_else(|| self.heads.first())
+        } else {
+            self.heads
+                .iter()
+                .rev()
+                .max_by_key(|head| head.member_size.unwrap_or(head.data_len))
+        };
+        if let Some(chosen) = chosen {
+            self.head = chosen.clone();
+        }
+    }
+
+    /// Choose the block of the member called `name`. A volume with no such
+    /// block belongs to a different member.
+    fn select_named(&mut self, index: usize, name: &str) -> Result<(), OpenError> {
+        match self.heads.iter().find(|head| head.name == name) {
+            Some(head) => {
+                self.head = head.clone();
+                Ok(())
+            }
+            None => Err(invalid(format!(
+                "RAR volume {index} names {:?} but volume 0 names {name:?}",
+                self.heads.first().map_or("", |head| head.name.as_str())
+            ))),
         }
     }
 }
@@ -153,7 +196,11 @@ async fn open_rar<S: ByteSource>(
         if probes.contains_key(&index) {
             continue;
         }
-        let probe = probe_rar(volumes[index].clone(), format, password).await?;
+        let mut probe = probe_rar(volumes[index].clone(), format, password).await?;
+        match probes.get(&0).map(|first| first.head.name.clone()) {
+            Some(name) => probe.select_named(index, &name)?,
+            None => probe.select_primary(count),
+        }
         probes.insert(index, probe);
     }
     let first = probes
@@ -394,7 +441,8 @@ async fn walk_every_volume<S: ByteSource>(
         .collect();
     let probed: Vec<(usize, Probe<S>)> = stream::iter(pending)
         .map(|(index, volume)| async move {
-            let probe = probe_rar(volume, format, password).await?;
+            let mut probe = probe_rar(volume, format, password).await?;
+            probe.select_named(index, &first.name)?;
             Ok::<(usize, Probe<S>), OpenError>((index, probe))
         })
         .buffer_unordered(16)
@@ -459,8 +507,15 @@ async fn probe_rar<S: ByteSource>(
     let mut cap = FIRST_PREFIX;
     loop {
         let head_bytes = volume.prefix(cap).await?;
-        match rar_layout::parse_head(&head_bytes, format, password)? {
-            rar_layout::ParsedHead::Complete(head) => {
+        let scan = HEAD_CAP.min(usize::try_from(length).unwrap_or(usize::MAX));
+        match rar_layout::parse_heads(&head_bytes, format, password, scan)? {
+            rar_layout::ParsedHeads::Complete(heads) => {
+                // The blocks are contiguous, so the end walk starts after the
+                // last one.
+                let head = heads
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| invalid("RAR volume has no file block"))?;
                 let data_end = head
                     .data_start
                     .checked_add(head.data_len)
@@ -493,13 +548,15 @@ async fn probe_rar<S: ByteSource>(
                         ),
                     ));
                 }
+                let head = heads.first().cloned().unwrap_or(head);
                 return Ok(Probe {
                     volume,
+                    heads,
                     head,
                     length,
                 });
             }
-            rar_layout::ParsedHead::NeedMore(needed) => {
+            rar_layout::ParsedHeads::NeedMore(needed) => {
                 let needed = usize::try_from(needed).unwrap_or(usize::MAX);
                 if needed > HEAD_CAP {
                     return Err(unsupported(format!(
