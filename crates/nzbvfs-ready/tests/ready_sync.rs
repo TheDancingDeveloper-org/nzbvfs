@@ -20,6 +20,7 @@ fn config(page_limit: usize) -> SyncConfig {
         intake_concurrency: 4,
         retry_after: Duration::ZERO,
         check_intake: false,
+        ..SyncConfig::default()
     }
 }
 

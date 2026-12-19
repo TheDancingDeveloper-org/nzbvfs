@@ -19,7 +19,10 @@
 //! - [`ReadFeedback`]: tells nzbvault, once per slot and binding rev, about
 //!   a ready path whose reads fail for good (WI-5513, ED-2).
 //! - [`explorer`]: nzb-explorer's `/api/v1/ready` feed as the other source
-//!   (`NZB_EXPLORER_URL`, `NZB_EXPLORER_API_KEY`; WI-5693).
+//!   (`NZB_EXPLORER_URL`, `NZB_EXPLORER_API_KEY`; WI-5693). Its slots are
+//!   releases, so the syncer keeps one slot per title: the best release
+//!   that opens is bound, the rest stand by (WI-5816).
+//! - [`rank`]: how a title's releases are ranked (`NZBVFS_READY_RANK`).
 //! - [`config_from_env`]: `NZBVFS_READY_URL`, `NZBVFS_READY_TOKEN_FILE`, ...
 //! - [`budget`]: the connection-budget client (WI-5520, ED-11): demand to
 //!   nzbvault, grants back, `NZBVFS_BUDGET_URL` and `NZBVFS_BUDGET_FLOOR`.
@@ -32,6 +35,7 @@ pub mod explorer;
 pub mod facts;
 mod feedback;
 pub mod paths;
+pub mod rank;
 mod sync;
 
 use std::env;
@@ -49,7 +53,7 @@ pub use explorer::HttpExplorerApi;
 pub use feedback::ReadFeedback;
 pub use sync::{
     Applied, OpenFailure, ReadySync, SyncConfig, SyncError, SyncReport, choose_member,
-    open_and_check, open_for_ready,
+    collapse_duplicate_titles, open_and_check, open_for_ready,
 };
 
 /// Ready intake settings from the environment. `None` when
@@ -63,6 +67,10 @@ pub use sync::{
 ///   (500), `NZBVFS_READY_OPEN_CONCURRENCY` (2),
 ///   `NZBVFS_READY_INTAKE_CONCURRENCY` (8), `NZBVFS_READY_RETRY_SECS` (60),
 ///   `NZBVFS_READY_TIMEOUT_SECS` (60).
+/// - `NZBVFS_READY_RANK`: the order a title's releases are ranked in when
+///   the source lists releases (nzb-explorer; WI-5816), e.g.
+///   `language,resolution,source,obfuscation,size` (the default). See
+///   [`rank`].
 #[derive(Clone)]
 pub struct ReadyEnv {
     /// Which catalogue feeds the ready tree.
@@ -244,6 +252,9 @@ fn settings(
             intake_concurrency: number("NZBVFS_READY_INTAKE_CONCURRENCY", 8)?.max(1) as usize,
             retry_after: Duration::from_secs(number("NZBVFS_READY_RETRY_SECS", 60)?),
             check_intake: number("NZBVFS_READY_CHECK_INTAKE", 0)? != 0,
+            // nzb-explorer lists releases, not titles (WI-5816).
+            one_slot_per_title: source == ReadySource::NzbExplorer,
+            rank: rank::RankConfig::from_env().map_err(invalid)?,
         },
     })
 }

@@ -301,6 +301,8 @@ async fn the_ready_tree_follows_the_feed_and_evicts_what_leaves_healthy() {
             intake_concurrency: 4,
             retry_after: Duration::ZERO,
             check_intake: false,
+            one_slot_per_title: true,
+            ..SyncConfig::default()
         },
     );
 
