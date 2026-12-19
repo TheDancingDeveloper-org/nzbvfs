@@ -60,11 +60,28 @@ pub fn zero_pad_volumes(volumes: &mut [Vec<u8>], size: usize) {
 pub fn rar5_volumes(member_name: &str, data: &[u8], volumes: usize) -> Vec<Vec<u8>> {
     assert!(volumes > 0, "a RAR5 set needs at least one volume");
     let per = data.len().div_ceil(volumes).max(1);
+    let parts = uniform_parts(data.len(), volumes, per);
+    let declared = vec![Some(data.len() as u64); parts.len()];
+    rar5_stored_volumes(member_name, data, &parts, &declared)
+}
+
+/// As [`rar5_volumes`], but volume `i`'s file header declares `declared[i]`
+/// as the member's unpacked size (`None` sets the "size unknown" flag). Real
+/// archivers write a provisional size into the first volume and correct it
+/// only in the volume being written when the member ends (WI-5818).
+pub fn rar5_volumes_declaring(
+    member_name: &str,
+    data: &[u8],
+    declared: &[Option<u64>],
+) -> Vec<Vec<u8>> {
+    let volumes = declared.len();
+    assert!(volumes > 0, "a RAR5 set needs at least one volume");
+    let per = data.len().div_ceil(volumes).max(1);
     rar5_stored_volumes(
         member_name,
         data,
         &uniform_parts(data.len(), volumes, per),
-        false,
+        declared,
     )
 }
 
@@ -87,7 +104,7 @@ pub fn rar5_volumes_unknown_size(member_name: &str, data: &[u8], volumes: usize)
         member_name,
         data,
         &uniform_parts(data.len(), volumes, per),
-        true,
+        &vec![None; volumes],
     )
 }
 
@@ -100,16 +117,17 @@ pub fn rar5_volumes_unknown_size_parts(
     parts: &[usize],
 ) -> Vec<Vec<u8>> {
     assert_eq!(parts.iter().sum::<usize>(), data.len());
-    rar5_stored_volumes(member_name, data, parts, true)
+    rar5_stored_volumes(member_name, data, parts, &vec![None; parts.len()])
 }
 
 fn rar5_stored_volumes(
     member_name: &str,
     data: &[u8],
     parts: &[usize],
-    unknown_size: bool,
+    declared: &[Option<u64>],
 ) -> Vec<Vec<u8>> {
     let volumes = parts.len();
+    assert_eq!(declared.len(), volumes, "one declared size per volume");
     assert!(volumes > 0, "a RAR5 set needs at least one volume");
     let mut out = Vec::with_capacity(volumes);
     let mut begin = 0usize;
@@ -119,6 +137,7 @@ fn rar5_stored_volumes(
         begin = end;
         let split_before = volume > 0;
         let split_after = volume + 1 < volumes;
+        let unknown_size = declared[volume].is_none();
 
         let mut bytes = MARK5.to_vec();
         // Main header: flags say this is one volume of a set.
@@ -141,7 +160,7 @@ fn rar5_stored_volumes(
             file_flags |= 0x08;
         }
         let mut body = vint(file_flags);
-        body.extend_from_slice(&vint(if unknown_size { 0 } else { data.len() as u64 }));
+        body.extend_from_slice(&vint(declared[volume].unwrap_or(0)));
         body.extend_from_slice(&vint(0x20)); // archive attribute
         body.extend_from_slice(&dos_time().to_le_bytes());
         if file_flags & 0x04 != 0 {
