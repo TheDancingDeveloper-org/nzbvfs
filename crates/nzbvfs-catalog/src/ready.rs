@@ -547,6 +547,21 @@ impl Catalog {
         Ok(episodes)
     }
 
+    /// Move every binding of title `from` to title `to` (paths unchanged), so
+    /// a title whose key changed (a learned id link, or bindings an older
+    /// syncer keyed differently) still owns its own directory. Returns how
+    /// many bindings moved.
+    pub fn ready_rekey_bindings(&self, from: &str, to: &str) -> Result<usize> {
+        if from == to {
+            return Ok(0);
+        }
+        let connection = self.lock()?;
+        Ok(connection.execute(
+            "UPDATE ready_slots SET title_key = ?2 WHERE title_key = ?1",
+            [from, to],
+        )?)
+    }
+
     /// Record that `alias` (e.g. `imdb:tt0113277`) names the same `media`
     /// title as `canonical` (e.g. `tmdb:949`). Returns whether that is new.
     pub fn ready_link_id(&self, media: &str, alias: &str, canonical: &str) -> Result<bool> {

@@ -199,6 +199,33 @@ pub fn title_slot_key(item: &ReadyItem, links: &IdLinks) -> String {
     }
 }
 
+/// Whether `key` is another key for `item`'s title: one of its own ids
+/// (`tv:tmdb:1399` for an item that also has a tvdb id), the key an older
+/// syncer gave it ([`title_key`] without a title id), or its title-and-year
+/// fallback. A binding keyed so is the same title under an older key, not a
+/// different title that happens to share a folder name.
+pub fn names_title(item: &ReadyItem, key: &str) -> bool {
+    let media = media_of(item);
+    let legacy = title_key(&ReadyItem {
+        title_id: String::new(),
+        ..item.clone()
+    });
+    let fallback = if media == "tv" {
+        format!("tv:title:{}", normalised_title(&item.title))
+    } else {
+        format!(
+            "movie:title:{}:{}",
+            normalised_title(&item.title),
+            item.year.max(0)
+        )
+    };
+    key == legacy
+        || key == fallback
+        || item_ids(item)
+            .iter()
+            .any(|id| key == format!("{media}:{id}"))
+}
+
 /// `S01E02` for an episode, empty for a movie.
 pub fn episode_tag(item: &ReadyItem) -> String {
     if item.media_type == "tv" {
