@@ -39,6 +39,10 @@ pub(crate) struct RarFileHead {
     pub header_key: Option<[u8; 32]>,
     /// RAR5 only: how this volume's part of the member is encrypted.
     pub crypt: Option<FileCrypt>,
+    /// The member's data continues from the previous volume.
+    pub split_before: bool,
+    /// The member's data continues in the next volume.
+    pub split_after: bool,
 }
 
 /// One encrypted data area: the derived key, the KDF inputs it came from and
@@ -62,11 +66,34 @@ impl std::fmt::Debug for FileCrypt {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum ParsedHead {
     Complete(RarFileHead),
     /// More bytes from the start of the volume are needed.
+    NeedMore,
+}
+
+/// The file blocks found at the start of a volume, in order.
+#[derive(Debug)]
+pub(crate) enum ParsedHeads {
+    /// At least one file block. A volume can open with small members (an
+    /// `.nfo`, a `.jpg`) before the member that spans volumes; the scan stops
+    /// after the first block that is split across volumes.
+    Complete(Vec<RarFileHead>),
+    /// More bytes from the start of the volume are needed.
     NeedMore(u64),
+}
+
+/// A block needs bytes the prefix lacks. Before any file block is found that
+/// is a request for more; once one is found, reading on is only worth it
+/// while the bytes are within `limit`.
+fn more(heads: Vec<RarFileHead>, needed: u64, limit: usize) -> ParsedHeads {
+    if heads.is_empty() || needed <= limit as u64 {
+        ParsedHeads::NeedMore(needed)
+    } else {
+        ParsedHeads::Complete(heads)
+    }
 }
 
 #[derive(Debug)]
@@ -101,36 +128,57 @@ fn crc16(bytes: &[u8]) -> u16 {
 }
 
 /// Parse the first file block of a volume's beginning.
+#[cfg(test)]
 pub(crate) fn parse_head(
     head: &[u8],
     format: RarFormat,
     password: &Password,
 ) -> Result<ParsedHead, OpenError> {
+    Ok(match parse_heads(head, format, password, 0)? {
+        ParsedHeads::Complete(heads) => match heads.into_iter().next() {
+            Some(head) => ParsedHead::Complete(head),
+            None => return Err(invalid("RAR volume has no file block")),
+        },
+        ParsedHeads::NeedMore(_) => ParsedHead::NeedMore,
+    })
+}
+
+/// Parse the file blocks at a volume's beginning. With `limit` 0 only the
+/// first is returned. Otherwise the scan goes on past a member that ends in
+/// this volume, while the next block lies within `limit` bytes of the
+/// volume's start, and stops after a member that is split across volumes.
+pub(crate) fn parse_heads(
+    head: &[u8],
+    format: RarFormat,
+    password: &Password,
+    limit: usize,
+) -> Result<ParsedHeads, OpenError> {
     match format {
-        RarFormat::Rar4 => parse4(head),
-        RarFormat::Rar5 => parse5(head, password),
+        RarFormat::Rar4 => parse4(head, limit),
+        RarFormat::Rar5 => parse5(head, password, limit),
     }
 }
 
-fn parse4(head: &[u8]) -> Result<ParsedHead, OpenError> {
+fn parse4(head: &[u8], limit: usize) -> Result<ParsedHeads, OpenError> {
     if head.len() < MARK4.len() {
-        return Ok(ParsedHead::NeedMore(MARK4.len() as u64));
+        return Ok(ParsedHeads::NeedMore(MARK4.len() as u64));
     }
     if !head.starts_with(MARK4) {
         return Err(invalid("RAR4 marker is missing"));
     }
     let mut pos = MARK4.len();
+    let mut heads: Vec<RarFileHead> = Vec::new();
     for _ in 0..MAX_BLOCKS {
         let Some(base) = head.get(pos..) else {
-            return Ok(ParsedHead::NeedMore(pos as u64 + 7));
+            return Ok(more(heads, (pos as u64).saturating_add(7), limit));
         };
         if base.len() < 7 {
-            return Ok(ParsedHead::NeedMore(pos as u64 + 7));
+            return Ok(more(heads, (pos as u64).saturating_add(7), limit));
         }
         let (Some(ty), Some(flags), Some(size)) =
             (base.get(2).copied(), le16(base, 3), le16(base, 5))
         else {
-            return Ok(ParsedHead::NeedMore(pos as u64 + 7));
+            return Ok(more(heads, (pos as u64).saturating_add(7), limit));
         };
         let size = usize::from(size);
         if size < 7 {
@@ -140,7 +188,7 @@ fn parse4(head: &[u8]) -> Result<ParsedHead, OpenError> {
             .checked_add(size)
             .ok_or_else(|| invalid("RAR4 header overflows"))?;
         let Some(header) = head.get(pos..header_end) else {
-            return Ok(ParsedHead::NeedMore(header_end as u64));
+            return Ok(more(heads, header_end as u64, limit));
         };
         if matches!(ty, 0x73 | 0x74 | 0x7a) {
             let covered = if ty == 0x73 && flags & 0x0002 != 0 {
@@ -214,7 +262,9 @@ fn parse4(head: &[u8]) -> Result<ParsedHead, OpenError> {
                     return Err(invalid(format!("RAR4 member {name:?} has no data")));
                 }
                 let member_size = Some(unpacked);
-                return Ok(ParsedHead::Complete(RarFileHead {
+                let split_before = flags & 0x0001 != 0;
+                let split_after = flags & 0x0002 != 0;
+                heads.push(RarFileHead {
                     format: RarFormat::Rar4,
                     name,
                     data_start: header_end as u64,
@@ -222,10 +272,22 @@ fn parse4(head: &[u8]) -> Result<ParsedHead, OpenError> {
                     member_size,
                     header_key: None,
                     crypt: None,
-                }));
+                    split_before,
+                    split_after,
+                });
+                if limit == 0 || split_before || split_after {
+                    return Ok(ParsedHeads::Complete(heads));
+                }
+                pos = usize::try_from(data_len)
+                    .ok()
+                    .and_then(|len| header_end.checked_add(len))
+                    .unwrap_or(usize::MAX);
             }
             0x7b => {
-                return Err(invalid("RAR4 volume ends before a file block"));
+                if heads.is_empty() {
+                    return Err(invalid("RAR4 volume ends before a file block"));
+                }
+                return Ok(ParsedHeads::Complete(heads));
             }
             _ => {
                 let mut add = 0u64;
@@ -241,13 +303,18 @@ fn parse4(head: &[u8]) -> Result<ParsedHead, OpenError> {
             }
         }
     }
-    Err(invalid("RAR4 has too many blocks before a file"))
+    if heads.is_empty() {
+        Err(invalid("RAR4 has too many blocks before a file"))
+    } else {
+        Ok(ParsedHeads::Complete(heads))
+    }
 }
 
 /// One RAR5 block's framing, with the absolute offset of its body.
 struct Block5<'a> {
     total: usize,
     ty: u64,
+    flags: u64,
     data: u64,
     inner: &'a [u8],
     /// Body bytes from the end of the fixed fields (after `inner`) to the end
@@ -337,14 +404,15 @@ fn parse_block5<'a>(bytes: &'a [u8], base: u64) -> Result<Option<Block5<'a>>, Pa
     Ok(Some(Block5 {
         total,
         ty,
+        flags,
         data,
         inner: file_body,
         end: inner_end - at,
     }))
 }
 
-fn parse5(head: &[u8], password: &Password) -> Result<ParsedHead, OpenError> {
-    parse5_inner(head, password).map_err(OpenError::from)
+fn parse5(head: &[u8], password: &Password, limit: usize) -> Result<ParsedHeads, OpenError> {
+    parse5_inner(head, password, limit).map_err(OpenError::from)
 }
 
 /// An encrypted header on disk: a 16-byte IV, then the CRC, size vint and
@@ -462,18 +530,19 @@ fn key_for(fields: &CryptFields, password: &Password) -> Result<Option<[u8; 32]>
     Ok(Some(keys.key))
 }
 
-fn parse5_inner(head: &[u8], password: &Password) -> Result<ParsedHead, ParseError> {
+fn parse5_inner(head: &[u8], password: &Password, limit: usize) -> Result<ParsedHeads, ParseError> {
     if head.len() < MARK5.len() {
-        return Ok(ParsedHead::NeedMore(MARK5.len() as u64));
+        return Ok(ParsedHeads::NeedMore(MARK5.len() as u64));
     }
     if !head.starts_with(MARK5) {
         return Err(ParseError::Invalid("RAR5 marker is missing".into()));
     }
     let mut header_key: Option<[u8; 32]> = None;
     let mut pos = MARK5.len();
+    let mut heads: Vec<RarFileHead> = Vec::new();
     for _ in 0..MAX_BLOCKS {
         let Some(base) = head.get(pos..) else {
-            return Ok(ParsedHead::NeedMore(pos as u64 + 5));
+            return Ok(more(heads, (pos as u64).saturating_add(5), limit));
         };
         let decrypted;
         let (block, on_disk) = match &header_key {
@@ -482,7 +551,7 @@ fn parse5_inner(head: &[u8], password: &Password) -> Result<ParsedHead, ParseErr
                     let total = block.total;
                     (block, total)
                 }
-                None => return Ok(ParsedHead::NeedMore(pos as u64 + 5)),
+                None => return Ok(more(heads, (pos as u64).saturating_add(5), limit)),
             },
             Some(key) => match decrypt_header5(base, key)? {
                 Ok((plain, on_disk)) => {
@@ -494,7 +563,13 @@ fn parse5_inner(head: &[u8], password: &Password) -> Result<ParsedHead, ParseErr
                     })?;
                     (block, on_disk)
                 }
-                Err(needed) => return Ok(ParsedHead::NeedMore((pos + needed) as u64)),
+                Err(needed) => {
+                    return Ok(more(
+                        heads,
+                        (pos as u64).saturating_add(needed as u64),
+                        limit,
+                    ));
+                }
             },
         };
         let next = pos
@@ -520,9 +595,12 @@ fn parse5_inner(head: &[u8], password: &Password) -> Result<ParsedHead, ParseErr
                 pos = next;
             }
             5 => {
-                return Err(ParseError::Invalid(
-                    "RAR5 volume ends before a file block".into(),
-                ));
+                if heads.is_empty() {
+                    return Err(ParseError::Invalid(
+                        "RAR5 volume ends before a file block".into(),
+                    ));
+                }
+                return Ok(ParsedHeads::Complete(heads));
             }
             2 => {
                 let mut at = 0usize;
@@ -611,7 +689,9 @@ fn parse5_inner(head: &[u8], password: &Password) -> Result<ParsedHead, ParseErr
                     )));
                 }
                 let member_size = (file_flags & 8 == 0).then_some(unpacked);
-                return Ok(ParsedHead::Complete(RarFileHead {
+                let split_before = block.flags & 0x08 != 0;
+                let split_after = block.flags & 0x10 != 0;
+                heads.push(RarFileHead {
                     format: RarFormat::Rar5,
                     name,
                     data_start: next as u64,
@@ -619,7 +699,16 @@ fn parse5_inner(head: &[u8], password: &Password) -> Result<ParsedHead, ParseErr
                     member_size,
                     header_key,
                     crypt,
-                }));
+                    split_before,
+                    split_after,
+                });
+                if limit == 0 || split_before || split_after {
+                    return Ok(ParsedHeads::Complete(heads));
+                }
+                pos = usize::try_from(block.data)
+                    .ok()
+                    .and_then(|data| next.checked_add(data))
+                    .unwrap_or(usize::MAX);
             }
             _ => {
                 let skip = usize::try_from(block.data)
@@ -630,9 +719,13 @@ fn parse5_inner(head: &[u8], password: &Password) -> Result<ParsedHead, ParseErr
             }
         }
     }
-    Err(ParseError::Invalid(
-        "RAR5 has too many blocks before a file".into(),
-    ))
+    if heads.is_empty() {
+        Err(ParseError::Invalid(
+            "RAR5 has too many blocks before a file".into(),
+        ))
+    } else {
+        Ok(ParsedHeads::Complete(heads))
+    }
 }
 
 /// Little-endian base-128 vint, rejecting a tenth byte above 1.

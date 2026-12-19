@@ -421,6 +421,53 @@ pub fn rar4_volumes(member_name: &str, data: &[u8], volumes: usize) -> Vec<Vec<u
     out
 }
 
+/// Put a small stored member (an `.nfo`, a `.jpg`) in front of the member in
+/// the first RAR5 volume, as release tools do. It lies wholly in that volume.
+pub fn rar5_add_leading_member(volumes: &mut [Vec<u8>], name: &str, data: &[u8]) {
+    let main = rar5_block(1, 0, None, &vint(0x0001));
+    let at = MARK5.len() + main.len();
+    let mut body = vint(0x02 | 0x04); // mtime and CRC present
+    body.extend_from_slice(&vint(data.len() as u64));
+    body.extend_from_slice(&vint(0x20));
+    body.extend_from_slice(&dos_time().to_le_bytes());
+    body.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+    body.extend_from_slice(&vint(0)); // stored
+    body.extend_from_slice(&vint(1));
+    body.extend_from_slice(&vint(name.len() as u64));
+    body.extend_from_slice(name.as_bytes());
+    let mut block = rar5_block(2, 0x02, Some(data.len() as u64), &body);
+    block.extend_from_slice(data);
+    let first = volumes.first_mut().expect("a volume");
+    assert!(first.starts_with(MARK5) && first.len() >= at);
+    first.splice(at..at, block);
+}
+
+/// As [`rar5_add_leading_member`], for a RAR4 set.
+pub fn rar4_add_leading_member(volumes: &mut [Vec<u8>], name: &str, data: &[u8]) {
+    let header_size = 32 + name.len();
+    let mut file = vec![0u8; header_size];
+    file[2] = 0x74;
+    file[3..5].copy_from_slice(&LONG_BLOCK.to_le_bytes());
+    file[5..7].copy_from_slice(&(header_size as u16).to_le_bytes());
+    file[7..11].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    file[11..15].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    file[15] = 3;
+    file[16..20].copy_from_slice(&crc32fast::hash(data).to_le_bytes());
+    file[20..24].copy_from_slice(&dos_time().to_le_bytes());
+    file[24] = 20;
+    file[25] = 0x30;
+    file[26..28].copy_from_slice(&(name.len() as u16).to_le_bytes());
+    file[28..32].copy_from_slice(&0x20u32.to_le_bytes());
+    file[32..].copy_from_slice(name.as_bytes());
+    let crc = (crc32fast::hash(&file[2..]) & 0xffff) as u16;
+    file[0..2].copy_from_slice(&crc.to_le_bytes());
+    file.extend_from_slice(data);
+    let at = MARK4.len() + 13;
+    let first = volumes.first_mut().expect("a volume");
+    assert!(first.starts_with(MARK4) && first.len() >= at);
+    first.splice(at..at, file);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
