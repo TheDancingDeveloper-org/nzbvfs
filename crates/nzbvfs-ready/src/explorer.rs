@@ -58,6 +58,26 @@ pub struct ExplorerItem {
     pub updated_at: String,
     #[serde(default)]
     pub nzb_url: String,
+    /// The identified release's real name (the posted `title` may be obfuscated).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// `movie` or `tv`, from the feed's identification.
+    #[serde(default)]
+    pub media_type: Option<String>,
+    #[serde(default)]
+    pub canonical_title: Option<String>,
+    #[serde(default)]
+    pub year: Option<i64>,
+    #[serde(default)]
+    pub season: Option<i64>,
+    #[serde(default)]
+    pub episode: Option<i64>,
+    #[serde(default)]
+    pub episodes: Vec<i64>,
+    #[serde(default)]
+    pub tvdb_id: Option<i64>,
+    #[serde(default)]
+    pub identity_grade: Option<String>,
 }
 
 /// One `GET /ready` response.
@@ -260,6 +280,7 @@ pub fn to_ready_item(item: &ExplorerItem) -> Result<ReadyItem, String> {
         release_id: id.clone(),
         nzb_sha256: id,
         tmdb_id: item.tmdb_id.unwrap_or(0),
+        tvdb_id: item.tvdb_id.filter(|n| *n > 0).unwrap_or(0),
         imdb_id: item
             .imdb_id
             .filter(|n| *n > 0)
@@ -269,25 +290,62 @@ pub fn to_ready_item(item: &ExplorerItem) -> Result<ReadyItem, String> {
         binding_rev: binding_rev(item),
         ..ReadyItem::default()
     };
-    match item.category / 1000 {
-        2 => {
-            let (title, year) = movie_name(&item.title);
-            ready.media_type = "movie".into();
-            ready.title = title;
-            ready.year = year;
-        }
-        5 => {
-            let (show, season, episode) = episode_name(&item.title)
-                .ok_or_else(|| format!("no SxxEyy in {:?}", item.title))?;
-            ready.media_type = "tv".into();
-            ready.title = show;
-            ready.season = season;
-            ready.episode = episode;
-        }
+    // The identified name, else the posted title.
+    let named = item
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty());
+    let source = named.unwrap_or(&item.title);
+    let canonical = item
+        .canonical_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let feed_type = match item
+        .media_type
+        .as_deref()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("movie") => Some("movie"),
+        Some("tv") => Some("tv"),
+        _ => None,
+    };
+    let kind = match (feed_type, item.category / 1000) {
+        (Some(kind), _) => kind,
+        (None, 2) => "movie",
+        (None, 5) => "tv",
         _ => return Err(format!("category {} is not movies or TV", item.category)),
+    };
+    if kind == "movie" {
+        let (parsed, parsed_year) = movie_name(source);
+        ready.media_type = "movie".into();
+        ready.title = canonical.map_or(parsed, str::to_string);
+        ready.year = item.year.filter(|y| *y > 0).unwrap_or(parsed_year);
+    } else {
+        let parsed = episode_name(source).or_else(|| episode_name(&item.title));
+        let feed_se = match (item.season, item.episode) {
+            (Some(s), Some(e)) if e > 0 => Some((s, e)),
+            (Some(s), None) => item.episodes.first().filter(|e| **e > 0).map(|e| (s, *e)),
+            _ => None,
+        };
+        let (show, season, episode) = match (parsed, feed_se, canonical) {
+            (Some((show, s, e)), feed, canonical) => {
+                let (s, e) = feed.unwrap_or((s, e));
+                (canonical.map_or(show, str::to_string), s, e)
+            }
+            (None, Some((s, e)), Some(title)) => (title.to_string(), s, e),
+            (None, Some((s, e)), None) => (words(source).join(" "), s, e),
+            (None, None, _) => return Err(format!("no SxxEyy in {source:?}")),
+        };
+        ready.media_type = "tv".into();
+        ready.title = show;
+        ready.season = season;
+        ready.episode = episode;
     }
     if ready.title.trim().is_empty() {
-        return Err(format!("no title in {:?}", item.title));
+        return Err(format!("no title in {source:?}"));
     }
     Ok(ready)
 }
@@ -303,6 +361,16 @@ fn binding_rev(item: &ExplorerItem) -> i64 {
         }
     };
     feed(item.title.as_bytes());
+    feed(item.name.as_deref().unwrap_or("").as_bytes());
+    feed(item.media_type.as_deref().unwrap_or("").as_bytes());
+    feed(item.canonical_title.as_deref().unwrap_or("").as_bytes());
+    feed(&item.year.unwrap_or(0).to_le_bytes());
+    feed(&item.season.unwrap_or(-1).to_le_bytes());
+    feed(&item.episode.unwrap_or(-1).to_le_bytes());
+    for episode in &item.episodes {
+        feed(&episode.to_le_bytes());
+    }
+    feed(&item.tvdb_id.unwrap_or(0).to_le_bytes());
     feed(&item.category.to_le_bytes());
     feed(&item.tmdb_id.unwrap_or(0).to_le_bytes());
     feed(&item.imdb_id.unwrap_or(0).to_le_bytes());
@@ -468,6 +536,109 @@ mod tests {
         b.tmdb_id = Some(1);
         assert_ne!(binding_rev(&a), binding_rev(&b));
         assert!(binding_rev(&a) >= 0);
+    }
+
+    const BOURNE: &str = "The.Bourne.Identity.2002.1080p.BluRay.x264-GRP";
+    const OBF: &str = "lLgfL8mxWj1q0i96nwW09c";
+
+    #[test]
+    fn an_obfuscated_movie_is_placed_by_the_feed_name() {
+        let mut it = item(OBF, 2040);
+        it.imdb_id = Some(258463);
+        it.name = Some(BOURNE.into());
+        it.media_type = Some("movie".into());
+        let ready = to_ready_item(&it).unwrap();
+        assert_eq!(
+            (ready.title.as_str(), ready.year),
+            ("The Bourne Identity", 2002)
+        );
+        assert_eq!(ready.imdb_id, "tt0258463");
+        assert!(crate::paths::slot_path(&ready, "mkv", false).is_ok());
+        // Canonical title and year win over the parsed name.
+        it.canonical_title = Some("The Bourne Identity".into());
+        it.year = Some(2002);
+        it.name = None;
+        let ready = to_ready_item(&it).unwrap();
+        assert_eq!(
+            (ready.title.as_str(), ready.year),
+            ("The Bourne Identity", 2002)
+        );
+        // An obfuscated title with nothing better still has no path.
+        let bare = to_ready_item(&item(OBF, 2040)).unwrap();
+        assert!(crate::paths::slot_path(&bare, "mkv", false).is_err());
+    }
+
+    #[test]
+    fn an_obfuscated_tv_item_uses_the_feed_season_and_episode() {
+        let mut it = item(OBF, 5040);
+        it.media_type = Some("tv".into());
+        it.canonical_title = Some("Some Show".into());
+        it.season = Some(1);
+        it.episode = Some(2);
+        let ready = to_ready_item(&it).unwrap();
+        assert_eq!(
+            (
+                ready.media_type.as_str(),
+                ready.title.as_str(),
+                ready.season,
+                ready.episode
+            ),
+            ("tv", "Some Show", 1, 2)
+        );
+        // Without feed ids it still parses the name.
+        let mut named = item(OBF, 5040);
+        named.name = Some("Other.Show.S03E04.720p".into());
+        let ready = to_ready_item(&named).unwrap();
+        assert_eq!(
+            (ready.title.as_str(), ready.season, ready.episode),
+            ("Other Show", 3, 4)
+        );
+        // Nothing to go on is still an error.
+        assert!(to_ready_item(&item(OBF, 5040)).is_err());
+    }
+
+    #[test]
+    fn a_7xxx_item_with_a_media_type_binds() {
+        let mut it = item(OBF, 7000);
+        assert!(to_ready_item(&it).is_err());
+        it.media_type = Some("movie".into());
+        it.name = Some(BOURNE.into());
+        let ready = to_ready_item(&it).unwrap();
+        assert_eq!(
+            (ready.media_type.as_str(), ready.title.as_str()),
+            ("movie", "The Bourne Identity")
+        );
+    }
+
+    #[test]
+    fn old_payloads_parse_and_re_identification_rebinds() {
+        let page: ExplorerPage =
+            serde_json::from_str(r#"{"items":[{"id":"x","title":"Heat.1995","category":2000}]}"#)
+                .unwrap();
+        let old = &page.items[0];
+        assert!(old.name.is_none() && old.episodes.is_empty());
+        let ready = to_ready_item(&ExplorerItem {
+            id: "a".repeat(64),
+            ..old.clone()
+        })
+        .unwrap();
+        assert_eq!((ready.title.as_str(), ready.year), ("Heat", 1995));
+        let a = item("Heat.1995", 2000);
+        let changes: Vec<fn(&mut ExplorerItem)> = vec![
+            |i| i.name = Some("Heat.1995.x".into()),
+            |i| i.media_type = Some("movie".into()),
+            |i| i.canonical_title = Some("Heat".into()),
+            |i| i.year = Some(1995),
+            |i| i.season = Some(1),
+            |i| i.episode = Some(1),
+            |i| i.episodes = vec![1],
+            |i| i.tvdb_id = Some(5),
+        ];
+        for change in changes {
+            let mut b = a.clone();
+            change(&mut b);
+            assert_ne!(binding_rev(&a), binding_rev(&b));
+        }
     }
 
     #[test]
