@@ -175,6 +175,7 @@ pub struct ReadySync<S: ByteSource> {
     api: Arc<dyn ReadyApi>,
     config: SyncConfig,
     pages: Mutex<PageCache>,
+    refresh: Option<Arc<crate::plex_refresh::RefreshQueue>>,
 }
 
 fn now_secs() -> i64 {
@@ -569,6 +570,7 @@ impl<S: ByteSource> ReadySync<S> {
             api,
             config,
             pages: Mutex::new(PageCache::new()),
+            refresh: None,
         };
         if let Err(error) = sync.prune_bad_names() {
             log::warn!("ready: pruning obfuscated rows failed: {error}");
@@ -579,6 +581,23 @@ impl<S: ByteSource> ReadySync<S> {
             log::warn!("ready: preparing one slot per title failed: {error}");
         }
         sync
+    }
+
+    /// Queue folders for a Plex refresh when they change (gh-168).
+    pub fn with_refresh(mut self, queue: Arc<crate::plex_refresh::RefreshQueue>) -> Self {
+        self.refresh = Some(queue);
+        self
+    }
+
+    /// Queue the folders of these slots' current paths (before they change).
+    fn refresh_slots(&self, slots: &[String]) {
+        if let Some(queue) = &self.refresh {
+            for slot in slots {
+                if let Ok(Some(row)) = self.catalog.ready_slot(slot) {
+                    queue.queue(&row.path);
+                }
+            }
+        }
     }
 
     /// Delete, in place, every bound slot whose title fails
@@ -984,12 +1003,17 @@ impl<S: ByteSource> ReadySync<S> {
                     item_json: retry.then(|| serde_json::to_string(item).unwrap_or_default()),
                 })?;
             }
-            Applied::Bound { path, opened } => log::info!(
-                "nzbvfs-ready: slot={} bound path={path:?} sha={} rev={} opened={opened}",
-                item.slot,
-                item.nzb_sha256,
-                item.binding_rev
-            ),
+            Applied::Bound { path, opened } => {
+                log::info!(
+                    "nzbvfs-ready: slot={} bound path={path:?} sha={} rev={} opened={opened}",
+                    item.slot,
+                    item.nzb_sha256,
+                    item.binding_rev
+                );
+                if let Some(queue) = &self.refresh {
+                    queue.queue(path);
+                }
+            }
             Applied::Unchanged => {}
         }
         Ok(())
@@ -1022,6 +1046,7 @@ impl<S: ByteSource> ReadySync<S> {
                 }
                 // Bound before titles were tracked: nothing stands by for it.
                 None => {
+                    self.refresh_slots(std::slice::from_ref(&slot));
                     if self.catalog.ready_unbind(&slot)? {
                         report.unbound += 1;
                     }
@@ -1174,6 +1199,7 @@ impl<S: ByteSource> ReadySync<S> {
                 return Ok(());
             }
             let pre = opened.remove(&item.slot);
+            self.refresh_slots(&bound);
             let applied = self.bind(item, pre, &bound).await?;
             self.record(item, &applied)?;
             report.count(&applied);
@@ -1197,6 +1223,7 @@ impl<S: ByteSource> ReadySync<S> {
             }
         }
         // No candidate opens: nothing is served for the title.
+        self.refresh_slots(&bound);
         for slot in &bound {
             if self.catalog.ready_unbind(slot)? {
                 report.unbound += 1;
