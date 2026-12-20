@@ -53,7 +53,7 @@ pub use explorer::HttpExplorerApi;
 pub use feedback::ReadFeedback;
 pub use sync::{
     Applied, OpenFailure, ReadySync, SyncConfig, SyncError, SyncReport, choose_member,
-    collapse_duplicate_titles, open_and_check, open_for_ready,
+    collapse_duplicate_titles, open_and_check, open_for_ready, retire_duplicate_folders,
 };
 
 /// Ready intake settings from the environment. `None` when
