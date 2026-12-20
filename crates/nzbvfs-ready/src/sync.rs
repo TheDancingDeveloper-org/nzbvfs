@@ -1162,8 +1162,8 @@ impl<S: ByteSource> ReadySync<S> {
 
         let mut plans = Vec::with_capacity(dirty.len());
         for key in dirty {
-            let gone = gone.remove(&key).unwrap_or_default();
-            plans.push(self.plan(key, gone)?);
+            let slots = gone.get(&key).cloned().unwrap_or_default();
+            plans.push(self.plan(key, slots)?);
         }
         // Each title's first choice opens concurrently; the elections then run
         // in title order, so which title gets a contested plain directory does
@@ -1181,10 +1181,47 @@ impl<S: ByteSource> ReadySync<S> {
             .filter_map(|(slot, pre)| async move { pre.map(|pre| (slot, pre)) })
             .collect()
             .await;
-        for plan in plans {
-            self.elect(plan, &mut opened, report).await?;
+        // An election can merge a title into another (an id-less show into
+        // the id key that holds its folder), moving candidates that a later
+        // plan of this pass still lists under the old key. Such a plan is not
+        // run on its stale view: its titles are planned again, under the
+        // keys they hold now, in a following round.
+        for _ in 0..4 {
+            let mut again: BTreeSet<TitleSlot> = BTreeSet::new();
+            for plan in plans {
+                let moved = self.moved_candidates(&plan)?;
+                if moved.is_empty() {
+                    self.elect(plan, &mut opened, report).await?;
+                } else {
+                    again.insert(plan.key);
+                    again.extend(moved);
+                }
+            }
+            if again.is_empty() {
+                break;
+            }
+            plans = Vec::with_capacity(again.len());
+            for key in again {
+                let slots = gone.get(&key).cloned().unwrap_or_default();
+                plans.push(self.plan(key, slots)?);
+            }
         }
         Ok(())
+    }
+
+    /// The keys that a plan's candidates are filed under now, when some are
+    /// no longer under the plan's own key.
+    fn moved_candidates(&self, plan: &TitlePlan) -> Result<Vec<TitleSlot>, SyncError> {
+        let mut moved = Vec::new();
+        for item in &plan.ranked {
+            if let Some(candidate) = self.catalog.ready_candidate(&item.slot)? {
+                let now = (candidate.title_key, candidate.episode);
+                if now != plan.key {
+                    moved.push(now);
+                }
+            }
+        }
+        Ok(moved)
     }
 
     /// A title's ranked candidates (final failures left out) and what is

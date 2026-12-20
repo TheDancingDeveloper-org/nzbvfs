@@ -202,8 +202,28 @@ pub fn title_slot_key(item: &ReadyItem, links: &IdLinks) -> String {
             };
             // A title-only key that was merged into an id key (GH-169) follows
             // it, so later releases with no ids join the folder.
-            match fallback_alias(&fallback).and_then(|alias| links.get(&(media.to_string(), alias)))
-            {
+            // The alias is followed through every later link, like an item's
+            // own ids, so a merge into tmdb that was later linked to tvdb
+            // lands on tvdb.
+            match fallback_alias(&fallback).and_then(|alias| {
+                let first = links.get(&(media.to_string(), alias))?.clone();
+                let mut chain = vec![first.clone()];
+                let mut id = first;
+                for _ in 0..4 {
+                    match links.get(&(media.to_string(), id.clone())) {
+                        Some(next) if *next != id => {
+                            id = next.clone();
+                            chain.push(id.clone());
+                        }
+                        _ => break,
+                    }
+                }
+                chain.into_iter().min_by(|a, b| {
+                    id_preference(media, a)
+                        .cmp(&id_preference(media, b))
+                        .then_with(|| a.cmp(b))
+                })
+            }) {
                 Some(canonical) => format!("{media}:{canonical}"),
                 None => fallback,
             }
