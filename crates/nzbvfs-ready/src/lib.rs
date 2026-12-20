@@ -22,6 +22,8 @@
 //!   (`NZB_EXPLORER_URL`, `NZB_EXPLORER_API_KEY`; WI-5693). Its slots are
 //!   releases, so the syncer keeps one slot per title: the best release
 //!   that opens is bound, the rest stand by (WI-5816).
+//! - [`plex_refresh`]: asks Plex to refresh just a changed folder, after a
+//!   delay (`NZBVFS_PLEX_URL`, ...; gh-168).
 //! - [`rank`]: how a title's releases are ranked (`NZBVFS_READY_RANK`).
 //! - [`config_from_env`]: `NZBVFS_READY_URL`, `NZBVFS_READY_TOKEN_FILE`, ...
 //! - [`budget`]: the connection-budget client (WI-5520, ED-11): demand to
@@ -35,6 +37,7 @@ pub mod explorer;
 pub mod facts;
 mod feedback;
 pub mod paths;
+pub mod plex_refresh;
 pub mod rank;
 mod sync;
 
@@ -51,6 +54,7 @@ pub use budget::{BudgetClient, BudgetEnv, HttpBudgetApi, budget_from_env};
 pub use client::HttpReadyApi;
 pub use explorer::HttpExplorerApi;
 pub use feedback::ReadFeedback;
+pub use plex_refresh::{PlexConfig, RefreshQueue};
 pub use sync::{
     Applied, OpenFailure, ReadySync, SyncConfig, SyncError, SyncReport, choose_member,
     collapse_duplicate_titles, open_and_check, open_for_ready, retire_duplicate_folders,
@@ -82,6 +86,8 @@ pub struct ReadyEnv {
     pub interval: Duration,
     pub timeout: Duration,
     pub sync: SyncConfig,
+    /// Plex folder refresh; `None` (off) unless `NZBVFS_PLEX_URL` is set.
+    pub plex: Option<PlexConfig>,
 }
 
 /// The catalogue behind the ready tree.
@@ -256,5 +262,6 @@ fn settings(
             one_slot_per_title: source == ReadySource::NzbExplorer,
             rank: rank::RankConfig::from_env().map_err(invalid)?,
         },
+        plex: PlexConfig::from_env()?,
     })
 }
