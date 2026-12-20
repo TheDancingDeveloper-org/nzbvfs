@@ -317,7 +317,7 @@ async fn a_show_keyed_by_an_older_syncer_stays_in_one_folder_through_the_replay(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_show_split_into_a_disambiguated_folder_moves_home() {
+async fn a_show_split_into_a_disambiguated_folder_keeps_its_folders() {
     let nntp = Nntp::start().await;
     let vault = Vault::new();
     let tmp = tempfile::tempdir().unwrap();
@@ -339,5 +339,184 @@ async fn a_show_split_into_a_disambiguated_folder_moves_home() {
     let sync = ReadySync::new(catalog.clone(), nntp.engine(), api, config());
     let report = sync.sync_once().await.unwrap();
     assert_eq!(report.failed, 0, "{report:?}");
-    assert_eq!(tree(&catalog), shas);
+    // Published folders are never renamed (GH-169): the split stays as it was
+    // and no further folder appears.
+    let mut want = shas.clone();
+    for (path, _) in &mut want {
+        if *path == episode_path("Game of Thrones", 3) {
+            *path = split.path.clone();
+        }
+    }
+    want.sort();
+    assert_eq!(tree(&catalog), want);
+}
+
+fn dirs(catalog: &Catalog) -> Vec<String> {
+    let mut dirs: Vec<String> = tree(catalog)
+        .into_iter()
+        .map(|(path, _)| path.rsplit_once('/').unwrap().0.to_string())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+fn mtime(catalog: &Catalog, path: &str) -> i64 {
+    catalog.ready_stat(path).unwrap().unwrap().mtime
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebind_of_the_same_content_keeps_the_mtime_and_new_content_changes_it_once() {
+    let f = Fixture::new().await;
+    let nordic = f.post(NORDIC, 1);
+    let don = f.post(DON, 3);
+    f.vault.bind(release("n1", NORDIC, &nordic, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+    let first = mtime(&f.catalog, PLAIN);
+    assert_eq!(first, 1_700_000_000);
+
+    // The feed re-binds the same release later (new revision, new
+    // slot_since), and a refresh with no since at all: same time.
+    let mut again = release("n1", NORDIC, &nordic, 49040, "");
+    again.slot_since = 1_800_000_000;
+    f.vault.bind(again);
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(mtime(&f.catalog, PLAIN), first);
+    let mut unset = release("n1", NORDIC, &nordic, 49040, "");
+    unset.slot_since = 0;
+    f.vault.bind(unset);
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(mtime(&f.catalog, PLAIN), first);
+
+    // A better release replaces the file: the time moves, once.
+    let mut better = release("d1", DON, &don, 49040, "");
+    better.slot_since = 1_800_000_500;
+    f.vault.bind(better);
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(tree(&f.catalog), [(PLAIN.to_string(), don.clone())]);
+    let second = mtime(&f.catalog, PLAIN);
+    assert_eq!(second, 1_800_000_500);
+    let mut later = release("d1", DON, &don, 49040, "");
+    later.slot_since = 1_900_000_000;
+    f.vault.bind(later);
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(mtime(&f.catalog, PLAIN), second);
+    // The folder's own time follows its file.
+    assert_eq!(
+        mtime(&f.catalog, "/Movies/The Bourne Legacy (2012)"),
+        second
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_published_folder_keeps_its_name_when_the_feed_renames_the_title() {
+    let f = Fixture::new().await;
+    let don = f.post(DON, 3);
+    let uhd = f.post(UHD, 4);
+    f.vault.bind(release("d1", DON, &don, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(dirs(&f.catalog), ["/Movies/The Bourne Legacy (2012)"]);
+
+    // The same title is now spelled differently, and a better release comes
+    // under that name: it replaces the file inside the existing folder.
+    let mut renamed = release("u1", UHD, &uhd, 49040, "");
+    renamed.title = "Bourne Legacy, The".into();
+    renamed.year = 2013;
+    f.vault.bind(renamed);
+    let report = f.sync.sync_once().await.unwrap();
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert_eq!(tree(&f.catalog), [(PLAIN.to_string(), uhd)]);
+    assert_eq!(dirs(&f.catalog), ["/Movies/The Bourne Legacy (2012)"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_with_no_id_does_not_add_a_duplicate_folder() {
+    let f = Fixture::new().await;
+    let don = f.post(DON, 3);
+    let nordic = f.post(NORDIC, 1);
+    f.vault.bind(release("d1", DON, &don, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+
+    // The same film and year, with no external id at all.
+    f.vault.bind(release("n1", NORDIC, &nordic, 0, ""));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(tree(&f.catalog), [(PLAIN.to_string(), don)]);
+    assert_eq!(dirs(&f.catalog), ["/Movies/The Bourne Legacy (2012)"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_id_less_folder_is_adopted_by_the_same_film_once_it_has_an_id() {
+    let f = Fixture::new().await;
+    let nordic = f.post(NORDIC, 1);
+    let don = f.post(DON, 3);
+    f.vault.bind(release("n1", NORDIC, &nordic, 0, ""));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(dirs(&f.catalog), ["/Movies/The Bourne Legacy (2012)"]);
+
+    f.vault.bind(release("d1", DON, &don, 49040, ""));
+    let report = f.sync.sync_once().await.unwrap();
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert_eq!(tree(&f.catalog), [(PLAIN.to_string(), don)]);
+    assert_eq!(dirs(&f.catalog), ["/Movies/The Bourne Legacy (2012)"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_movie_with_no_year_waits_for_one() {
+    let f = Fixture::new().await;
+    let don = f.post(DON, 3);
+    let nordic = f.post(NORDIC, 1);
+    let mut yearless = release("d1", DON, &don, 49040, "");
+    yearless.year = 0;
+    f.vault.bind(yearless.clone());
+    f.sync.sync_once().await.unwrap();
+    assert!(tree(&f.catalog).is_empty(), "{:?}", tree(&f.catalog));
+
+    // A second release of the title knows the year: both can be published,
+    // as `Title (YYYY)`.
+    f.vault.bind(release("n1", NORDIC, &nordic, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(dirs(&f.catalog), ["/Movies/The Bourne Legacy (2012)"]);
+    assert_eq!(tree(&f.catalog).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_duplicate_folders_are_retired_once_and_the_rest_left_alone() {
+    let f = Fixture::new().await;
+    let don = f.post(DON, 3);
+    let nordic = f.post(NORDIC, 1);
+    f.vault.bind(release("d1", DON, &don, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+
+    // What an older syncer left: the same film again, as an id-less release
+    // in `[movie title ...]`, and a yearless folder of another title.
+    let mut dup = f.catalog.ready_slot("d1").unwrap().unwrap();
+    dup.slot = "n1".into();
+    dup.path = "/Movies/The Bourne Legacy (2012) [movie title the bourne legacy 2012]/\
+         The Bourne Legacy (2012) [movie title the bourne legacy 2012].mkv"
+        .into();
+    dup.title_key = "movie:title:the bourne legacy:2012".into();
+    dup.nzb_sha256 = don.clone();
+    f.catalog.ready_bind(&dup, None).unwrap();
+    let mut odd = f.catalog.ready_slot("d1").unwrap().unwrap();
+    odd.slot = "o1".into();
+    odd.path = "/Movies/Some Film 1080p/Some Film 1080p.mkv".into();
+    odd.title_key = "movie:title:some film 1080p:0".into();
+    f.catalog.ready_bind(&odd, None).unwrap();
+    let _ = nordic;
+
+    assert_eq!(
+        nzbvfs_ready::retire_duplicate_folders(&f.catalog).unwrap(),
+        1
+    );
+    assert_eq!(
+        dirs(&f.catalog),
+        [
+            "/Movies/Some Film 1080p",
+            "/Movies/The Bourne Legacy (2012)"
+        ]
+    );
+    assert_eq!(
+        nzbvfs_ready::retire_duplicate_folders(&f.catalog).unwrap(),
+        0
+    );
 }
