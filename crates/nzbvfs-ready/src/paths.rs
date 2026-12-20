@@ -190,13 +190,32 @@ pub fn title_slot_key(item: &ReadyItem, links: &IdLinks) -> String {
     let media = media_of(item);
     match canonical_id(item, links) {
         Some(id) => format!("{media}:{id}"),
-        None if media == "tv" => format!("tv:title:{}", normalised_title(&item.title)),
-        None => format!(
-            "movie:title:{}:{}",
-            normalised_title(&item.title),
-            item.year.max(0)
-        ),
+        None => {
+            let fallback = if media == "tv" {
+                format!("tv:title:{}", normalised_title(&item.title))
+            } else {
+                format!(
+                    "movie:title:{}:{}",
+                    normalised_title(&item.title),
+                    item.year.max(0)
+                )
+            };
+            // A title-only key that was merged into an id key (GH-169) follows
+            // it, so later releases with no ids join the folder.
+            match fallback_alias(&fallback).and_then(|alias| links.get(&(media.to_string(), alias)))
+            {
+                Some(canonical) => format!("{media}:{canonical}"),
+                None => fallback,
+            }
+        }
     }
+}
+
+/// The link alias of a title-only key (`tv:title:x` is `title:x`).
+pub fn fallback_alias(key: &str) -> Option<String> {
+    is_fallback_key(key)
+        .then(|| key.split_once(':').map(|(_, rest)| rest.to_string()))
+        .flatten()
 }
 
 /// Whether `key` is another key for `item`'s title: one of its own ids

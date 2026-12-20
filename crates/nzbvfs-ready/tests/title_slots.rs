@@ -599,3 +599,73 @@ async fn only_the_tags_an_older_syncer_added_make_a_movie_folder_a_duplicate() {
     );
     assert!(f.catalog.ready_slot("x1").unwrap().is_some());
 }
+
+async fn merged_show(f: &Fixture) -> Vec<(String, String)> {
+    let mut want = Vec::new();
+    for ep in 1..=3 {
+        let sha = post_episode(&f.nntp, &f.vault, ep);
+        f.vault
+            .bind(plain_episode(&format!("e{ep}"), ep, &sha, false));
+        want.push((episode_path("Game of Thrones", ep), sha));
+    }
+    f.sync.sync_once().await.unwrap();
+    let sha = post_episode(&f.nntp, &f.vault, 4);
+    f.vault.bind(plain_episode("e4", 4, &sha, true));
+    f.sync.sync_once().await.unwrap();
+    want.push((episode_path("Game of Thrones", 4), sha));
+    assert_eq!(tree(&f.catalog), want);
+    want
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_episode_without_ids_joins_the_show_after_it_was_merged_into_its_id() {
+    let f = Fixture::new().await;
+    let mut want = merged_show(&f).await;
+    let sha = post_episode(&f.nntp, &f.vault, 5);
+    f.vault.bind(plain_episode("e5", 5, &sha, false));
+    let report = f.sync.sync_once().await.unwrap();
+    assert_eq!(report.failed, 0, "{report:?}");
+    want.push((episode_path("Game of Thrones", 5), sha));
+    assert_eq!(tree(&f.catalog), want);
+    assert_eq!(dirs(&f.catalog), ["/TV/Game of Thrones/Season 01"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upgrade_without_ids_replaces_its_episode_in_the_same_folder() {
+    let f = Fixture::new().await;
+    let mut want = merged_show(&f).await;
+    let sha = post_episode(&f.nntp, &f.vault, 21);
+    let mut better = plain_episode("e1b", 1, &sha, false);
+    better.release_name = "Game.of.Thrones.S01E01.2160p.UHD.BluRay.REMUX-GRP".into();
+    f.vault.bind(better);
+    f.sync.sync_once().await.unwrap();
+    want[0].1 = sha;
+    assert_eq!(tree(&f.catalog), want);
+    assert_eq!(dirs(&f.catalog), ["/TV/Game of Thrones/Season 01"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yearless_movie_without_ids_is_held_back_even_when_its_name_is_taken() {
+    let f = Fixture::new().await;
+    let don = f.post(DON, 3);
+    let nordic = f.post(NORDIC, 1);
+    f.vault.bind(release("d1", DON, &don, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+    // A yearless folder an older syncer published, held by an id-keyed title.
+    let mut old = f.catalog.ready_slot("d1").unwrap().unwrap();
+    old.slot = "o1".into();
+    old.title_key = "movie:tmdb:1".into();
+    old.path = "/Movies/Heat/Heat.mkv".into();
+    f.catalog.ready_bind(&old, None).unwrap();
+
+    let mut yearless = release("n1", NORDIC, &nordic, 0, "");
+    yearless.title = "Heat".into();
+    yearless.year = 0;
+    f.vault.bind(yearless);
+    f.sync.sync_once().await.unwrap();
+    assert!(f.catalog.ready_slot("n1").unwrap().is_none());
+    assert_eq!(
+        dirs(&f.catalog),
+        ["/Movies/Heat", "/Movies/The Bourne Legacy (2012)"]
+    );
+}
