@@ -185,6 +185,28 @@ Metrics (on `/metrics`): `nzbvfs_audit_members{state}`,
 `nzbvfs_audit_checks_total{outcome="present|missing|unknown"}`,
 `nzbvfs_audit_tripped` and `nzbvfs_audit_paused`.
 
+## Plex folder refresh
+
+Off by default. Set `NZBVFS_PLEX_URL` and nzbvfs-ready asks Plex to refresh
+only the folder it published, renamed or removed (`/Movies/<title>` or
+`/TV/<show>`), instead of waiting for a full library scan. A folder is queued
+when it changes, sent once after the delay and a quiet debounce window however
+often it was queued, as `GET {url}/library/sections/{id}/refresh?path=...` with
+the token in the `X-Plex-Token` header (never in the URL or the logs). A failed
+refresh is retried a few times, then dropped with a warning naming the path.
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `NZBVFS_PLEX_URL` | Plex base URL, e.g. `http://plex:32400`. Unset: off. | off |
+| `NZBVFS_PLEX_TOKEN` or `NZBVFS_PLEX_TOKEN_FILE` | The Plex token, or a file holding it (required with the URL). | none |
+| `NZBVFS_PLEX_SECTIONS` | Top-level folder to section id, `Movies=13,TV=14`. Unlisted folders are not refreshed. | none (required) |
+| `NZBVFS_PLEX_PATH_PREFIX` | Where Plex sees the ready tree. | `/mnt/nzbvfs-ready/ready` |
+| `NZBVFS_PLEX_DELAY_SECS` | Wait after a folder is first queued. Keep it above rclone's `--dir-cache-time` (15 min) so Plex sees the folder. | `960` |
+| `NZBVFS_PLEX_DEBOUNCE_SECS` | A folder is sent only after this long without being queued again. | `30` |
+| `NZBVFS_PLEX_RETRY_SECS` | Wait before retrying a failed refresh. | `60` |
+| `NZBVFS_PLEX_MAX_ATTEMPTS` | Attempts per folder, the first included. | `3` |
+| `NZBVFS_PLEX_TIMEOUT_SECS` | Per-request timeout. | `30` |
+
 ## Password-protected releases
 
 nzbvfs serves stored RAR5 releases protected with `rar -p` (member data
