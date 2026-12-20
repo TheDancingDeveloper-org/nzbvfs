@@ -50,6 +50,10 @@ use tokio::net::TcpListener;
 ///   included, may take before the response is aborted; default 30.
 /// - `NZBVFS_HTTP_WRITE_TIMEOUT_SECS` — most one socket write may take;
 ///   default 60.
+/// - `NZBVFS_HTTP_HEAD_GRACE_MS` — how long the first body read may take
+///   before the status line and headers go out without it (a slow cold
+///   segment then no longer delays the headers); default 1000, 0 sends the
+///   head at once.
 pub fn config_from_env() -> io::Result<HttpConfig> {
     let mut config = HttpConfig {
         token: env::var("NZBVFS_HTTP_TOKEN").ok().filter(|t| !t.is_empty()),
@@ -67,6 +71,9 @@ pub fn config_from_env() -> io::Result<HttpConfig> {
     }
     if let Some(secs) = env_number("NZBVFS_HTTP_WRITE_TIMEOUT_SECS")? {
         config.write_timeout = Duration::from_secs(secs.max(1));
+    }
+    if let Some(ms) = env_number("NZBVFS_HTTP_HEAD_GRACE_MS")? {
+        config.head_grace = Duration::from_millis(ms);
     }
     Ok(config)
 }
