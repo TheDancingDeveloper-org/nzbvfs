@@ -364,10 +364,28 @@ pub fn title_of_slot_path(path: &str) -> &str {
     dir[..strip(dir, '(', ')')].trim_end()
 }
 
+/// Whether a [`title_slot_key`] is the title-and-year fallback, which an item
+/// with no external id gets.
+pub fn is_fallback_key(key: &str) -> bool {
+    key.starts_with("movie:title:") || key.starts_with("tv:title:")
+}
+
 /// The slot's path, or why it has none. `disambiguate` appends ` [<id>]` to
 /// the title's directory (and a movie's file name) when another title
 /// already owns the plain name.
 pub fn slot_path(item: &ReadyItem, ext: &str, disambiguate: bool) -> Result<SlotPath, String> {
+    slot_path_in(item, ext, disambiguate, None)
+}
+
+/// [`slot_path`] inside `dir`, the top directory name (not path) the title is
+/// already published under (GH-169): a published folder never changes, so the
+/// names inside it follow the folder, not the title as the feed spells it now.
+pub fn slot_path_in(
+    item: &ReadyItem,
+    ext: &str,
+    disambiguate: bool,
+    dir: Option<&str>,
+) -> Result<SlotPath, String> {
     if item.title.trim().is_empty() {
         return Err("item has no title".into());
     }
@@ -384,11 +402,16 @@ pub fn slot_path(item: &ReadyItem, ext: &str, disambiguate: bool) -> Result<Slot
     };
     match item.media_type.as_str() {
         "movie" => {
-            let mut name = safe(&item.title);
-            if item.year > 0 {
-                name.push_str(&format!(" ({})", item.year));
-            }
-            let name = suffix(name);
+            let name = match dir {
+                Some(dir) => dir.to_string(),
+                None => {
+                    let mut name = safe(&item.title);
+                    if item.year > 0 {
+                        name.push_str(&format!(" ({})", item.year));
+                    }
+                    suffix(name)
+                }
+            };
             let top_dir = format!("/Movies/{name}");
             Ok(SlotPath {
                 path: format!("{top_dir}/{name}.{ext}"),
@@ -403,7 +426,10 @@ pub fn slot_path(item: &ReadyItem, ext: &str, disambiguate: bool) -> Result<Slot
                     item.season, item.episode
                 ));
             }
-            let show = suffix(safe(&item.title));
+            let show = match dir {
+                Some(dir) => dir.to_string(),
+                None => suffix(safe(&item.title)),
+            };
             let top_dir = format!("/TV/{show}");
             Ok(SlotPath {
                 path: format!(

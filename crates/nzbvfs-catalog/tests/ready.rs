@@ -212,3 +212,33 @@ fn failures_and_the_sequence_persist_across_a_reopen() {
     catalog.clear_ready_seq().unwrap();
     assert_eq!(catalog.ready_seq().unwrap(), None);
 }
+
+#[test]
+fn a_path_keeps_its_mtime_until_its_content_changes() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let first = binding("m1", HEAT, SHA_A, 1234, 1);
+    bind_new(&catalog, &first);
+    let stamp = catalog.ready_stat(HEAT).unwrap().unwrap().mtime;
+    assert_eq!(stamp, first.mtime);
+
+    // Same content, new revision and time: untouched. A new slot on the same
+    // path (a failover to another release of the same NZB) too.
+    let again = binding("m1", HEAT, SHA_A, 1234, 9);
+    catalog.ready_bind(&again, None).unwrap();
+    assert_eq!(catalog.ready_stat(HEAT).unwrap().unwrap().mtime, stamp);
+    catalog.ready_unbind("m1").unwrap();
+    catalog
+        .ready_bind(&binding("m2", HEAT, SHA_A, 1234, 12), None)
+        .unwrap();
+    assert_eq!(catalog.ready_stat(HEAT).unwrap().unwrap().mtime, stamp);
+
+    // Other content: changes once, and always forward.
+    let other = binding("m2", HEAT, SHA_B, 99, 2);
+    bind_new(&catalog, &other);
+    let changed = catalog.ready_stat(HEAT).unwrap().unwrap().mtime;
+    assert!(changed > stamp);
+    catalog
+        .ready_bind(&binding("m2", HEAT, SHA_B, 99, 40), None)
+        .unwrap();
+    assert_eq!(catalog.ready_stat(HEAT).unwrap().unwrap().mtime, changed);
+}
