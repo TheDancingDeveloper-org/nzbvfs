@@ -21,7 +21,7 @@ jobs:
   mirror:
     name: mirror
     if: github.repository == 'TheDancingDeveloper-org/nzbvfs' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
-    runs-on: [self-hosted]
+    runs-on: ci-small
     timeout-minutes: 10
     steps:
       - name: Check out full history and tags
