@@ -48,6 +48,11 @@ pub struct HttpConfig {
     pub read_timeout: Duration,
     /// The most one socket write may take before the connection is dropped.
     pub write_timeout: Duration,
+    /// How long a body read may take before the status line and headers are
+    /// sent without waiting for it. Within it a failing read is still a clean
+    /// 502/503; past it the head goes out and a failure aborts the connection.
+    /// Zero sends the head at once.
+    pub head_grace: Duration,
 }
 
 impl Default for HttpConfig {
@@ -59,6 +64,7 @@ impl Default for HttpConfig {
             idle_timeout: Duration::from_secs(60),
             read_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(60),
+            head_grace: Duration::from_secs(1),
         }
     }
 }
@@ -645,24 +651,51 @@ async fn get<W: AsyncWrite + Unpin>(
         return Ok(keep_alive);
     };
     let chunk = config.chunk_bytes.max(4096);
-    // Read the first chunk before the status line: a read that fails up front
-    // can still be a clean 502/503 instead of a cut-off 200.
-    // A repair still running is a 503 with Retry-After here, not a wait: the
-    // client retries, and nothing has been promised yet.
-    let first = read_chunk(
+    // Give the first chunk a short grace: a read that fails fast can still be
+    // a clean 502/503. A cold first segment can take far longer than a client
+    // waits for headers, so once the grace passes the head goes out anyway and
+    // the body follows as segments arrive; a later failure aborts the
+    // connection (the status can no longer change).
+    let mut first_read = Box::pin(read_chunk(
         &*reader,
         start,
         len.min(chunk as u64),
         config.read_timeout,
         false,
-    )
-    .await?;
-    with_write_timeout(
-        config,
-        write_head(w, status, &headers, Some(len), keep_alive),
-    )
-    .await?;
-    match stream_body(w, &*reader, first, start, len, chunk, config).await {
+    ));
+    let first = match tokio::time::timeout(config.head_grace, &mut first_read).await {
+        Ok(result) => {
+            let first = result?;
+            with_write_timeout(
+                config,
+                write_head(w, status, &headers, Some(len), keep_alive),
+            )
+            .await?;
+            Ok(first)
+        }
+        Err(_) => {
+            with_write_timeout(
+                config,
+                write_head(w, status, &headers, Some(len), keep_alive),
+            )
+            .await?;
+            // Flush so the client sees the head before any body byte exists.
+            with_write_timeout(config, w.flush()).await?;
+            first_read.await
+        }
+    };
+    let outcome = match first {
+        Ok(first) => stream_body(w, &*reader, first, start, len, chunk, config).await,
+        Err(error) => Err(Abort {
+            class: if error.retryable {
+                "retryable"
+            } else {
+                "unrecoverable"
+            },
+            reason: error.message,
+        }),
+    };
+    match outcome {
         Ok(()) => Ok(keep_alive),
         Err(abort) => {
             // Once the head is out the status cannot change. Closing the
