@@ -38,8 +38,8 @@ use crate::api::{
 };
 use crate::paths::SlotPath;
 use crate::paths::{
-    IdLinks, episode_tag, is_fallback_key, is_obfuscated_or_bad_name, links_of, names_title,
-    ready_ext, slot_path, slot_path_in, title_of_slot_path, title_slot_key,
+    IdLinks, episode_tag, fallback_alias, is_fallback_key, is_obfuscated_or_bad_name, links_of,
+    names_title, ready_ext, slot_path, slot_path_in, title_of_slot_path, title_slot_key,
 };
 use crate::rank::RankConfig;
 
@@ -339,6 +339,12 @@ fn title_path(
         let dir = top.rsplit('/').next().unwrap_or_default();
         return Ok(slot_path_in(item, ext, false, Some(dir)));
     }
+    if item.media_type == "movie" && item.year <= 0 {
+        return Ok(Err(format!(
+            "movie {:?} has no year; held back until one is known",
+            item.title
+        )));
+    }
     match catalog.ready_dir_owner_except(&plain.top_dir, &key, replace)? {
         None => {}
         Some(owner) if names_title(item, &owner) => {
@@ -357,6 +363,13 @@ fn title_path(
                 if same {
                     replace.push(binding.slot);
                 }
+            }
+            // Later releases with no ids, which are keyed by the title alone,
+            // now resolve to this title.
+            if let (Some(alias), Some((media, canonical))) =
+                (fallback_alias(&owner), key.split_once(':'))
+            {
+                catalog.ready_link_id(media, &alias, canonical)?;
             }
             catalog.ready_rekey_candidates(&owner, &key)?;
             let moved = catalog.ready_rekey_bindings(&owner, &key)?;
@@ -379,12 +392,6 @@ fn title_path(
             )));
         }
         Some(_) => return Ok(slot_path(item, ext, true)),
-    }
-    if item.media_type == "movie" && item.year <= 0 {
-        return Ok(Err(format!(
-            "movie {:?} has no year; held back until one is known",
-            item.title
-        )));
     }
     Ok(Ok(plain))
 }
