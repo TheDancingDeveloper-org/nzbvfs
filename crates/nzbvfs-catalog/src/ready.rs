@@ -275,6 +275,7 @@ impl Catalog {
             tx.execute("DELETE FROM ready_slots WHERE slot = ?1", [slot])?;
         }
         check_ready_destination(&tx, &path, &binding.slot)?;
+        let mtime = stable_mtime(&tx, &path, binding, size)?;
         let written = tx.execute(
             "INSERT INTO ready_slots
                  (slot, path, title_key, release_id, nzb_sha256, member_index, size, mtime, binding_rev)
@@ -292,7 +293,7 @@ impl Catalog {
                 binding.nzb_sha256,
                 i64::from(binding.member_index),
                 size,
-                binding.mtime,
+                mtime,
                 binding.binding_rev,
             ],
         );
@@ -365,19 +366,70 @@ impl Catalog {
         title_key: &str,
         except: &[String],
     ) -> Result<bool> {
+        Ok(self
+            .ready_dir_owner_except(dir, title_key, except)?
+            .is_some())
+    }
+
+    /// The title key of a slot of another title that owns `dir`, if any
+    /// ([`Catalog::ready_dir_owned_by_other_except`] says whether).
+    pub fn ready_dir_owner_except(
+        &self,
+        dir: &str,
+        title_key: &str,
+        except: &[String],
+    ) -> Result<Option<String>> {
         let dir = normalize(dir)?.to_lowercase();
         let connection = self.lock()?;
-        let mut statement = connection.prepare("SELECT slot, path, title_key FROM ready_slots")?;
+        let mut statement =
+            connection.prepare("SELECT slot, path, title_key FROM ready_slots ORDER BY slot")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let slot: String = row.get(0)?;
             let path: String = row.get(1)?;
             let owner: String = row.get(2)?;
             if owner != title_key && !except.contains(&slot) && within(&path.to_lowercase(), &dir) {
-                return Ok(true);
+                return Ok(Some(owner));
             }
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// The top directory (`/Movies/<dir>` or `/TV/<show>`) a title is already
+    /// published in, if it is (GH-169): the (shortest) directory of the
+    /// `prefer` slots bound for it, else the one holding most of its bindings (the
+    /// shortest name on a tie), so a title keeps its folder.
+    pub fn ready_title_dir(&self, title_key: &str, prefer: &[String]) -> Result<Option<String>> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT slot, path FROM ready_slots WHERE title_key = ?1 ORDER BY slot")?;
+        let rows = statement.query_map([title_key], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut preferred: Vec<String> = Vec::new();
+        for row in rows {
+            let (slot, path) = row?;
+            let mut parts = path.trim_start_matches('/').splitn(3, '/');
+            let (Some(root), Some(dir), Some(_)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let top = format!("/{root}/{dir}");
+            if prefer.contains(&slot) {
+                preferred.push(top.clone());
+            }
+            *counts.entry(top).or_default() += 1;
+        }
+        let shortest = preferred
+            .into_iter()
+            .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        Ok(shortest.or_else(|| {
+            counts
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.len().cmp(&a.0.len())))
+                .map(|(dir, _)| dir)
+        }))
     }
 
     /// Remember that a binding could not be published.
@@ -686,6 +738,45 @@ impl Catalog {
         })
         .transpose()
     }
+}
+
+/// The Last-Modified a bind publishes (GH-167). The time stored for the path
+/// stays while the content (NZB, member and size) is the one it was stored
+/// for, whichever slot or binding revision serves it. New content takes the
+/// binding's time, and always a later one than the path had, so a changed
+/// file changes once and Plex sees it. The result is stored for the next bind.
+fn stable_mtime(
+    connection: &Connection,
+    path: &str,
+    binding: &ReadyBinding,
+    size: i64,
+) -> Result<i64> {
+    let member = i64::from(binding.member_index);
+    let known: Option<(String, i64, i64, i64)> = connection
+        .query_row(
+            "SELECT nzb_sha256, member_index, size, mtime FROM ready_path_times WHERE path = ?1",
+            [path],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let mtime = match known {
+        Some((sha, index, old_size, mtime))
+            if sha == binding.nzb_sha256 && index == member && old_size == size =>
+        {
+            return Ok(mtime);
+        }
+        Some((_, _, _, old)) => binding.mtime.max(old + 1),
+        None => binding.mtime,
+    };
+    connection.execute(
+        "INSERT INTO ready_path_times (path, nzb_sha256, member_index, size, mtime)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(path) DO UPDATE SET nzb_sha256 = excluded.nzb_sha256,
+             member_index = excluded.member_index, size = excluded.size,
+             mtime = excluded.mtime",
+        params![path, binding.nzb_sha256, member, size, mtime],
+    )?;
+    Ok(mtime)
 }
 
 /// A slot's path must not equal another slot's, sit under another slot's
