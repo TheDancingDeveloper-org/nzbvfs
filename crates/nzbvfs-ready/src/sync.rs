@@ -36,9 +36,10 @@ use crate::api::{
     ApiError, ChangesOutcome, Feedback, FeedbackKind, ListOutcome, PLANNER, ReadyApi, ReadyChange,
     ReadyItem,
 };
+use crate::paths::SlotPath;
 use crate::paths::{
-    IdLinks, episode_tag, is_obfuscated_or_bad_name, links_of, names_title, ready_ext, slot_path,
-    title_of_slot_path, title_slot_key,
+    IdLinks, episode_tag, is_fallback_key, is_obfuscated_or_bad_name, links_of, names_title,
+    ready_ext, slot_path, slot_path_in, title_of_slot_path, title_slot_key,
 };
 use crate::rank::RankConfig;
 
@@ -284,6 +285,24 @@ impl TitlePlan {
     }
 }
 
+/// A movie release with no year takes the year another release of the same
+/// title carries (the best-ranked one's), so it can be published as
+/// `Title (YYYY)` (GH-169).
+fn fill_years(items: &mut [ReadyItem]) {
+    if let Some(year) = items
+        .iter()
+        .find(|item| item.media_type == "movie" && item.year > 0)
+        .map(|item| item.year)
+    {
+        for item in items
+            .iter_mut()
+            .filter(|i| i.media_type == "movie" && i.year <= 0)
+        {
+            item.year = year;
+        }
+    }
+}
+
 /// The catalogue's id links as a map.
 fn id_links(catalog: &Catalog) -> Result<IdLinks, SyncError> {
     Ok(catalog
@@ -299,6 +318,59 @@ fn candidate_item(json: &str, key: &TitleSlot) -> Option<ReadyItem> {
     let mut item: ReadyItem = serde_json::from_str(json).ok()?;
     item.title_id = key.0.clone();
     Some(item)
+}
+
+/// Where a title's file goes (GH-169). A title already published keeps its
+/// folder: the file replaces the one in it, whatever the feed calls the title
+/// now, and no sibling folder appears. A new title gets `Title (YYYY)`, or a
+/// tagged folder when another title is called the same; a movie that no year
+/// is known for waits (`Err`), and so does a release with no external id
+/// whose folder another title already holds (it is that title, under no id).
+fn title_path(
+    catalog: &Catalog,
+    item: &ReadyItem,
+    ext: &str,
+    plain: SlotPath,
+    replace: &mut Vec<String>,
+) -> Result<Result<SlotPath, String>, SyncError> {
+    let key = plain.title_key.clone();
+    if let Some(top) = catalog.ready_title_dir(&key, replace)? {
+        let dir = top.rsplit('/').next().unwrap_or_default();
+        return Ok(slot_path_in(item, ext, false, Some(dir)));
+    }
+    match catalog.ready_dir_owner_except(&plain.top_dir, &key, replace)? {
+        None => {}
+        Some(owner) if names_title(item, &owner) => {
+            // The id-less title is this one: its release stands in the folder
+            // now and this release takes its place.
+            for binding in catalog.ready_slots()? {
+                if binding.title_key == owner && !replace.contains(&binding.slot) {
+                    replace.push(binding.slot);
+                }
+            }
+            catalog.ready_rekey_candidates(&owner, &key)?;
+            let moved = catalog.ready_rekey_bindings(&owner, &key)?;
+            log::info!(
+                "nzbvfs-ready: title {owner} is the same as {key}: {moved} binding(s) keep {:?}",
+                plain.top_dir
+            );
+            return Ok(Ok(plain));
+        }
+        Some(owner) if is_fallback_key(&key) => {
+            return Ok(Err(format!(
+                "{:?} is {owner}'s folder; held back rather than add a duplicate",
+                plain.top_dir
+            )));
+        }
+        Some(_) => return Ok(slot_path(item, ext, true)),
+    }
+    if item.media_type == "movie" && item.year <= 0 {
+        return Ok(Err(format!(
+            "movie {:?} has no year; held back until one is known",
+            item.title
+        )));
+    }
+    Ok(Ok(plain))
 }
 
 /// Publish an opened (or stored) NZB's member at the item's slot path,
@@ -331,7 +403,7 @@ fn publish(
         );
     }
     let ext = ready_ext(&item.container);
-    let mut path = match slot_path(item, &ext, false) {
+    let plain = match slot_path(item, &ext, false) {
         Ok(path) => path,
         Err(error) => {
             return Ok(Applied::Failed {
@@ -340,9 +412,11 @@ fn publish(
             });
         }
     };
-    if catalog.ready_dir_owned_by_other_except(&path.top_dir, &path.title_key, replace)? {
-        path = slot_path(item, &ext, true).map_err(SyncError::Task)?;
-    }
+    let mut replace = replace.to_vec();
+    let path = match title_path(catalog, item, &ext, plain, &mut replace)? {
+        Ok(path) => path,
+        Err(error) => return Ok(Applied::Retry { error }),
+    };
     let binding = ReadyBinding {
         slot: item.slot.clone(),
         path: path.path.clone(),
@@ -360,7 +434,7 @@ fn publish(
         layout,
         release_name: name,
     });
-    match catalog.ready_bind_replacing(&binding, nzb, replace) {
+    match catalog.ready_bind_replacing(&binding, nzb, &replace) {
         Ok(()) => Ok(Applied::Bound {
             path: path.path,
             opened: opened.is_some(),
@@ -424,6 +498,62 @@ pub fn collapse_duplicate_titles(catalog: &Catalog, rank: &RankConfig) -> Result
         catalog.ready_collect_nzbs()?;
     }
     Ok(collapsed)
+}
+
+/// One-time clean-up of the duplicate folders an older syncer published
+/// (GH-169): a release with no external id whose plain folder another title
+/// held got a sibling `Title (YYYY) [movie title title year]`. Where the
+/// plain folder is still bound, the sibling is the same title twice, so its
+/// bindings go and the title keeps the folder Plex already knows. Each one is
+/// logged. Nothing else is renamed or removed, and it finds nothing the
+/// second time. Returns how many bindings went.
+pub fn retire_duplicate_folders(catalog: &Catalog) -> Result<usize, SyncError> {
+    let bindings = catalog.ready_slots()?;
+    let top_of = |path: &str| -> Option<String> {
+        let mut parts = path.trim_start_matches('/').splitn(3, '/');
+        let (root, dir) = (parts.next()?, parts.next()?);
+        parts.next()?;
+        Some(format!("/{root}/{dir}"))
+    };
+    let mut held: BTreeMap<String, String> = BTreeMap::new();
+    for binding in &bindings {
+        if let Some(top) = top_of(&binding.path)
+            && !is_fallback_key(&binding.title_key)
+        {
+            held.entry(top.to_lowercase())
+                .or_insert(binding.title_key.clone());
+        }
+    }
+    let mut retired = 0;
+    for binding in &bindings {
+        if !is_fallback_key(&binding.title_key) {
+            continue;
+        }
+        let Some(top) = top_of(&binding.path) else {
+            continue;
+        };
+        // The sibling is `<plain> [<tag>]`; its plain folder is the name before
+        // the tag.
+        let Some((plain, _)) = top.rsplit_once(" [") else {
+            continue;
+        };
+        let Some(owner) = held.get(&plain.to_lowercase()) else {
+            continue;
+        };
+        if catalog.ready_unbind(&binding.slot)? {
+            retired += 1;
+            log::info!(
+                "nzbvfs-ready: retired duplicate folder {top:?} (slot={}, {}): {plain:?} already serves {owner}",
+                binding.slot,
+                binding.title_key
+            );
+        }
+    }
+    if retired > 0 {
+        catalog.ready_collect_nzbs()?;
+        log::info!("nzbvfs-ready: retired {retired} duplicate-folder binding(s)");
+    }
+    Ok(retired)
 }
 
 impl<S: ByteSource> ReadySync<S> {
@@ -1002,6 +1132,7 @@ impl<S: ByteSource> ReadySync<S> {
             }
         }
         self.config.rank.sort(&mut ranked);
+        fill_years(&mut ranked);
         let current = ranked
             .iter()
             .find(|item| bound.contains(&item.slot))
@@ -1038,7 +1169,6 @@ impl<S: ByteSource> ReadySync<S> {
                 && row.nzb_sha256 == item.nzb_sha256
                 && row.binding_rev == item.binding_rev
                 && row.title_key == key.0
-                && self.at_home(item, &row.path, &key.0)?
             {
                 report.count(&Applied::Unchanged);
                 return Ok(());
@@ -1075,26 +1205,12 @@ impl<S: ByteSource> ReadySync<S> {
         Ok(())
     }
 
-    /// Whether a binding at `path` is where its title belongs: the plain
-    /// path, or a disambiguated one while another title holds the plain
-    /// folder. A title whose `[tvdb-…]` folder is no longer needed moves home.
-    fn at_home(&self, item: &ReadyItem, path: &str, key: &str) -> Result<bool, SyncError> {
-        let Ok(plain) = slot_path(item, &ready_ext(&item.container), false) else {
-            return Ok(true);
-        };
-        if path == plain.path {
-            return Ok(true);
-        }
-        Ok(self
-            .catalog
-            .ready_dir_owned_by_other_except(&plain.top_dir, key, &[])?)
-    }
-
     /// One slot per title, at startup: an older catalogue with bindings but no
     /// candidates replays the feed from the start (bindings stay; stored NZBs
     /// need no NNTP), so every title is ranked; duplicate bindings of one
     /// title collapse into one.
     fn prepare_titles(&self) -> Result<(), SyncError> {
+        retire_duplicate_folders(&self.catalog)?;
         if self.catalog.ready_candidates()?.is_empty() {
             if !self.catalog.ready_slots()?.is_empty()
                 && matches!(self.catalog.ready_seq()?, Some(seq) if seq > 0)
