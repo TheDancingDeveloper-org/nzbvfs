@@ -948,12 +948,22 @@ async fn run() -> io::Result<()> {
     }
 
     if let (Some(ready), Some(api)) = (ready, ready_api) {
-        let sync = Arc::new(nzbvfs_ready::ReadySync::new(
+        let mut sync = nzbvfs_ready::ReadySync::new(
             catalogue.clone(),
             Arc::clone(&engine),
             api,
             ready.sync.clone(),
-        ));
+        );
+        if let Some(plex) = ready.plex.clone() {
+            eprintln!(
+                "nzbvfs: Plex folder refresh to {} after {:?}",
+                plex.base_url, plex.delay
+            );
+            let queue = Arc::new(nzbvfs_ready::RefreshQueue::from_config(plex));
+            tokio::spawn(Arc::clone(&queue).run(std::time::Duration::from_secs(5)));
+            sync = sync.with_refresh(queue);
+        }
+        let sync = Arc::new(sync);
         eprintln!(
             "nzbvfs: ready intake from {} every {:?}",
             ready.url, ready.interval
