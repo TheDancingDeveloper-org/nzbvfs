@@ -669,3 +669,69 @@ async fn a_yearless_movie_without_ids_is_held_back_even_when_its_name_is_taken()
         ["/Movies/Heat", "/Movies/The Bourne Legacy (2012)"]
     );
 }
+
+/// Episode `ep` carrying only the ids given (`0` / `""` for none).
+fn episode_with(slot: &str, ep: i64, sha: &str, tvdb: i64, tmdb: i64, imdb: &str) -> ReadyItem {
+    let mut item = show_episode(slot, ep, sha);
+    item.tvdb_id = tvdb;
+    item.tmdb_id = tmdb;
+    item.imdb_id = imdb.into();
+    item
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_episode_without_ids_follows_the_show_through_a_later_id_link() {
+    let f = Fixture::new().await;
+    let mut want = Vec::new();
+    for ep in 1..=3 {
+        let sha = post_episode(&f.nntp, &f.vault, ep);
+        f.vault
+            .bind(episode_with(&format!("e{ep}"), ep, &sha, 0, 0, ""));
+        want.push((episode_path("Game of Thrones", ep), sha));
+    }
+    f.sync.sync_once().await.unwrap();
+    // The show merges into its tmdb id ...
+    let sha = post_episode(&f.nntp, &f.vault, 4);
+    f.vault.bind(episode_with("e4", 4, &sha, 0, 1399, ""));
+    f.sync.sync_once().await.unwrap();
+    want.push((episode_path("Game of Thrones", 4), sha));
+    // ... and a later release links that tmdb id to a tvdb id.
+    let sha = post_episode(&f.nntp, &f.vault, 5);
+    f.vault.bind(episode_with("e5", 5, &sha, 121361, 1399, ""));
+    f.sync.sync_once().await.unwrap();
+    want.push((episode_path("Game of Thrones", 5), sha));
+    // An episode with no ids still joins the one folder.
+    let sha = post_episode(&f.nntp, &f.vault, 6);
+    f.vault.bind(episode_with("e6", 6, &sha, 0, 0, ""));
+    let report = f.sync.sync_once().await.unwrap();
+    assert_eq!(report.failed, 0, "{report:?}");
+    want.push((episode_path("Game of Thrones", 6), sha));
+    assert_eq!(tree(&f.catalog), want);
+    assert_eq!(dirs(&f.catalog), ["/TV/Game of Thrones/Season 01"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_id_less_episode_stored_in_the_pass_that_merges_its_show_joins_the_folder() {
+    let f = Fixture::new().await;
+    let mut want = Vec::new();
+    for ep in 1..=3 {
+        let sha = post_episode(&f.nntp, &f.vault, ep);
+        f.vault
+            .bind(episode_with(&format!("e{ep}"), ep, &sha, 0, 0, ""));
+        want.push((episode_path("Game of Thrones", ep), sha));
+    }
+    f.sync.sync_once().await.unwrap();
+    // One pass brings the first episode with an imdb id (its key sorts before
+    // the title-only key) and another with no ids.
+    let sha4 = post_episode(&f.nntp, &f.vault, 4);
+    f.vault
+        .bind(episode_with("e4", 4, &sha4, 0, 0, "tt0944947"));
+    let sha5 = post_episode(&f.nntp, &f.vault, 5);
+    f.vault.bind(episode_with("e5", 5, &sha5, 0, 0, ""));
+    let report = f.sync.sync_once().await.unwrap();
+    assert_eq!(report.failed, 0, "{report:?}");
+    want.push((episode_path("Game of Thrones", 4), sha4));
+    want.push((episode_path("Game of Thrones", 5), sha5));
+    assert_eq!(tree(&f.catalog), want);
+    assert_eq!(dirs(&f.catalog), ["/TV/Game of Thrones/Season 01"]);
+}
