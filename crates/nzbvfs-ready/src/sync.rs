@@ -342,10 +342,19 @@ fn title_path(
     match catalog.ready_dir_owner_except(&plain.top_dir, &key, replace)? {
         None => {}
         Some(owner) if names_title(item, &owner) => {
-            // The id-less title is this one: its release stands in the folder
-            // now and this release takes its place.
+            // The id-less title is this one: this release takes the place of
+            // the owner's binding of the same episode (the film, for a movie)
+            // and the owner's other bindings are re-keyed below, kept.
+            let tag = episode_tag(item);
             for binding in catalog.ready_slots()? {
-                if binding.title_key == owner && !replace.contains(&binding.slot) {
+                if binding.title_key != owner || replace.contains(&binding.slot) {
+                    continue;
+                }
+                let same = match catalog.ready_candidate(&binding.slot)? {
+                    Some(candidate) => candidate.episode == tag,
+                    None => tag.is_empty(),
+                };
+                if same {
                     replace.push(binding.slot);
                 }
             }
@@ -357,7 +366,13 @@ fn title_path(
             );
             return Ok(Ok(plain));
         }
-        Some(owner) if is_fallback_key(&key) => {
+        // Only a movie's folder name carries the year that makes a name match
+        // mean the same title; two shows can share a name.
+        Some(owner)
+            if is_fallback_key(&key)
+                && item.media_type == "movie"
+                && has_year_suffix(&plain.top_dir) =>
+        {
             return Ok(Err(format!(
                 "{:?} is {owner}'s folder; held back rather than add a duplicate",
                 plain.top_dir
@@ -501,13 +516,40 @@ pub fn collapse_duplicate_titles(catalog: &Catalog, rank: &RankConfig) -> Result
     Ok(collapsed)
 }
 
-/// One-time clean-up of the duplicate folders an older syncer published
+/// Whether a directory name ends in ` (YYYY)`.
+fn has_year_suffix(dir: &str) -> bool {
+    let bytes = dir.as_bytes();
+    bytes.len() >= 7
+        && bytes[bytes.len() - 1] == b')'
+        && bytes[bytes.len() - 6] == b'('
+        && bytes[bytes.len() - 5..bytes.len() - 1]
+            .iter()
+            .all(u8::is_ascii_digit)
+        && bytes[bytes.len() - 7] == b' '
+}
+
+/// Whether `tag` (what sits inside the brackets after a folder name) is one an
+/// older syncer added to tell titles apart: `movie title ...` (its key, for a
+/// title with no id), `tmdb-N`, or an imdb id.
+fn is_disambiguator_tag(tag: &str) -> bool {
+    tag.starts_with("movie title ")
+        || tag
+            .strip_prefix("tmdb-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        || tag
+            .strip_prefix("tt")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Clean-up of the duplicate folders an older syncer published
 /// (GH-169): a release with no external id whose plain folder another title
 /// held got a sibling `Title (YYYY) [movie title title year]`. Where the
 /// plain folder is still bound, the sibling is the same title twice, so its
 /// bindings go and the title keeps the folder Plex already knows. Each one is
-/// logged. Nothing else is renamed or removed, and it finds nothing the
-/// second time. Returns how many bindings went.
+/// logged. Movies only: a movie folder name carries the year, so a name match
+/// is the same film; two shows can share a name, and a show is never unbound
+/// on that. Nothing else is renamed or removed. It runs at every start and
+/// finds nothing once the duplicates are gone. Returns how many bindings went.
 pub fn retire_duplicate_folders(catalog: &Catalog) -> Result<usize, SyncError> {
     let bindings = catalog.ready_slots()?;
     let top_of = |path: &str| -> Option<String> {
@@ -519,6 +561,7 @@ pub fn retire_duplicate_folders(catalog: &Catalog) -> Result<usize, SyncError> {
     let mut held: BTreeMap<String, String> = BTreeMap::new();
     for binding in &bindings {
         if let Some(top) = top_of(&binding.path)
+            && top.starts_with("/Movies/")
             && !is_fallback_key(&binding.title_key)
         {
             held.entry(top.to_lowercase())
@@ -527,7 +570,7 @@ pub fn retire_duplicate_folders(catalog: &Catalog) -> Result<usize, SyncError> {
     }
     let mut retired = 0;
     for binding in &bindings {
-        if !is_fallback_key(&binding.title_key) {
+        if !binding.title_key.starts_with("movie:title:") {
             continue;
         }
         let Some(top) = top_of(&binding.path) else {
@@ -535,9 +578,12 @@ pub fn retire_duplicate_folders(catalog: &Catalog) -> Result<usize, SyncError> {
         };
         // The sibling is `<plain> [<tag>]`; its plain folder is the name before
         // the tag.
-        let Some((plain, _)) = top.rsplit_once(" [") else {
+        let Some((plain, tag)) = top.rsplit_once(" [") else {
             continue;
         };
+        if !tag.strip_suffix(']').is_some_and(is_disambiguator_tag) || !has_year_suffix(plain) {
+            continue;
+        }
         let Some(owner) = held.get(&plain.to_lowercase()) else {
             continue;
         };

@@ -520,3 +520,82 @@ async fn old_duplicate_folders_are_retired_once_and_the_rest_left_alone() {
         0
     );
 }
+
+fn plain_episode(slot: &str, ep: i64, sha: &str, ids: bool) -> ReadyItem {
+    let mut item = show_episode(slot, ep, sha);
+    if !ids {
+        item.tvdb_id = 0;
+        item.tmdb_id = 0;
+    }
+    item
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_episode_with_ids_keeps_the_episodes_bound_without_them() {
+    let f = Fixture::new().await;
+    let mut want = Vec::new();
+    for ep in 1..=3 {
+        let sha = post_episode(&f.nntp, &f.vault, ep);
+        f.vault
+            .bind(plain_episode(&format!("e{ep}"), ep, &sha, false));
+        want.push((episode_path("Game of Thrones", ep), sha));
+    }
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(tree(&f.catalog), want);
+
+    // Episode 4 is the first to carry ids: it joins the show, and episodes
+    // 1-3 stay where they are.
+    let sha = post_episode(&f.nntp, &f.vault, 4);
+    f.vault.bind(plain_episode("e4", 4, &sha, true));
+    let report = f.sync.sync_once().await.unwrap();
+    assert_eq!(report.failed, 0, "{report:?}");
+    want.push((episode_path("Game of Thrones", 4), sha));
+    assert_eq!(tree(&f.catalog), want);
+
+    // A better release of episode 2 with ids replaces only episode 2.
+    let sha = post_episode(&f.nntp, &f.vault, 12);
+    f.vault.bind(plain_episode("e2b", 2, &sha, true));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(tree(&f.catalog).len(), 4, "{:?}", tree(&f.catalog));
+    assert_eq!(dirs(&f.catalog), ["/TV/Game of Thrones/Season 01"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_show_with_the_same_name_as_another_is_neither_held_back_nor_unbound() {
+    let f = Fixture::new().await;
+    let a = post_episode(&f.nntp, &f.vault, 1);
+    let b = post_episode(&f.nntp, &f.vault, 2);
+    f.vault.bind(plain_episode("a1", 1, &a, true));
+    f.sync.sync_once().await.unwrap();
+    // Another show of the same name, with no id: published beside it.
+    f.vault.bind(plain_episode("b1", 1, &b, false));
+    let report = f.sync.sync_once().await.unwrap();
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert_eq!(tree(&f.catalog).len(), 2, "{:?}", tree(&f.catalog));
+    assert!(f.catalog.ready_slot("b1").unwrap().is_some());
+
+    // The start-up clean-up never unbinds a show on its name.
+    assert_eq!(
+        nzbvfs_ready::retire_duplicate_folders(&f.catalog).unwrap(),
+        0
+    );
+    assert_eq!(tree(&f.catalog).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_tags_an_older_syncer_added_make_a_movie_folder_a_duplicate() {
+    let f = Fixture::new().await;
+    let don = f.post(DON, 3);
+    f.vault.bind(release("d1", DON, &don, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+    let mut other = f.catalog.ready_slot("d1").unwrap().unwrap();
+    other.slot = "x1".into();
+    other.title_key = "movie:title:the bourne legacy:2012".into();
+    other.path = "/Movies/The Bourne Legacy (2012) [Directors Cut]/x.mkv".into();
+    f.catalog.ready_bind(&other, None).unwrap();
+    assert_eq!(
+        nzbvfs_ready::retire_duplicate_folders(&f.catalog).unwrap(),
+        0
+    );
+    assert!(f.catalog.ready_slot("x1").unwrap().is_some());
+}
