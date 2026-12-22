@@ -349,7 +349,7 @@ impl Catalog {
     /// `VACUUM`, which is an operator's step.
     pub fn ready_pack_batch(&self, after: i64, limit: usize) -> Result<Option<(usize, i64)>> {
         let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
-        let mut connection = self.lock()?;
+        let connection = self.lock()?;
         // `typeof` reads the record header, not the value: a packed layout
         // is a BLOB, a plain one TEXT.
         let rows: Vec<(i64, String, Vec<u8>, Vec<u8>)> = {
@@ -369,12 +369,15 @@ impl Catalog {
             let collected: std::result::Result<Vec<_>, _> = mapped.collect();
             collected?
         };
+        drop(connection);
         let Some(last) = rows.last().map(|row| row.0) else {
             return Ok(None);
         };
         let mut packed = 0;
         for (_, sha, blob, json) in rows {
+            // Compress with the lock released: serving waits for the writes only.
             let (blob, json) = (pack(&blob)?, pack(&json)?);
+            let mut connection = self.lock()?;
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             packed += tx.execute(
                 "UPDATE ready_nzbs SET nzb_blob = ?2, layout_json = ?3

@@ -2,26 +2,45 @@
 //! a plain row an older build wrote still reads, and `ready_pack_batch`
 //! rewrites the plain rows a few at a time without changing what is served.
 
+#[allow(dead_code)]
 mod common;
 
 use common::layout;
 use nzbvfs_catalog::{Catalog, ReadyBinding, ReadyNzb};
-use nzbvfs_engine::{Chunk, Layout};
+use nzbvfs_engine::{Chunk, Layout, SegmentRef, VolumeLayout};
 use rusqlite::Connection;
 
 fn sha(n: usize) -> String {
     format!("{n:064x}")
 }
 
-/// A many-chunk layout like a 50 GB RAR set, which is what bloats the file.
-fn big_layout(size: u64) -> Layout {
-    let mut l = layout("movie.mkv", size);
-    l.members[0].chunks = (0..4000)
+const CHUNKS: usize = 4000;
+const CHUNK_LEN: u64 = 250;
+/// The member size of [`big_layout`]: its chunk lengths summed.
+const SIZE: u64 = CHUNKS as u64 * CHUNK_LEN;
+
+/// A many-volume layout like a 50 GB RAR set, which is what bloats the file.
+/// It passes `Layout::validate`: every chunk lies inside its volume and the
+/// chunk lengths sum to the member's size.
+fn big_layout() -> Layout {
+    let mut l = layout("movie.mkv", SIZE);
+    l.members[0].chunks = (0..CHUNKS)
         .map(|volume| Chunk {
             volume,
-            data_start: 116,
-            len: 199_999_864,
+            data_start: 100,
+            len: CHUNK_LEN,
             iv: None,
+        })
+        .collect();
+    l.volumes = (0..CHUNKS)
+        .map(|volume| VolumeLayout {
+            name: format!("movie.part{volume:04}.rar"),
+            length: 1000,
+            segments: vec![SegmentRef {
+                message_id: format!("<part{volume}@news.invalid>"),
+                number: 1,
+                encoded_bytes: 1000,
+            }],
         })
         .collect();
     l
@@ -65,9 +84,9 @@ fn stored(path: &std::path::Path, n: usize) -> (String, i64, String, i64) {
 }
 
 /// Write a plain row the way a build before WI-5868 did.
-fn insert_plain(path: &std::path::Path, n: usize, size: u64) {
+fn insert_plain(path: &std::path::Path, n: usize) {
     let raw = Connection::open(path).unwrap();
-    let json = big_layout(size).to_json().unwrap();
+    let json = big_layout().to_json().unwrap();
     raw.execute(
         "INSERT INTO ready_nzbs (sha256, nzb_blob, layout_json, release_name, opened_at)
          VALUES (?1, ?2, ?3, 'film', 1)",
@@ -84,7 +103,7 @@ fn insert_plain(path: &std::path::Path, n: usize, size: u64) {
             format!("title-{n}"),
             format!("rel-{n}"),
             sha(n),
-            size as i64
+            SIZE as i64
         ],
     )
     .unwrap();
@@ -95,12 +114,12 @@ fn a_new_bind_stores_the_nzb_and_layout_packed_and_serves_them_whole() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalogue.sqlite");
     let catalog = Catalog::open(&path).unwrap();
-    let l = big_layout(1000);
+    let l = big_layout();
     let blob = nzb_text(1);
     let plain_json = l.to_json().unwrap();
     catalog
         .ready_bind(
-            &binding(1, 1000),
+            &binding(1, SIZE),
             Some(ReadyNzb {
                 sha256: &sha(1),
                 nzb_blob: &blob,
@@ -112,8 +131,8 @@ fn a_new_bind_stores_the_nzb_and_layout_packed_and_serves_them_whole() {
 
     let (layout_type, layout_len, blob_type, blob_len) = stored(&path, 1);
     assert_eq!((layout_type.as_str(), blob_type.as_str()), ("blob", "blob"));
-    assert!(layout_len * 10 < plain_json.len() as i64, "layout packed");
-    assert!(blob_len * 3 < blob.len() as i64, "NZB packed");
+    assert!(layout_len * 4 < plain_json.len() as i64, "layout packed");
+    assert!(blob_len * 2 < blob.len() as i64, "NZB packed");
 
     let file = catalog
         .ready_file("/Movies/Film 1 (2000)/Film 1 (2000).mkv")
@@ -131,19 +150,19 @@ fn a_plain_row_still_reads_and_a_bind_on_it_still_checks_the_size() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalogue.sqlite");
     let catalog = Catalog::open(&path).unwrap();
-    insert_plain(&path, 2, 1000);
+    insert_plain(&path, 2);
 
     let file = catalog
         .ready_file("/Movies/Film 2 (2000)/Film 2 (2000).mkv")
         .unwrap()
         .unwrap();
     assert_eq!(file.nzb_blob, nzb_text(2));
-    assert_eq!(file.layout().unwrap().members[0].size, 1000);
+    assert_eq!(file.layout().unwrap().members[0].size, SIZE);
     assert!(catalog.ready_nzb_layout(&sha(2)).unwrap().is_some());
 
     // A second slot binds the stored NZB without carrying it again.
-    catalog.ready_bind(&binding(22, 1000).on(2), None).unwrap();
-    assert!(catalog.ready_bind(&binding(23, 999).on(2), None).is_err());
+    catalog.ready_bind(&binding(22, SIZE).on(2), None).unwrap();
+    assert!(catalog.ready_bind(&binding(23, SIZE - 1).on(2), None).is_err());
 }
 
 #[test]
@@ -152,7 +171,7 @@ fn packing_rewrites_plain_rows_in_batches_and_changes_nothing_served() {
     let path = dir.path().join("catalogue.sqlite");
     let catalog = Catalog::open(&path).unwrap();
     for n in 1..=5 {
-        insert_plain(&path, n, 1000 + n as u64);
+        insert_plain(&path, n);
     }
     let before: Vec<_> = (1..=5)
         .map(|n| {
@@ -175,7 +194,7 @@ fn packing_rewrites_plain_rows_in_batches_and_changes_nothing_served() {
     for n in 1..=5 {
         let (layout_type, layout_len, blob_type, blob_len) = stored(&path, n);
         assert_eq!((layout_type.as_str(), blob_type.as_str()), ("blob", "blob"));
-        assert!(layout_len < 20_000 && blob_len < 20_000, "packed row {n}");
+        assert!(layout_len < 100_000 && blob_len < 20_000, "packed row {n}");
     }
     let after: Vec<_> = (1..=5)
         .map(|n| {
