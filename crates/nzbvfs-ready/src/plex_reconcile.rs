@@ -90,8 +90,11 @@ impl ReconcileConfig {
             batch: (number("NZBVFS_PLEX_RECONCILE_BATCH", default.batch as u64)? as usize).max(1),
             page: (number("NZBVFS_PLEX_RECONCILE_PAGE", default.page as u64)? as usize)
                 .clamp(1, 1000),
-            max_passes: number("NZBVFS_PLEX_RECONCILE_MAX_PASSES", default.max_passes as u64)?
-                .max(1) as u32,
+            max_passes: number(
+                "NZBVFS_PLEX_RECONCILE_MAX_PASSES",
+                default.max_passes as u64,
+            )?
+            .max(1) as u32,
         })
     }
 }
