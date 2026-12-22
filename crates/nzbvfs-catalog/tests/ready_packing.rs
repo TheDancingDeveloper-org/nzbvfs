@@ -162,7 +162,11 @@ fn a_plain_row_still_reads_and_a_bind_on_it_still_checks_the_size() {
 
     // A second slot binds the stored NZB without carrying it again.
     catalog.ready_bind(&binding(22, SIZE).on(2), None).unwrap();
-    assert!(catalog.ready_bind(&binding(23, SIZE - 1).on(2), None).is_err());
+    assert!(
+        catalog
+            .ready_bind(&binding(23, SIZE - 1).on(2), None)
+            .is_err()
+    );
 }
 
 #[test]
