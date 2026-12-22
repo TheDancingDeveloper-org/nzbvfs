@@ -229,6 +229,20 @@ impl HttpPlex {
     }
 }
 
+impl HttpPlex {
+    pub(crate) fn agent(&self) -> &ureq::Agent {
+        &self.agent
+    }
+
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+}
+
 impl PlexSender for HttpPlex {
     fn refresh(&self, section: u64, plex_path: &str) -> Result<(), String> {
         let url = format!(
