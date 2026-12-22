@@ -17,7 +17,12 @@
 //! refresh itself; `NZBVFS_PLEX_RECONCILE_SECS=0` turns just this pass off.
 //!
 //! - `NZBVFS_PLEX_RECONCILE_BATCH` (default 100): folders queued per pass.
-//! - `NZBVFS_PLEX_RECONCILE_PAGE` (default 200): Plex items per request.
+//! - `NZBVFS_PLEX_RECONCILE_PAGE` (default 200, at most 1000): Plex items per
+//!   request.
+//! - `NZBVFS_PLEX_RECONCILE_MAX_PASSES` (default 3): times one folder is
+//!   queued while Plex still lacks it. After that the pass gives up on it (a
+//!   folder with no video, or one Plex cannot probe) until nzbvfs restarts or
+//!   Plex lists it, so a stuck folder never turns into a refresh every pass.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -40,6 +45,8 @@ pub struct ReconcileConfig {
     pub batch: usize,
     /// Items asked of Plex per request.
     pub page: usize,
+    /// Most times a pass queues one folder Plex still lacks.
+    pub max_passes: u32,
 }
 
 impl Default for ReconcileConfig {
@@ -49,6 +56,7 @@ impl Default for ReconcileConfig {
             backlog_interval: Duration::from_secs(1_800),
             batch: 100,
             page: 200,
+            max_passes: 3,
         }
     }
 }
@@ -79,8 +87,11 @@ impl ReconcileConfig {
         Ok(ReconcileConfig {
             interval,
             backlog_interval: backlog.min(interval),
-            batch: number("NZBVFS_PLEX_RECONCILE_BATCH", default.batch as u64)? as usize,
-            page: (number("NZBVFS_PLEX_RECONCILE_PAGE", default.page as u64)? as usize).max(1),
+            batch: (number("NZBVFS_PLEX_RECONCILE_BATCH", default.batch as u64)? as usize).max(1),
+            page: (number("NZBVFS_PLEX_RECONCILE_PAGE", default.page as u64)? as usize)
+                .clamp(1, 1000),
+            max_passes: number("NZBVFS_PLEX_RECONCILE_MAX_PASSES", default.max_passes as u64)?
+                .max(1) as u32,
         })
     }
 }
@@ -194,6 +205,8 @@ pub struct ReconcileReport {
     pub queued: usize,
     /// Unknown folders left for later passes (over the batch cap).
     pub backlog: usize,
+    /// Unknown folders not queued because they hit the pass limit.
+    pub given_up: usize,
     /// Sections whose Plex listing failed; their folders were not compared.
     pub failed_sections: usize,
 }
@@ -278,6 +291,8 @@ impl Reconciler {
         let mut report = ReconcileReport::default();
         let mut unknown: Vec<(u32, String)> = Vec::new();
         let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let all: BTreeSet<&String> = published.values().flatten().collect();
+        attempts.retain(|folder, _| all.contains(folder));
         for (section, folders) in &published {
             let known = match self.known(*section) {
                 Ok(known) => known,
@@ -295,7 +310,12 @@ impl Reconciler {
                     report.known += 1;
                     attempts.remove(folder);
                 } else {
-                    unknown.push((attempts.get(folder).copied().unwrap_or(0), folder.clone()));
+                    let tried = attempts.get(folder).copied().unwrap_or(0);
+                    if tried >= self.config.max_passes {
+                        report.given_up += 1;
+                    } else {
+                        unknown.push((tried, folder.clone()));
+                    }
                 }
             }
         }
@@ -303,15 +323,22 @@ impl Reconciler {
         report.backlog = unknown.len().saturating_sub(self.config.batch);
         for (_, folder) in unknown.into_iter().take(self.config.batch) {
             self.queue.queue(&folder);
-            *attempts.entry(folder).or_default() += 1;
+            let tried = attempts.entry(folder.clone()).or_default();
+            *tried += 1;
+            if *tried >= self.config.max_passes {
+                log::warn!(
+                    "nzbvfs-ready: plex reconcile queued {folder} {tried} times and Plex still lacks it; giving up on it until restart"
+                );
+            }
             report.queued += 1;
         }
         log::info!(
-            "nzbvfs-ready: plex reconcile published={} known={} queued={} backlog={} failed_sections={}",
+            "nzbvfs-ready: plex reconcile published={} known={} queued={} backlog={} given_up={} failed_sections={}",
             report.published,
             report.known,
             report.queued,
             report.backlog,
+            report.given_up,
             report.failed_sections
         );
         report
@@ -342,7 +369,9 @@ impl Reconciler {
                 None
             });
             let wait = match report {
-                Some(report) if report.backlog > 0 => self.config.backlog_interval,
+                Some(report) if report.backlog > 0 || report.failed_sections > 0 => {
+                    self.config.backlog_interval
+                }
                 _ => self.config.interval,
             };
             tokio::time::sleep(wait).await;

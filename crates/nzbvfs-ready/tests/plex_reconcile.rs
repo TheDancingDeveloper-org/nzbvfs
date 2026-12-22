@@ -225,6 +225,19 @@ async fn a_folder_plex_never_adds_does_not_starve_fresh_ones() {
     );
 }
 
+#[tokio::test]
+async fn a_folder_plex_never_adds_is_given_up_after_the_pass_limit() {
+    let rig = rig(1, 200);
+    rig.plex.sections.lock().unwrap().insert(13, Some(vec![]));
+    let stuck = movie("A Stuck");
+    for _ in 0..3 {
+        let report = rig.reconciler.reconcile([stuck.clone()]);
+        assert_eq!(report.queued, 1);
+    }
+    let report = rig.reconciler.reconcile([stuck.clone()]);
+    assert_eq!((report.queued, report.given_up, report.backlog), (0, 1, 0));
+}
+
 #[test]
 fn parses_movie_files_and_show_locations() {
     let page = parse_page(
