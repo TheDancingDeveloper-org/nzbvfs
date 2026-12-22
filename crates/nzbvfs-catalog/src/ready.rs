@@ -252,13 +252,7 @@ impl Catalog {
                  ON CONFLICT(sha256) DO UPDATE SET
                      nzb_blob = excluded.nzb_blob, layout_json = excluded.layout_json,
                      release_name = excluded.release_name",
-                params![
-                    nzb.sha256,
-                    blob,
-                    json,
-                    nzb.release_name,
-                    binding.mtime
-                ],
+                params![nzb.sha256, blob, json, nzb.release_name, binding.mtime],
             )?;
         }
         let json: Option<Vec<u8>> = tx
