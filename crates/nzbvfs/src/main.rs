@@ -997,8 +997,21 @@ async fn run() -> io::Result<()> {
                 "nzbvfs: Plex folder refresh to {} after {:?}",
                 plex.base_url, plex.delay
             );
-            let queue = Arc::new(nzbvfs_ready::RefreshQueue::from_config(plex));
+            let queue = Arc::new(nzbvfs_ready::RefreshQueue::from_config(plex.clone()));
             tokio::spawn(Arc::clone(&queue).run(std::time::Duration::from_secs(5)));
+            let reconcile = nzbvfs_ready::ReconcileConfig::from_env()?;
+            if !reconcile.interval.is_zero() {
+                eprintln!(
+                    "nzbvfs: Plex reconcile every {:?}, {} folders per pass",
+                    reconcile.interval, reconcile.batch
+                );
+                let reconciler = Arc::new(nzbvfs_ready::Reconciler::from_config(
+                    plex.clone(),
+                    reconcile,
+                    Arc::clone(&queue),
+                ));
+                tokio::spawn(reconciler.run(catalogue.clone()));
+            }
             sync = sync.with_refresh(queue);
         }
         let sync = Arc::new(sync);
