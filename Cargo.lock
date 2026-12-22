@@ -2546,6 +2546,7 @@ name = "nzbvfs-catalog"
 version = "0.1.0"
 dependencies = [
  "atlas",
+ "flate2",
  "nzbvfs-article",
  "nzbvfs-engine",
  "nzbvfs-fixture",

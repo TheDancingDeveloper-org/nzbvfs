@@ -776,6 +776,44 @@ async fn run() -> io::Result<()> {
         fair_share as u8,
     );
 
+    // WI-5868: pack the ready NZBs an older build stored plain. A few rows at
+    // a time with a pause, so serving and the sync never wait on it long.
+    {
+        let catalogue = catalogue.clone();
+        tokio::spawn(async move {
+            let mut after = 0_i64;
+            let mut packed = 0_usize;
+            loop {
+                let catalogue = catalogue.clone();
+                match tokio::task::spawn_blocking(move || catalogue.ready_pack_batch(after, 4))
+                    .await
+                {
+                    Ok(Ok(Some((rows, last)))) => {
+                        let before = packed / 1000;
+                        packed += rows;
+                        after = last;
+                        if packed / 1000 != before {
+                            log::info!("catalogue: packed {packed} ready NZBs so far");
+                        }
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(error)) => {
+                        log::warn!("catalogue: packing ready NZBs stopped: {error}");
+                        break;
+                    }
+                    Err(error) => {
+                        log::warn!("catalogue: packing ready NZBs task failed: {error}");
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if packed > 0 {
+                log::info!("catalogue: packed {packed} plain ready NZBs");
+            }
+        });
+    }
+
     // WI-4509: keep the catalogue's WAL bounded. Checkpoint now and then.
     {
         let secs = env_u64("NZBVFS_WAL_CHECKPOINT_SECS", 300)?.max(1);

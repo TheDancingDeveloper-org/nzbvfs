@@ -15,11 +15,13 @@
 use std::collections::BTreeMap;
 
 use nzbvfs_engine::Layout;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::catalog::Catalog;
 use crate::error::{CatalogError, Result, is_unique_violation};
 use crate::model::{DirEntry, EntryKind, Stat};
+use crate::packed::{pack, unpack, unpack_text};
 use crate::path::{ancestors, name, normalize, parent, within};
 
 /// The top-level directories the ready tree always shows, even empty, as
@@ -164,19 +166,32 @@ fn finish_binding((mut binding, index, size): (ReadyBinding, i64, i64)) -> Resul
     Ok(binding)
 }
 
+/// A stored value as bytes, whether the column holds TEXT (a legacy plain
+/// layout) or a BLOB (a packed value).
+fn stored_bytes(row: &Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
+    match row.get_ref(index)? {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Ok(bytes.to_vec()),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            index,
+            "stored ready value".into(),
+            other.data_type(),
+        )),
+    }
+}
+
 impl Catalog {
     /// The layout and release name of an NZB already opened for the ready
     /// tree, so a bind (or a restart) needs no NNTP to reuse it.
     pub fn ready_nzb_layout(&self, sha256: &str) -> Result<Option<(Layout, String)>> {
         let connection = self.lock()?;
-        let row: Option<(String, String)> = connection
+        let row: Option<(Vec<u8>, String)> = connection
             .query_row(
                 "SELECT layout_json, release_name FROM ready_nzbs WHERE sha256 = ?1",
                 [sha256],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((stored_bytes(row, 0)?, row.get(1)?)),
             )
             .optional()?;
-        row.map(|(json, name)| Ok((Layout::from_json(&json)?, name)))
+        row.map(|(stored, name)| Ok((Layout::from_json(&unpack_text(&stored)?)?, name)))
             .transpose()
     }
 
@@ -220,33 +235,31 @@ impl Catalog {
         }
         let size = i64::try_from(binding.size)
             .map_err(|_| CatalogError::InvalidPath("size does not fit sqlite".into()))?;
-        let new_layout = nzb
-            .map(|nzb| nzb.layout.to_json().map_err(CatalogError::from))
+        // Stored packed (WI-5868): both are large and repetitive.
+        let new_packed = nzb
+            .map(|nzb| {
+                let json = nzb.layout.to_json().map_err(CatalogError::from)?;
+                Ok::<_, CatalogError>((pack(nzb.nzb_blob)?, pack(json.as_bytes())?))
+            })
             .transpose()?;
 
         let mut connection = self.lock()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let (Some(nzb), Some(json)) = (nzb, new_layout.as_ref()) {
+        if let (Some(nzb), Some((blob, json))) = (nzb, new_packed.as_ref()) {
             tx.execute(
                 "INSERT INTO ready_nzbs (sha256, nzb_blob, layout_json, release_name, opened_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(sha256) DO UPDATE SET
                      nzb_blob = excluded.nzb_blob, layout_json = excluded.layout_json,
                      release_name = excluded.release_name",
-                params![
-                    nzb.sha256,
-                    nzb.nzb_blob,
-                    json,
-                    nzb.release_name,
-                    binding.mtime
-                ],
+                params![nzb.sha256, blob, json, nzb.release_name, binding.mtime],
             )?;
         }
-        let json: Option<String> = tx
+        let json: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT layout_json FROM ready_nzbs WHERE sha256 = ?1",
                 [&binding.nzb_sha256],
-                |row| row.get(0),
+                |row| stored_bytes(row, 0),
             )
             .optional()?;
         let Some(json) = json else {
@@ -255,7 +268,7 @@ impl Catalog {
                 binding.nzb_sha256
             )));
         };
-        let layout = Layout::from_json(&json)?;
+        let layout = Layout::from_json(&unpack_text(&json)?)?;
         let member = layout
             .members
             .get(binding.member_index as usize)
@@ -323,6 +336,57 @@ impl Catalog {
         tx.execute("DELETE FROM ready_failures WHERE slot = ?1", [slot])?;
         tx.commit()?;
         Ok(removed > 0)
+    }
+
+    /// Pack up to `limit` stored NZBs that are still plain (WI-5868), the
+    /// ones after `after` in row order. Returns the rows rewritten and the
+    /// row id to continue from, or `None` when no plain row is left past
+    /// `after`. Each row is its own transaction and the lock is held for one
+    /// batch only, so serving goes on between batches. A row a concurrent
+    /// bind already packed is left as it is.
+    ///
+    /// SQLite keeps the freed pages for reuse; the file shrinks only on a
+    /// `VACUUM`, which is an operator's step.
+    pub fn ready_pack_batch(&self, after: i64, limit: usize) -> Result<Option<(usize, i64)>> {
+        let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        let connection = self.lock()?;
+        // `typeof` reads the record header, not the value: a packed layout
+        // is a BLOB, a plain one TEXT.
+        let rows: Vec<(i64, String, Vec<u8>, Vec<u8>)> = {
+            let mut statement = connection.prepare(
+                "SELECT rowid, sha256, nzb_blob, layout_json FROM ready_nzbs
+                 WHERE rowid > ?1 AND typeof(layout_json) = 'text'
+                 ORDER BY rowid LIMIT ?2",
+            )?;
+            let mapped = statement.query_map(params![after, limit], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    stored_bytes(row, 2)?,
+                    stored_bytes(row, 3)?,
+                ))
+            })?;
+            let collected: std::result::Result<Vec<_>, _> = mapped.collect();
+            collected?
+        };
+        drop(connection);
+        let Some(last) = rows.last().map(|row| row.0) else {
+            return Ok(None);
+        };
+        let mut packed = 0;
+        for (_, sha, blob, json) in rows {
+            // Compress with the lock released: serving waits for the writes only.
+            let (blob, json) = (pack(&blob)?, pack(&json)?);
+            let mut connection = self.lock()?;
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            packed += tx.execute(
+                "UPDATE ready_nzbs SET nzb_blob = ?2, layout_json = ?3
+                 WHERE sha256 = ?1 AND typeof(layout_json) = 'text'",
+                params![sha, blob, json],
+            )?;
+            tx.commit()?;
+        }
+        Ok(Some((packed, last)))
     }
 
     /// Delete every stored NZB no slot is bound to. Returns how many went.
@@ -721,8 +785,8 @@ impl Catalog {
                 |row| {
                     Ok((
                         binding_row(row)?,
-                        row.get::<_, Vec<u8>>(9)?,
-                        row.get::<_, String>(10)?,
+                        stored_bytes(row, 9)?,
+                        stored_bytes(row, 10)?,
                         row.get::<_, String>(11)?,
                     ))
                 },
@@ -731,8 +795,8 @@ impl Catalog {
         row.map(|(binding, nzb_blob, layout_json, release_name)| {
             Ok(ReadyFile {
                 binding: finish_binding(binding)?,
-                nzb_blob,
-                layout_json,
+                nzb_blob: unpack(&nzb_blob)?.into_owned(),
+                layout_json: unpack_text(&layout_json)?,
                 release_name,
             })
         })

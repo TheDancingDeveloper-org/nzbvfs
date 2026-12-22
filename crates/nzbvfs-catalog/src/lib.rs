@@ -22,6 +22,7 @@ mod health;
 mod migrate;
 mod mirror;
 mod model;
+mod packed;
 mod path;
 mod ready;
 mod redact;
