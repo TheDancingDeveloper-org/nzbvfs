@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nzbvfs_article::priority::{FetchClass, current_class};
+use nzbvfs_article::priority::{FetchClass, current_class, is_read_ahead};
 use nzbvfs_article::telemetry::Phase;
 use nzbvfs_article::{ArticleError, ArticleSource, Decoded, MessageId, SizeHint};
 use tokio::sync::Mutex as AsyncMutex;
@@ -106,7 +106,9 @@ impl<S: ArticleSource> Fetcher<S> {
 
         self.source_fetches.fetch_add(1, Ordering::Relaxed);
         let decoded = self.source.fetch(id, hint).await?;
-        if current_class() != FetchClass::Intake {
+        // An intake check's bodies are not kept. A stream ranked behind
+        // queues its read-ahead in the same class (WI-6419): that is.
+        if current_class() != FetchClass::Intake || is_read_ahead() {
             let insert = std::time::Instant::now();
             if !self.cache_put(id, &decoded).await {
                 self.write_errors.fetch_add(1, Ordering::Relaxed);

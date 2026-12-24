@@ -41,6 +41,7 @@ mod feedback;
 pub mod paths;
 pub mod plex_reconcile;
 pub mod plex_refresh;
+pub mod plex_sessions;
 pub mod rank;
 mod sync;
 

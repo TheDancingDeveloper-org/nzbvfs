@@ -131,7 +131,7 @@ pub async fn start_from_env<S: ByteSource>(
     engine: Arc<Engine<S>>,
     listen: &str,
 ) -> io::Result<SocketAddr> {
-    start_from_env_with(catalog, engine, listen, None).await
+    start_from_env_with(catalog, engine, listen, None, None).await
 }
 
 /// [`start_from_env`], reporting ready-path reads that fail for good to
@@ -141,6 +141,7 @@ pub async fn start_from_env_with<S: ByteSource>(
     engine: Arc<Engine<S>>,
     listen: &str,
     ready_failures: Option<Arc<dyn ReadyFailureSink>>,
+    streams: Option<Arc<nzbvfs_article::StreamBoard>>,
 ) -> io::Result<SocketAddr> {
     let config = config_from_env()?;
     let listener = bind_checked(listen, &config).await?;
@@ -153,6 +154,9 @@ pub async fn start_from_env_with<S: ByteSource>(
     let mut library = CatalogLibrary::new(catalog, engine, tokio::runtime::Handle::current());
     if let Some(sink) = ready_failures {
         library = library.with_ready_failures(sink);
+    }
+    if let Some(board) = streams {
+        library = library.with_stream_board(board);
     }
     let library = Arc::new(library);
     tokio::spawn(async move {

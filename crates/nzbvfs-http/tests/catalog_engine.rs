@@ -85,7 +85,7 @@ async fn catalogue_files_are_served_byte_exact_through_the_engine() {
         &[server],
         SourceConfig::default(),
     ));
-    let engine = Arc::new(Engine::with_default_capacity(source));
+    let engine = Arc::new(Engine::with_default_capacity(source).with_prefetch(4));
     let opened = engine.open("http", &nzb).await.unwrap();
 
     let catalog = Catalog::open_in_memory().unwrap();
@@ -100,11 +100,11 @@ async fn catalogue_files_are_served_byte_exact_through_the_engine() {
         .unwrap();
     catalog.mark_ready(id, opened.layout(), MTIME).unwrap();
 
-    let library = Arc::new(CatalogLibrary::new(
-        catalog,
-        engine,
-        tokio::runtime::Handle::current(),
-    ));
+    let board = Arc::new(nzbvfs_article::StreamBoard::default());
+    let library = Arc::new(
+        CatalogLibrary::new(catalog, engine, tokio::runtime::Handle::current())
+            .with_stream_board(board.clone()),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(serve(
@@ -148,6 +148,14 @@ async fn catalogue_files_are_served_byte_exact_through_the_engine() {
     let (status, body, _) = get(addr, "GET", PATH, None).await;
     assert_eq!(status, 200);
     assert_eq!(body, data);
+    // WI-6419: the server's reads reach the stream board, and the engine asks
+    // it for the file's rank.
+    assert!(board.active());
+    assert!(board.classifications() > 0, "set_speculation never called");
+    assert_eq!(
+        board.speculation_class(PATH),
+        nzbvfs_article::FetchClass::Readahead
+    );
 
     // Ranges, including one that crosses an article boundary (48 KiB).
     for (range, start, len) in [

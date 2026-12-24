@@ -18,6 +18,7 @@ pub mod priority;
 mod provider_check;
 mod repair;
 mod retry;
+pub mod stream;
 pub mod telemetry;
 pub mod viewer;
 mod yenc;
@@ -38,6 +39,7 @@ pub use repair::{
     RepairBudget, RepairCounters, RepairError, RepairMetrics, RepairSink, repair_blocks,
 };
 pub use retry::{RetryArticleSource, RetryPolicy};
+pub use stream::{StreamBoard, StreamFirstConfig};
 pub use yenc::{Decoded, YencMeta, decode_article};
 
 /// The answer to "is this article on the provider?", given without fetching

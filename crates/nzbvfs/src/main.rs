@@ -62,7 +62,7 @@ use atlas::config::UsenetServer;
 use nzbvfs_article::{
     A4fArticleSource, ArticleSource, AtlasArticleSource, DEFAULT_PIPELINE_DEPTH,
     DEFAULT_STAT_DEPTH, NzbNntpArticleSource, Presence, PriorityArticleSource, RepairSink,
-    RetryArticleSource, SourceConfig, apply_direct_caps,
+    RetryArticleSource, SourceConfig, StreamBoard, StreamFirstConfig, apply_direct_caps,
 };
 use nzbvfs_cache::{CacheConfig, Fetcher, SegmentCache};
 use nzbvfs_catalog::Catalog;
@@ -623,7 +623,9 @@ async fn run() -> io::Result<()> {
     }
     // WI-4501: urgent reads before read-ahead at the client's door. Off until
     // oversight's paced bench passes, and then the pre-WI-4501 path exactly.
-    let fetch_priority = env_flag("NZBVFS_FETCH_PRIORITY", false)?;
+    // Stream-first (WI-6419) ranks classes that only the wrapper honours.
+    let fetch_priority =
+        env_flag("NZBVFS_FETCH_PRIORITY", false)? || env_flag("NZBVFS_STREAM_FIRST", false)?;
     let source = if fetch_priority {
         let connections: usize = servers.iter().map(|s| s.connections() as usize).sum();
         let slots = match client {
@@ -964,6 +966,45 @@ async fn run() -> io::Result<()> {
     let ready_api: Option<Arc<dyn nzbvfs_ready::ReadyApi>> =
         ready.as_ref().map(|ready| ready.api());
 
+    // WI-6419, off unless NZBVFS_STREAM_FIRST=1: a requested or playing
+    // stream's read-ahead goes ahead of background reads of the served tree.
+    let streams = if env_flag("NZBVFS_STREAM_FIRST", false)? {
+        let defaults = StreamFirstConfig::default();
+        let config = StreamFirstConfig {
+            new_window: Duration::from_secs(env_u64(
+                "NZBVFS_STREAM_NEW_SECS",
+                defaults.new_window.as_secs(),
+            )?),
+            sustained_bytes: env_u64(
+                "NZBVFS_STREAM_SUSTAINED_MIB",
+                defaults.sustained_bytes / (1024 * 1024),
+            )? * 1024
+                * 1024,
+            scanners: scanner_addrs(&env::var("NZBVFS_STREAM_SCANNER_ADDRS").unwrap_or_default())?,
+            ..defaults
+        };
+        if config.scanners.is_empty() {
+            log::warn!(
+                "nzbvfs: NZBVFS_STREAM_SCANNER_ADDRS unset: library analysis is only ranked \
+                 behind a stream while Plex reports one playing"
+            );
+        }
+        let board = Arc::new(StreamBoard::new(config));
+        match ready.as_ref().and_then(|ready| ready.plex.clone()) {
+            Some(plex) => {
+                log::info!(
+                    "nzbvfs: stream-first on, Plex sessions from {}",
+                    plex.base_url
+                );
+                tokio::spawn(nzbvfs_ready::plex_sessions::watch(plex, board.clone()));
+            }
+            None => log::info!("nzbvfs: stream-first on, no Plex (NZBVFS_PLEX_URL unset)"),
+        }
+        Some(board)
+    } else {
+        None
+    };
+
     // WI-4500 POC, off unless NZBVFS_HTTP_LISTEN is set: the same tree over
     // read-only HTTP/WebDAV for an rclone mount. FUSE below stays the default.
     if let Some(listen) = env::var("NZBVFS_HTTP_LISTEN")
@@ -980,6 +1021,7 @@ async fn run() -> io::Result<()> {
             Arc::clone(&engine),
             listen.trim(),
             failures,
+            streams,
         )
         .await?;
         eprintln!("nzbvfs: HTTP/WebDAV listening on {addr}");
@@ -1270,6 +1312,22 @@ fn env_f64(name: &str, default: f64) -> io::Result<f64> {
         },
         Err(_) => Ok(default),
     }
+}
+
+/// Parse `NZBVFS_STREAM_SCANNER_ADDRS`: comma-separated IP addresses.
+fn scanner_addrs(value: &str) -> io::Result<Vec<std::net::IpAddr>> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            part.parse().map_err(|_| {
+                invalid(format!(
+                    "NZBVFS_STREAM_SCANNER_ADDRS: `{part}` is not an IP address"
+                ))
+            })
+        })
+        .collect()
 }
 
 fn env_u64(name: &str, default: u64) -> io::Result<u64> {

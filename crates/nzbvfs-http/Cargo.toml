@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 log = "0.4"
+nzbvfs-article.workspace = true
 nzbvfs-catalog.workspace = true
 nzbvfs-engine.workspace = true
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }

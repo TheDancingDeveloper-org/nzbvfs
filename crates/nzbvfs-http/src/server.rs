@@ -88,7 +88,8 @@ pub async fn serve(
         let library = library.clone();
         let config = config.clone();
         tokio::spawn(async move {
-            if let Err(error) = connection(stream, library, config).await {
+            let served = connection(stream, library, config);
+            if let Err(error) = nzbvfs_article::stream::from_peer(peer.ip(), served).await {
                 log::debug!("nzbvfs-http: {peer}: {error}");
             }
             drop(permit);

@@ -211,6 +211,10 @@ module where noted.
 | `NZBVFS_NNTP_PIPELINE` | `4` | Requests in flight per connection for `nzb-nntp`. Production: `1`. Pipelining measured slower. |
 | `NZBVFS_NNTP_STAT_DEPTH` | `64` | STATs one `nzb-nntp` lane sends before reading replies (1..=100), independent of the BODY pipeline. |
 | `NZBVFS_FETCH_PRIORITY` | off | `1` puts the priority wrapper in front of the client: urgent reads before read-ahead, a startup set on open, and a burst at the first read. Production: on. |
+| `NZBVFS_STREAM_FIRST` | off | `1` puts a requested stream ahead of background reads of the served tree (implies `NZBVFS_FETCH_PRIORITY`): read-ahead of files Plex reports playing (`/status/sessions`, needs `NZBVFS_PLEX_URL`) or just requested goes first; older unplayed files, such as library analysis, use idle slots only. A read someone waits on is never delayed. |
+| `NZBVFS_STREAM_SCANNER_ADDRS` | unset | Comma-separated client IPs that run library analysis as well as playback (the Plex host). Any other client is a viewer and is never put behind. Unset: analysis is only ranked behind while Plex reports a stream playing. |
+| `NZBVFS_STREAM_NEW_SECS` | 60 | How long after its first read a file counts as just requested. |
+| `NZBVFS_STREAM_SUSTAINED_MIB` | 256 | A file read this far without a pause counts as a stream with no Plex session (for example an Ether viewer). |
 | `NZBVFS_STARTUP_ARTICLES` | `4` | With priority on: how many articles after the one read are urgent on open. |
 | `NZBVFS_PREFETCH_CONCURRENCY` | `192` (0 without a cache) | Engine-wide read-ahead fetches in flight. |
 | `NZBVFS_PREFETCH_MAX_WINDOW_MIB` | `256` | Cap on one stream's read-ahead window. Production sets 64. (The comment above the constant in `main.rs` still says 16; the value is 256.) |
