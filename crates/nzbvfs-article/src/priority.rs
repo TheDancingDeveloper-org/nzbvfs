@@ -84,6 +84,13 @@ pub async fn with_live_class<F: Future>(live: LiveClass, future: F) -> F::Output
     LIVE.scope(live, CLASS.scope(class, future)).await
 }
 
+/// Whether the calling task is a ranked read-ahead ([`with_live_class`]):
+/// its article is wanted later, whatever class it queues in, so it must be
+/// kept. An intake check in the same class is not.
+pub fn is_read_ahead() -> bool {
+    LIVE.try_with(|_| ()).is_ok()
+}
+
 /// The class of the calling task; untagged work is urgent.
 pub fn current_class() -> FetchClass {
     CLASS.try_with(|class| *class).unwrap_or(FetchClass::Urgent)

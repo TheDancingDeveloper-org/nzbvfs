@@ -2682,4 +2682,62 @@ mod prefetch_tests {
         let (film, scan) = scan_then_film(Film::Promoted).await;
         assert!(film >= 30 && scan <= 6, "film {film}, scan {scan}");
     }
+
+    /// The deployed shape: the segment cache behind the source.
+    struct Cached(nzbvfs_cache::Fetcher<SlowSource>);
+
+    impl ArticleSource for Cached {
+        async fn fetch(&self, id: &MessageId, hint: SizeHint) -> Result<Decoded, ArticleError> {
+            self.0.get(id, hint).await
+        }
+
+        async fn exists(&self, _id: &MessageId) -> Presence {
+            Presence::Present
+        }
+    }
+
+    /// WI-6419: read-ahead ranked behind queues in the intake class, whose
+    /// checks are not cached. The read-ahead must be, or the player downloads
+    /// it all again.
+    #[tokio::test]
+    async fn read_ahead_ranked_behind_is_served_from_the_cache() {
+        use nzbvfs_article::priority::FetchClass;
+        // More than the fetcher keeps in memory.
+        const COUNT: usize = 40;
+        for class in [FetchClass::Intake, FetchClass::Background] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Arc::new(
+                nzbvfs_cache::SegmentCache::open(nzbvfs_cache::CacheConfig::new(
+                    dir.path().join("cache"),
+                    64 * 1024 * 1024,
+                ))
+                .unwrap(),
+            );
+            let source = Arc::new(Cached(nzbvfs_cache::Fetcher::new(
+                SlowSource::default(),
+                cache,
+            )));
+            let volume = sized_volume(source.clone(), 'a', COUNT);
+            volume.set_length(COUNT as u64 * ARTICLE).unwrap();
+            volume.attach_prefetch(&PrefetchPool::new(8));
+            volume.set_speculation("film", Arc::new(move || class));
+            let calls = || source.0.source().calls.load(Ordering::SeqCst);
+            let mut buf = vec![0u8; ARTICLE as usize];
+            volume.read_at(0, &mut buf).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while source.0.source().completed.load(Ordering::SeqCst) < COUNT {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("read-ahead never finished");
+            // Let the last insert land.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let fetched = calls();
+            for n in 1..COUNT {
+                volume.read_at(n as u64 * ARTICLE, &mut buf).await.unwrap();
+            }
+            assert_eq!(calls(), fetched, "{class:?} read-ahead was fetched again");
+        }
+    }
 }
