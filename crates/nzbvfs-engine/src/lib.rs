@@ -44,7 +44,9 @@ pub use layout::{
     nzb_password,
 };
 pub use member::Member;
-pub use prefetch::{PrefetchStats, SCALING_BUCKET, StreamStat, TTFB_BUCKETS_S, WasteCause};
+pub use prefetch::{
+    PrefetchStats, SCALING_BUCKET, Speculation, StreamStat, TTFB_BUCKETS_S, WasteCause,
+};
 pub use prewarm_glue::MemberFetcher;
 pub use recovery::{
     BACKGROUND_REPAIRS, Damage, NullRepairSink, ParityFileLayout, ParityLayout, RepairFailure,

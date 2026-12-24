@@ -277,6 +277,15 @@ impl<S: ByteSource> Volume<S> {
         }
     }
 
+    /// Rank this volume's speculative fetches (WI-6419).
+    pub fn set_speculation(&self, speculation: crate::prefetch::Speculation) {
+        if let Some(prefetch) = self.prefetch.get()
+            && let Ok(prefetch) = prefetch.lock()
+        {
+            prefetch.lane.set_speculation(speculation);
+        }
+    }
+
     /// Plan the background fetches for `[offset, end)` and the readahead
     /// window past it. Never waits.
     ///
@@ -2568,5 +2577,65 @@ mod prefetch_tests {
                 assert_eq!(burst[0].0, 10);
             }
         }
+    }
+
+    /// WI-6419: a scan's queued read-ahead must not delay a stream that is
+    /// requested after it, whether for a slot at the client or for a permit
+    /// of the prefetch budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_requested_stream_goes_ahead_of_a_scans_read_ahead() {
+        use nzbvfs_article::priority::FetchClass;
+        const SIZE: u64 = 750_000;
+        let done = Arc::new(Mutex::new(HashMap::new()));
+        let source = Arc::new(nzbvfs_article::PriorityArticleSource::new(
+            Slots {
+                gate: Arc::new(tokio::sync::Semaphore::new(4)),
+                done: done.clone(),
+            },
+            4,
+        ));
+        let pool = PrefetchPool::new(8)
+            .with_burst_at_read(true)
+            .with_startup_articles(4);
+        let open = |tag: char, class: FetchClass| {
+            let segments = (0..400)
+                .map(|i| SegmentRef {
+                    message_id: format!("<{tag}{i}@slots.test>"),
+                    number: i as u32 + 1,
+                    encoded_bytes: SIZE,
+                })
+                .collect();
+            let volume = Volume::new("v".into(), segments, source.clone()).unwrap();
+            volume.set_length(400 * SIZE).unwrap();
+            volume.attach_prefetch(&pool);
+            volume.set_speculation(Arc::new(move || class));
+            volume
+        };
+        let fetched = |tag: char, since: Instant| {
+            done.lock()
+                .unwrap()
+                .iter()
+                .filter(|(id, at)| id.starts_with(&format!("<{tag}")) && **at > since)
+                .count()
+        };
+        let mut buf = vec![0u8; 4096];
+        let scan = open('s', FetchClass::Background);
+        scan.read_at(0, &mut buf).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let requested = Instant::now();
+        let film = open('f', FetchClass::Readahead);
+        film.read_at(0, &mut buf).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let (film_fetched, scan_fetched) = (fetched('f', requested), fetched('s', requested));
+        // Four slots for ten one-second articles.
+        assert!(
+            film_fetched >= 30,
+            "film {film_fetched}, scan {scan_fetched}"
+        );
+        assert!(
+            scan_fetched <= 6,
+            "film {film_fetched}, scan {scan_fetched}"
+        );
+        drop(scan);
     }
 }

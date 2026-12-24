@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use nzbvfs_article::StreamBoard;
 use nzbvfs_catalog::{Catalog, CatalogError, EntryKind, ReadyBinding, ReadyFile, State};
 use nzbvfs_engine::{ArticleError, ByteSource, Engine, Member as EngineMember, ReadError};
 
@@ -224,6 +225,7 @@ pub struct CatalogLibrary<S: ByteSource> {
     pins: ReadyPins<S>,
     grace: Duration,
     failures: Option<Arc<dyn ReadyFailureSink>>,
+    streams: Option<Arc<StreamBoard>>,
 }
 
 impl<S: ByteSource> CatalogLibrary<S> {
@@ -237,7 +239,28 @@ impl<S: ByteSource> CatalogLibrary<S> {
             pins: Arc::new(Mutex::new(HashMap::new())),
             grace: READY_REBIND_GRACE,
             failures: None,
+            streams: None,
         }
+    }
+
+    /// Record reads on `board` and rank each file's read-ahead by it
+    /// (WI-6419).
+    pub fn with_stream_board(mut self, board: Arc<StreamBoard>) -> Self {
+        self.streams = Some(board);
+        self
+    }
+
+    /// Tie `reader`, serving `path`, to the stream board.
+    fn track(&self, reader: &mut CatalogReader<S>, path: &str) {
+        let Some(board) = &self.streams else {
+            return;
+        };
+        board.note_read(path, 0);
+        let (ranked, key) = (board.clone(), path.to_string());
+        reader
+            .member
+            .set_speculation(Arc::new(move || ranked.speculation_class(&key)));
+        reader.stream = Some((board.clone(), path.to_string()));
     }
 
     /// Report ready-path reads that fail for good to `sink` (WI-5513).
@@ -397,6 +420,7 @@ impl<S: ByteSource> CatalogLibrary<S> {
             .failures
             .clone()
             .map(|sink| (path.to_string(), binding, sink));
+        self.track(&mut reader, path);
         Ok(Some(Box::new(reader)))
     }
 
@@ -407,8 +431,11 @@ impl<S: ByteSource> CatalogLibrary<S> {
         member_id: Option<i64>,
         release_id: String,
         pin: Option<PinGuard<S>>,
+        path: &str,
     ) -> Box<dyn FileReader> {
-        Box::new(self.catalog_reader(member, size, member_id, release_id, pin))
+        let mut reader = self.catalog_reader(member, size, member_id, release_id, pin);
+        self.track(&mut reader, path);
+        Box::new(reader)
     }
 
     fn catalog_reader(
@@ -435,6 +462,7 @@ impl<S: ByteSource> CatalogLibrary<S> {
             runtime: self.runtime.clone(),
             _pin: pin,
             ready: None,
+            stream: None,
         }
     }
 
@@ -646,6 +674,7 @@ impl<S: ByteSource> Library for CatalogLibrary<S> {
                 Some(row.id),
                 release_id,
                 None,
+                path,
             )))
         })
     }
@@ -664,6 +693,8 @@ struct CatalogReader<S: ByteSource> {
     _pin: Option<PinGuard<S>>,
     /// A ready path's served path, binding and failure sink.
     ready: Option<(String, ReadyBinding, Arc<dyn ReadyFailureSink>)>,
+    /// The stream board and this reader's served path.
+    stream: Option<(Arc<StreamBoard>, String)>,
 }
 
 impl<S: ByteSource> FileReader for CatalogReader<S> {
@@ -677,8 +708,16 @@ impl<S: ByteSource> FileReader for CatalogReader<S> {
         buf: &'a mut [u8],
     ) -> BoxFuture<'a, Result<usize, LibraryError>> {
         Box::pin(async move {
+            if let Some((board, path)) = &self.stream {
+                board.note_read(path, 0);
+            }
             match self.member.read_at(offset, buf).await {
-                Ok(read) => Ok(read),
+                Ok(read) => {
+                    if let Some((board, path)) = &self.stream {
+                        board.note_read(path, read as u64);
+                    }
+                    Ok(read)
+                }
                 Err(error) => {
                     log::warn!(
                         "nzbvfs-http: read title_id={} release={} offset={offset} len={} failed: {error}",

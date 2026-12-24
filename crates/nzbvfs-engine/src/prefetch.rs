@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use nzbvfs_article::priority::FetchClass;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
@@ -100,6 +101,7 @@ struct LaneMeta {
     ctl: std::sync::Weak<AtomicU64>,
     active: std::sync::Weak<AtomicBool>,
     since: std::time::Instant,
+    behind: std::sync::Weak<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -121,6 +123,10 @@ struct Counters {
 #[derive(Clone)]
 pub(crate) struct PrefetchPool {
     permits: Arc<Semaphore>,
+    /// Permits of their own for lanes behind the streams (WI-6419): their
+    /// fetches wait in the priority wrapper holding one, so they must not
+    /// hold the ones a requested stream needs.
+    behind: [Arc<Semaphore>; 2],
     capacity: usize,
     counters: Arc<Counters>,
     /// The furthest readahead window a run may grow to, in bytes.
@@ -245,6 +251,7 @@ impl PrefetchPool {
         let capacity = capacity.max(1);
         PrefetchPool {
             permits: Arc::new(Semaphore::new(capacity)),
+            behind: std::array::from_fn(|_| Arc::new(Semaphore::new(capacity))),
             capacity,
             counters: Arc::new(Counters::default()),
             max_window: DEFAULT_MAX_WINDOW,
@@ -476,7 +483,11 @@ impl PrefetchPool {
                 let busy = l
                     .active
                     .upgrade()
-                    .is_some_and(|a| a.load(Ordering::Relaxed));
+                    .is_some_and(|a| a.load(Ordering::Relaxed))
+                    && !l
+                        .behind
+                        .upgrade()
+                        .is_some_and(|b| b.load(Ordering::Relaxed));
                 if !busy && !mine {
                     continue;
                 }
@@ -647,6 +658,15 @@ impl PrefetchPool {
         out
     }
 
+    /// The semaphore a lane of this speculation class draws from.
+    fn budget(&self, class: Option<FetchClass>) -> &Arc<Semaphore> {
+        match class {
+            Some(FetchClass::Intake) => &self.behind[0],
+            Some(FetchClass::Background) => &self.behind[1],
+            _ => &self.permits,
+        }
+    }
+
     /// Take a lane out of the startup queue once it has no startup job left.
     fn settle_startup(&self, state: &mut LaneState) {
         if state.jobs.keys().any(|key| key.0 == CLASS_STARTUP) {
@@ -668,6 +688,7 @@ impl PrefetchPool {
         let delivered = Arc::new(AtomicU64::new(0));
         let rate = state.rate.clone();
         let active = state.active.clone();
+        let behind = state.behind.clone();
         let ctl = state.ctl.clone();
         let mut lanes = self
             .lanes
@@ -682,6 +703,7 @@ impl PrefetchPool {
             rate: Arc::downgrade(&rate),
             ctl: Arc::downgrade(&ctl),
             active: Arc::downgrade(&active),
+            behind: Arc::downgrade(&behind),
             since: std::time::Instant::now(),
         });
         drop(lanes);
@@ -742,6 +764,10 @@ struct LaneState {
     rate: Arc<AtomicU64>,
     /// Mirrors `feeding`, for the pool's fair-share count.
     active: Arc<AtomicBool>,
+    /// Ranks this lane's speculation (WI-6419); `None` is stream-first off.
+    speculation: Option<Speculation>,
+    /// The lane ranks behind the requested streams now.
+    behind: Arc<AtomicBool>,
     /// Bytes this stream has fetched ahead and the reader has not yet taken.
     ready: Arc<AtomicU64>,
     /// The stream's in-flight target from the buffer loop (0 = not seeded).
@@ -819,6 +845,11 @@ pub const CLASS_HEAD: u8 = 2;
 /// Queue class of ordinary readahead.
 pub const CLASS_STREAM: u8 = 3;
 
+/// Answers, at the time a fetch starts, the class of a file's speculation:
+/// [`FetchClass::Readahead`] for a playing or requested stream, a lower class
+/// for work behind it.
+pub type Speculation = Arc<dyn Fn() -> FetchClass + Send + Sync>;
+
 /// One stream's queue of planned fetches.
 pub(crate) struct Lane {
     pool: PrefetchPool,
@@ -851,6 +882,14 @@ impl Lane {
             ready.load(Ordering::Relaxed),
             &ctl,
         );
+    }
+
+    /// Rank this lane's fetches by `speculation` (WI-6419).
+    pub fn set_speculation(&self, speculation: Speculation) {
+        let behind = is_behind(Some(speculation()));
+        let mut state = lock(&self.state);
+        state.behind.store(behind, Ordering::Relaxed);
+        state.speculation = Some(speculation);
     }
 
     /// The stream's measured read rate, bytes per second: its fair-share weight.
@@ -999,6 +1038,20 @@ impl Drop for Lane {
     }
 }
 
+fn is_behind(class: Option<FetchClass>) -> bool {
+    matches!(class, Some(FetchClass::Intake | FetchClass::Background))
+}
+
+/// The lane's speculation class now; also records whether it is behind.
+fn rank(state: &Mutex<LaneState>) -> Option<FetchClass> {
+    let speculation = lock(state).speculation.clone();
+    let class = speculation.map(|speculation| speculation());
+    lock(state)
+        .behind
+        .store(is_behind(class), Ordering::Relaxed);
+    class
+}
+
 /// Start the lane's fetches one permit at a time, until it is empty.
 async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, source: Arc<S>) {
     let counters = pool.counters.clone();
@@ -1034,7 +1087,21 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
         }
         // WI-4504: a startup job waits for every older open's startup set to
         // be dispatched, so the first stream to open starts first.
-        loop {
+        let ranked = rank(&state);
+        if is_behind(ranked) {
+            // A lane behind the streams neither waits for the start-up queue
+            // nor holds a place in it.
+            let seq = lock(&state).open_seq.take();
+            if let Some(seq) = seq {
+                pool.startup_open
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .1
+                    .remove(&seq);
+                pool.startup_changed.notify_waiters();
+            }
+        }
+        while !is_behind(ranked) {
             let changed = pool.startup_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
@@ -1067,7 +1134,25 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
         // Wait for the permit first and take the job after, so a seek that
         // cleared the lane meanwhile spends nothing. The semaphore is never
         // closed; if it were, the lane would simply stop.
-        let permit = pool.permits.clone().acquire_owned().await.ok();
+        // A lane's rank can change while it waits (a session appears). The
+        // wait keeps its place in the queue unless the lane must move to
+        // another budget.
+        let budget = pool.budget(ranked).clone();
+        let acquire = budget.clone().acquire_owned();
+        tokio::pin!(acquire);
+        let permit = loop {
+            tokio::select! {
+                permit = &mut acquire => break Some(permit.ok()),
+                () = tokio::time::sleep(std::time::Duration::from_millis(250)), if ranked.is_some() => {
+                    if !Arc::ptr_eq(pool.budget(rank(&state)), &budget) {
+                        break None;
+                    }
+                }
+            }
+        };
+        let Some(permit) = permit else {
+            continue;
+        };
         // A read waiting on an article of its own goes first: stand back
         // while it waits and the budget already has the bound in flight.
         loop {
@@ -1079,7 +1164,10 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
                 .jobs
                 .first_key_value()
                 .is_none_or(|(key, _)| key.0 <= CLASS_BURST);
+            // With stream-first on, the priority wrapper already puts a
+            // waiting read ahead of every speculative fetch.
             if burst_next
+                || ranked.is_some()
                 || pool.readers.waiting.load(Ordering::SeqCst) == 0
                 || counters.in_flight.load(Ordering::Relaxed) < READ_PRIORITY_BOUND
             {
@@ -1134,12 +1222,14 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
             // Nobody waits on this article yet: tell the fetch-priority
             // wrapper (NZBVFS_FETCH_PRIORITY) it is read-ahead. The open-time
             // burst and head are wanted by the reader's next probe: urgent.
-            let class = if class == CLASS_STARTUP
-                || (class <= CLASS_HEAD && timing.startup_articles == 0)
-            {
-                nzbvfs_article::FetchClass::Urgent
-            } else {
-                nzbvfs_article::FetchClass::Readahead
+            let class = match ranked {
+                Some(behind) if is_behind(ranked) => behind,
+                _ if class == CLASS_STARTUP
+                    || (class <= CLASS_HEAD && timing.startup_articles == 0) =>
+                {
+                    FetchClass::Urgent
+                }
+                _ => FetchClass::Readahead,
             };
             let fetched =
                 nzbvfs_article::priority::with_class(class, source.fetch(&id, hint)).await;
