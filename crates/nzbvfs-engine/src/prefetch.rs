@@ -464,7 +464,38 @@ impl PrefetchPool {
     fn lane_cap(&self, ctl: &Arc<AtomicU64>) -> u64 {
         if !self.fair_share {
             // Exactly the pre-WI-4497 cap (63287433).
-            let streams = self.counters.streams.load(Ordering::Relaxed).max(1) as usize;
+            // Lanes behind the streams (WI-6419) take no share from a stream.
+            let mut behind = 0;
+            let lanes = self
+                .lanes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mine_behind = lanes.iter().any(|l| {
+                l.ctl.upgrade().is_some_and(|c| Arc::ptr_eq(&c, ctl))
+                    && l.behind
+                        .upgrade()
+                        .is_some_and(|b| b.load(Ordering::Relaxed))
+            });
+            if !mine_behind {
+                behind = lanes
+                    .iter()
+                    .filter(|l| {
+                        l.active
+                            .upgrade()
+                            .is_some_and(|a| a.load(Ordering::Relaxed))
+                            && l.behind
+                                .upgrade()
+                                .is_some_and(|b| b.load(Ordering::Relaxed))
+                    })
+                    .count() as u64;
+            }
+            drop(lanes);
+            let streams = self
+                .counters
+                .streams
+                .load(Ordering::Relaxed)
+                .saturating_sub(behind)
+                .max(1) as usize;
             return self.stream_inflight.min((self.capacity / streams).max(1)) as u64;
         }
         let capacity = self.capacity as u64;
@@ -764,8 +795,10 @@ struct LaneState {
     rate: Arc<AtomicU64>,
     /// Mirrors `feeding`, for the pool's fair-share count.
     active: Arc<AtomicBool>,
-    /// Ranks this lane's speculation (WI-6419); `None` is stream-first off.
-    speculation: Option<Speculation>,
+    /// Ranks this lane's speculation (WI-6419), one per served path that
+    /// reads it: a season pack's episodes share volumes. The best wins.
+    /// Empty is stream-first off.
+    speculation: Vec<(String, Speculation)>,
     /// The lane ranks behind the requested streams now.
     behind: Arc<AtomicBool>,
     /// Bytes this stream has fetched ahead and the reader has not yet taken.
@@ -884,12 +917,15 @@ impl Lane {
         );
     }
 
-    /// Rank this lane's fetches by `speculation` (WI-6419).
-    pub fn set_speculation(&self, speculation: Speculation) {
-        let behind = is_behind(Some(speculation()));
-        let mut state = lock(&self.state);
-        state.behind.store(behind, Ordering::Relaxed);
-        state.speculation = Some(speculation);
+    /// Rank this lane's fetches by `speculation` for the reader `key`
+    /// (WI-6419), replacing that key's earlier one.
+    pub fn set_speculation(&self, key: &str, speculation: Speculation) {
+        {
+            let mut state = lock(&self.state);
+            state.speculation.retain(|(known, _)| known != key);
+            state.speculation.push((key.to_string(), speculation));
+        }
+        rank(&self.state);
     }
 
     /// The stream's measured read rate, bytes per second: its fair-share weight.
@@ -1045,7 +1081,15 @@ fn is_behind(class: Option<FetchClass>) -> bool {
 /// The lane's speculation class now; also records whether it is behind.
 fn rank(state: &Mutex<LaneState>) -> Option<FetchClass> {
     let speculation = lock(state).speculation.clone();
-    let class = speculation.map(|speculation| speculation());
+    let class = speculation
+        .iter()
+        .map(|(_, speculation)| speculation())
+        .min_by_key(|class| match class {
+            FetchClass::Urgent => 0,
+            FetchClass::Readahead => 1,
+            FetchClass::Intake => 2,
+            FetchClass::Background => 3,
+        });
     lock(state)
         .behind
         .store(is_behind(class), Ordering::Relaxed);
@@ -1076,6 +1120,7 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
             let freed = pool.freed.notified();
             tokio::pin!(freed);
             freed.as_mut().enable();
+            rank(&state);
             if lane_inflight.load(Ordering::Relaxed) < pool.lane_cap(&lane_ctl) {
                 break;
             }
@@ -1175,6 +1220,7 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
             }
             changed.await;
         }
+        let lane = state.clone();
         // Take the job and start its fetch under one lock: a seek that clears
         // the lane either sees this fetch in `running` and aborts it, or runs
         // before the job is taken and the job is never started.
@@ -1209,6 +1255,7 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
         };
         let source = source.clone();
         let timing = pool.clone();
+        let lane = lane.clone();
         let track = (class == CLASS_STARTUP).then(|| state.startup.clone());
         let landed = state.landed.clone();
         let (lane_rate, lane_ready, lane_ctl) =
@@ -1231,8 +1278,14 @@ async fn feed<S: ByteSource>(pool: PrefetchPool, state: Arc<Mutex<LaneState>>, s
                 }
                 _ => FetchClass::Readahead,
             };
-            let fetched =
-                nzbvfs_article::priority::with_class(class, source.fetch(&id, hint)).await;
+            let fetch = source.fetch(&id, hint);
+            // A ranked read-ahead still queued follows the lane's rank.
+            let fetched = if ranked.is_some() && class != FetchClass::Urgent {
+                let live = Arc::new(move || rank(&lane).unwrap_or(class));
+                nzbvfs_article::priority::with_live_class(live, fetch).await
+            } else {
+                nzbvfs_article::priority::with_class(class, fetch).await
+            };
             if let Ok(decoded) = fetched {
                 lock_landed(&landed).insert(index);
                 timing.record_latency(started.elapsed());
@@ -1257,6 +1310,24 @@ mod tests {
     use nzbvfs_article::Presence;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+
+    /// WI-6419: with fair share off (the deployed setting), analysed files
+    /// behind the streams do not shrink a playing stream's cap.
+    #[test]
+    fn lanes_behind_do_not_shrink_a_streams_legacy_cap() {
+        let pool = PrefetchPool::new(120).with_fair_share(false);
+        let film = pool.lane();
+        let scans: Vec<Lane> = (0..40).map(|_| pool.lane()).collect();
+        for (n, lane) in scans.iter().enumerate() {
+            lane.set_speculation(&n.to_string(), Arc::new(|| FetchClass::Background));
+            lock(&lane.state).active.store(true, Ordering::Relaxed);
+        }
+        film.set_speculation("film", Arc::new(|| FetchClass::Readahead));
+        lock(&film.state).active.store(true, Ordering::Relaxed);
+        pool.set_streams_for_test(41);
+        let ctl = lock(&film.state).ctl.clone();
+        assert_eq!(pool.lane_cap(&ctl), 120);
+    }
 
     /// A source whose fetches never finish, so each started fetch stays in
     /// flight until its task is aborted.

@@ -980,8 +980,15 @@ async fn run() -> io::Result<()> {
                 defaults.sustained_bytes / (1024 * 1024),
             )? * 1024
                 * 1024,
+            scanners: scanner_addrs(&env::var("NZBVFS_STREAM_SCANNER_ADDRS").unwrap_or_default())?,
             ..defaults
         };
+        if config.scanners.is_empty() {
+            log::warn!(
+                "nzbvfs: NZBVFS_STREAM_SCANNER_ADDRS unset: library analysis is only ranked \
+                 behind a stream while Plex reports one playing"
+            );
+        }
         let board = Arc::new(StreamBoard::new(config));
         match ready.as_ref().and_then(|ready| ready.plex.clone()) {
             Some(plex) => {
@@ -1305,6 +1312,22 @@ fn env_f64(name: &str, default: f64) -> io::Result<f64> {
         },
         Err(_) => Ok(default),
     }
+}
+
+/// Parse `NZBVFS_STREAM_SCANNER_ADDRS`: comma-separated IP addresses.
+fn scanner_addrs(value: &str) -> io::Result<Vec<std::net::IpAddr>> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            part.parse().map_err(|_| {
+                invalid(format!(
+                    "NZBVFS_STREAM_SCANNER_ADDRS: `{part}` is not an IP address"
+                ))
+            })
+        })
+        .collect()
 }
 
 fn env_u64(name: &str, default: u64) -> io::Result<u64> {

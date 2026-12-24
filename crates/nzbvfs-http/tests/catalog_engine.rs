@@ -85,7 +85,7 @@ async fn catalogue_files_are_served_byte_exact_through_the_engine() {
         &[server],
         SourceConfig::default(),
     ));
-    let engine = Arc::new(Engine::with_default_capacity(source));
+    let engine = Arc::new(Engine::with_default_capacity(source).with_prefetch(4));
     let opened = engine.open("http", &nzb).await.unwrap();
 
     let catalog = Catalog::open_in_memory().unwrap();
@@ -148,8 +148,10 @@ async fn catalogue_files_are_served_byte_exact_through_the_engine() {
     let (status, body, _) = get(addr, "GET", PATH, None).await;
     assert_eq!(status, 200);
     assert_eq!(body, data);
-    // WI-6419: the server's reads reach the stream board.
+    // WI-6419: the server's reads reach the stream board, and the engine asks
+    // it for the file's rank.
     assert!(board.active());
+    assert!(board.classifications() > 0, "set_speculation never called");
     assert_eq!(
         board.speculation_class(PATH),
         nzbvfs_article::FetchClass::Readahead

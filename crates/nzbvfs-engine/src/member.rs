@@ -92,10 +92,11 @@ impl<S: ByteSource> Member<S> {
     }
 
     /// Rank the speculative fetches of this member's volumes (WI-6419):
-    /// `speculation` is asked as each fetch starts.
-    pub fn set_speculation(&self, speculation: crate::prefetch::Speculation) {
+    /// `speculation` is asked as each fetch starts. `key` names the reader:
+    /// volumes shared by several keys take the best of their answers.
+    pub fn set_speculation(&self, key: &str, speculation: crate::prefetch::Speculation) {
         for volume in &self.volumes {
-            volume.set_speculation(speculation.clone());
+            volume.set_speculation(key, speculation.clone());
         }
     }
 

@@ -278,11 +278,11 @@ impl<S: ByteSource> Volume<S> {
     }
 
     /// Rank this volume's speculative fetches (WI-6419).
-    pub fn set_speculation(&self, speculation: crate::prefetch::Speculation) {
+    pub fn set_speculation(&self, key: &str, speculation: crate::prefetch::Speculation) {
         if let Some(prefetch) = self.prefetch.get()
             && let Ok(prefetch) = prefetch.lock()
         {
-            prefetch.lane.set_speculation(speculation);
+            prefetch.lane.set_speculation(key, speculation);
         }
     }
 
@@ -2579,11 +2579,18 @@ mod prefetch_tests {
         }
     }
 
-    /// WI-6419: a scan's queued read-ahead must not delay a stream that is
-    /// requested after it, whether for a slot at the client or for a permit
-    /// of the prefetch budget.
-    #[tokio::test(start_paused = true)]
-    async fn a_requested_stream_goes_ahead_of_a_scans_read_ahead() {
+    #[derive(Clone, Copy)]
+    enum Film {
+        Requested,
+        /// Another reader of the same volume is a scan, ranked after it.
+        SharedWithAScan,
+        /// Opened as background, promoted 3 s later.
+        Promoted,
+    }
+
+    /// A scan and then a film on four slots: how many articles each fetched
+    /// in the ten seconds after the film was requested (or promoted).
+    async fn scan_then_film(kind: Film) -> (usize, usize) {
         use nzbvfs_article::priority::FetchClass;
         const SIZE: u64 = 750_000;
         let done = Arc::new(Mutex::new(HashMap::new()));
@@ -2597,7 +2604,7 @@ mod prefetch_tests {
         let pool = PrefetchPool::new(8)
             .with_burst_at_read(true)
             .with_startup_articles(4);
-        let open = |tag: char, class: FetchClass| {
+        let open = |tag: char| {
             let segments = (0..400)
                 .map(|i| SegmentRef {
                     message_id: format!("<{tag}{i}@slots.test>"),
@@ -2608,7 +2615,6 @@ mod prefetch_tests {
             let volume = Volume::new("v".into(), segments, source.clone()).unwrap();
             volume.set_length(400 * SIZE).unwrap();
             volume.attach_prefetch(&pool);
-            volume.set_speculation(Arc::new(move || class));
             volume
         };
         let fetched = |tag: char, since: Instant| {
@@ -2618,24 +2624,62 @@ mod prefetch_tests {
                 .filter(|(id, at)| id.starts_with(&format!("<{tag}")) && **at > since)
                 .count()
         };
+        let playing = Arc::new(std::sync::atomic::AtomicBool::new(!matches!(
+            kind,
+            Film::Promoted
+        )));
         let mut buf = vec![0u8; 4096];
-        let scan = open('s', FetchClass::Background);
+        let scan = open('s');
+        scan.set_speculation("scan", Arc::new(|| FetchClass::Background));
         scan.read_at(0, &mut buf).await.unwrap();
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let requested = Instant::now();
-        let film = open('f', FetchClass::Readahead);
+        let mut since = Instant::now();
+        let film = open('f');
+        let flag = playing.clone();
+        film.set_speculation(
+            "film",
+            Arc::new(move || {
+                if flag.load(Ordering::SeqCst) {
+                    FetchClass::Readahead
+                } else {
+                    FetchClass::Background
+                }
+            }),
+        );
+        if matches!(kind, Film::SharedWithAScan) {
+            film.set_speculation("episode 2", Arc::new(|| FetchClass::Background));
+        }
         film.read_at(0, &mut buf).await.unwrap();
+        if matches!(kind, Film::Promoted) {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            playing.store(true, Ordering::SeqCst);
+            since = Instant::now();
+        }
         tokio::time::sleep(Duration::from_secs(10)).await;
-        let (film_fetched, scan_fetched) = (fetched('f', requested), fetched('s', requested));
-        // Four slots for ten one-second articles.
-        assert!(
-            film_fetched >= 30,
-            "film {film_fetched}, scan {scan_fetched}"
-        );
-        assert!(
-            scan_fetched <= 6,
-            "film {film_fetched}, scan {scan_fetched}"
-        );
+        let counts = (fetched('f', since), fetched('s', since));
         drop(scan);
+        counts
+    }
+
+    /// WI-6419: a scan's queued read-ahead must not delay a stream that is
+    /// requested after it, whether for a slot at the client or for a permit
+    /// of the prefetch budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_requested_stream_goes_ahead_of_a_scans_read_ahead() {
+        let (film, scan) = scan_then_film(Film::Requested).await;
+        // Four slots for ten one-second articles.
+        assert!(film >= 30 && scan <= 6, "film {film}, scan {scan}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_volume_takes_its_best_readers_rank() {
+        let (film, scan) = scan_then_film(Film::SharedWithAScan).await;
+        assert!(film >= 30 && scan <= 6, "film {film}, scan {scan}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_promoted_stream_takes_its_queued_read_ahead_with_it() {
+        let (film, scan) = scan_then_film(Film::Promoted).await;
+        assert!(film >= 30 && scan <= 6, "film {film}, scan {scan}");
     }
 }

@@ -67,6 +67,7 @@ pub async fn watch(config: PlexConfig, board: Arc<StreamBoard>) {
         match tokio::task::spawn_blocking(move || fetch(&asker, &asked)).await {
             Ok(Ok(paths)) => {
                 failing = false;
+                board.report_blind(false);
                 if board.report_playing(&paths) {
                     log::info!("stream-first: Plex is playing {}", paths.join(", "));
                 }
@@ -76,6 +77,7 @@ pub async fn watch(config: PlexConfig, board: Arc<StreamBoard>) {
                     log::warn!("stream-first: cannot read Plex sessions: {error}");
                 }
                 failing = true;
+                board.report_blind(true);
             }
             Err(error) => log::warn!("stream-first: sessions task failed: {error}"),
         }
@@ -137,6 +139,7 @@ mod tests {
         };
         let board = Arc::new(StreamBoard::new(StreamFirstConfig {
             new_window: Duration::ZERO,
+            scanners: vec![std::net::Ipv4Addr::LOCALHOST.into()],
             ..StreamFirstConfig::default()
         }));
         let path = "/ready/Movies/A (2016)/A.mkv";

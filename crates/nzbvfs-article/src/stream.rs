@@ -3,19 +3,29 @@
 //! work.
 //!
 //! Over WebDAV a player's reads and a library scanner's look alike, so a file
-//! is ranked from two signals:
+//! is ranked from what is known:
 //!
 //! * **Playing.** A media server reports a session on the file (Plex
-//!   `/status/sessions`). The signal is authoritative but late: it appears
-//!   seconds after the first read.
-//! * **Requested.** The file was first read within `new_window` (the instant
-//!   signal, before any session exists), or has been read steadily for more
+//!   `/status/sessions`). Authoritative but late: it appears seconds after
+//!   the first read.
+//! * **Viewer.** The file was opened by a client that is not one of the
+//!   `scanners` (the hosts that also run library analysis), for example
+//!   Ether. It needs no session.
+//! * **Requested.** A scanner's file first read within `new_window` (the
+//!   instant signal, before any session exists), or read steadily for more
 //!   than `sustained_bytes`, which a scan does not.
-//! * **Background.** Everything else.
+//! * **Background.** The rest of the scanners' files.
+//!
+//! A file is only ever put in the background on positive evidence. With no
+//! `scanners` configured nobody can be told from a viewer, so no file being
+//! read is; nor is any while sessions cannot be read.
 //!
 //! Only speculation is ranked. A read someone is blocked on stays urgent.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -24,7 +34,16 @@ use tokio::time::Instant;
 
 use crate::priority::FetchClass;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+tokio::task_local! {
+    static PEER: IpAddr;
+}
+
+/// Run `future`, a client connection, with `peer` as the reader's address.
+pub async fn from_peer<F: Future>(peer: IpAddr, future: F) -> F::Output {
+    PEER.scope(peer.to_canonical(), future).await
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamFirstConfig {
     /// How long after its first read a file counts as just requested.
     pub new_window: Duration,
@@ -35,6 +54,9 @@ pub struct StreamFirstConfig {
     pub idle: Duration,
     /// How long a reported session is believed after its last report.
     pub playing_hold: Duration,
+    /// The addresses whose reads may be library analysis (the media server).
+    /// Any other client is a viewer.
+    pub scanners: Vec<IpAddr>,
 }
 
 impl Default for StreamFirstConfig {
@@ -44,6 +66,7 @@ impl Default for StreamFirstConfig {
             sustained_bytes: 256 * 1024 * 1024,
             idle: Duration::from_secs(60),
             playing_hold: Duration::from_secs(15),
+            scanners: Vec::new(),
         }
     }
 }
@@ -52,6 +75,7 @@ struct Seen {
     first: Instant,
     last: Instant,
     bytes: u64,
+    viewer: bool,
 }
 
 #[derive(Default)]
@@ -59,6 +83,8 @@ struct Board {
     files: HashMap<String, Seen>,
     /// Path to the instant its session report expires.
     playing: HashMap<String, Instant>,
+    /// The media server's sessions cannot be read.
+    blind: bool,
 }
 
 impl Board {
@@ -75,6 +101,7 @@ pub struct StreamBoard {
     config: StreamFirstConfig,
     board: Mutex<Board>,
     requested: Notify,
+    asked: AtomicU64,
 }
 
 impl StreamBoard {
@@ -83,6 +110,7 @@ impl StreamBoard {
             config,
             board: Mutex::default(),
             requested: Notify::new(),
+            asked: AtomicU64::new(0),
         }
     }
 
@@ -93,6 +121,10 @@ impl StreamBoard {
     /// `path` was opened (`bytes` 0) or `bytes` more of it were read.
     pub fn note_read(&self, path: &str, bytes: u64) {
         let now = Instant::now();
+        let viewer = !self.config.scanners.is_empty()
+            && PEER
+                .try_with(|peer| !self.config.scanners.contains(peer))
+                .unwrap_or(false);
         let new = {
             let mut board = self.lock();
             board.prune(now, self.config.idle);
@@ -100,6 +132,7 @@ impl StreamBoard {
                 Some(seen) => {
                     seen.last = now;
                     seen.bytes = seen.bytes.saturating_add(bytes);
+                    seen.viewer |= viewer;
                     false
                 }
                 None => {
@@ -107,6 +140,7 @@ impl StreamBoard {
                         first: now,
                         last: now,
                         bytes,
+                        viewer,
                     };
                     board.files.insert(path.to_string(), seen);
                     true
@@ -144,25 +178,42 @@ impl StreamBoard {
         changed
     }
 
+    /// Whether the media server's sessions can be read. While they cannot,
+    /// no file being read is put in the background.
+    pub fn report_blind(&self, blind: bool) {
+        self.lock().blind = blind;
+    }
+
+    /// How many times a fetch has asked for a class.
+    pub fn classifications(&self) -> u64 {
+        self.asked.load(Ordering::Relaxed)
+    }
+
     /// The class for `path`'s speculative fetches now.
     pub fn speculation_class(&self, path: &str) -> FetchClass {
+        self.asked.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let mut board = self.lock();
         board.prune(now, self.config.idle);
         if board.playing.contains_key(path) {
             return FetchClass::Readahead;
         }
-        let requested = board.files.get(path).is_some_and(|seen| {
-            now.saturating_duration_since(seen.first) < self.config.new_window
-                || seen.bytes >= self.config.sustained_bytes
-        });
+        let Some(seen) = board.files.get(path) else {
+            return FetchClass::Background;
+        };
+        if seen.viewer || board.blind {
+            return FetchClass::Readahead;
+        }
+        let requested = self.config.scanners.is_empty()
+            || now.saturating_duration_since(seen.first) < self.config.new_window
+            || seen.bytes >= self.config.sustained_bytes;
         if !requested {
             FetchClass::Background
-        } else if board.playing.is_empty() {
+        } else if board.playing.is_empty() && !board.files.values().any(|seen| seen.viewer) {
             FetchClass::Readahead
         } else {
             // Perhaps a second viewer the server has not reported yet: a
-            // minimum share, behind the streams known to be playing.
+            // minimum share, behind the streams known to be watched.
             FetchClass::Intake
         }
     }
@@ -172,8 +223,47 @@ impl StreamBoard {
 mod tests {
     use super::*;
 
+    const SCANNER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1));
+    const ETHER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2));
+
     fn board() -> StreamBoard {
-        StreamBoard::new(StreamFirstConfig::default())
+        StreamBoard::new(StreamFirstConfig {
+            scanners: vec![SCANNER],
+            ..StreamFirstConfig::default()
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_viewer_without_a_session_outranks_scans() {
+        let board = board();
+        from_peer(ETHER, async { board.note_read("/film", 0) }).await;
+        for _ in 0..9 {
+            after(10).await;
+            from_peer(ETHER, async { board.note_read("/film", 1) }).await;
+        }
+        from_peer(SCANNER, async { board.note_read("/scan", 0) }).await;
+        assert_eq!(board.speculation_class("/film"), FetchClass::Readahead);
+        assert_eq!(board.speculation_class("/scan"), FetchClass::Intake);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_read_is_demoted_without_evidence() {
+        let unconfigured = StreamBoard::default();
+        unconfigured.note_read("/film", 0);
+        keep(&unconfigured, "/film", 90).await;
+        unconfigured.note_read("/new", 0);
+        assert_eq!(
+            unconfigured.speculation_class("/film"),
+            FetchClass::Readahead
+        );
+
+        let blind = board();
+        blind.note_read("/film", 0);
+        keep(&blind, "/film", 90).await;
+        blind.report_blind(true);
+        assert_eq!(blind.speculation_class("/film"), FetchClass::Readahead);
+        blind.report_blind(false);
+        assert_eq!(blind.speculation_class("/film"), FetchClass::Background);
     }
 
     async fn after(secs: u64) {

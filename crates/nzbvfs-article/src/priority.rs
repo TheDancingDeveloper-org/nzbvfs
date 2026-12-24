@@ -66,6 +66,24 @@ pub async fn with_class<F: Future>(class: FetchClass, future: F) -> F::Output {
     CLASS.scope(class, future).await
 }
 
+/// A class that may change while a fetch waits for a slot (WI-6419).
+pub type LiveClass = Arc<dyn Fn() -> FetchClass + Send + Sync>;
+
+tokio::task_local! {
+    static LIVE: LiveClass;
+}
+
+/// How often a queued fetch with a [`LiveClass`] asks for it again.
+const RECLASS_EVERY: Duration = Duration::from_millis(250);
+
+/// Like [`with_class`], but a fetch still queued moves to the queue of the
+/// class `live` answers now, so a promoted stream's read-ahead does not stay
+/// behind.
+pub async fn with_live_class<F: Future>(live: LiveClass, future: F) -> F::Output {
+    let class = live();
+    LIVE.scope(live, CLASS.scope(class, future)).await
+}
+
 /// The class of the calling task; untagged work is urgent.
 pub fn current_class() -> FetchClass {
     CLASS.try_with(|class| *class).unwrap_or(FetchClass::Urgent)
@@ -315,6 +333,31 @@ impl Shared {
             intake_min: (self.slots / 4).max(1),
             cap: self.cap(&state),
         }
+    }
+
+    /// Move a queued entry to the queue of `class`.
+    fn requeue(&self, entry: &Arc<Entry>, class: FetchClass) {
+        let to = match class {
+            FetchClass::Urgent | FetchClass::Readahead => QUEUED,
+            FetchClass::Intake => IN_QUEUED,
+            FetchClass::Background => BG_QUEUED,
+        };
+        let mut state = self.lock();
+        let from = entry.phase.load(Ordering::SeqCst);
+        if !queued(from) || from == to {
+            return;
+        }
+        let seq = entry.seq;
+        state.queue.retain(|entry| entry.seq != seq);
+        state.intake_queue.retain(|entry| entry.seq != seq);
+        state.bg_queue.retain(|entry| entry.seq != seq);
+        entry.phase.store(to, Ordering::SeqCst);
+        match to {
+            QUEUED => state.queue.push_back(entry.clone()),
+            IN_QUEUED => state.intake_queue.push_back(entry.clone()),
+            _ => state.bg_queue.push_back(entry.clone()),
+        }
+        self.pump(&mut state);
     }
 
     /// Admit queued work while there is room: read-ahead first, oldest
@@ -736,8 +779,15 @@ impl<S: ArticleSource> PriorityArticleSource<S> {
         let mut trace = TraceGuard::start(current_class());
         // A queued read-ahead waits here until a slot frees or a reader
         // promotes it. Dropping the future in this loop is a cancellation.
+        let live = LIVE.try_with(Arc::clone).ok();
         while queued(entry.phase.load(Ordering::SeqCst)) {
-            entry.wake.notified().await;
+            match &live {
+                None => entry.wake.notified().await,
+                Some(live) => tokio::select! {
+                    () = entry.wake.notified() => {}
+                    () = tokio::time::sleep(RECLASS_EVERY) => self.shared.requeue(&entry, live()),
+                },
+            }
         }
         trace.admit();
         let phase = entry.phase.load(Ordering::SeqCst);
@@ -1571,5 +1621,46 @@ mod tests {
         let (worst, calls, fetches) = run_tail(tight).await;
         assert_eq!(calls, fetches, "no token, so no hedge");
         assert!(worst >= Duration::from_secs(10));
+    }
+
+    /// WI-6419: a queued fetch whose stream is promoted goes ahead of the
+    /// background fetches queued before it.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_fetch_follows_its_live_class() {
+        let source = Arc::new(PriorityArticleSource::with_reserve(Fake::new(1), 1, 0));
+        let fetch = |name: String, live: LiveClass| {
+            let source = source.clone();
+            tokio::spawn(with_live_class(live, async move {
+                source.fetch(&id(&name), SizeHint::default()).await
+            }))
+        };
+        let background: LiveClass = Arc::new(|| FetchClass::Background);
+        let mut tasks: Vec<_> = (0..20)
+            .map(|n| fetch(format!("scan{n}"), background.clone()))
+            .collect();
+        tokio::task::yield_now().await;
+        let playing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = playing.clone();
+        tasks.push(fetch(
+            "film".into(),
+            Arc::new(move || {
+                if flag.load(Ordering::SeqCst) {
+                    FetchClass::Readahead
+                } else {
+                    FetchClass::Background
+                }
+            }),
+        ));
+        tokio::task::yield_now().await;
+        playing.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            source.inner().count("film"),
+            1,
+            "still behind the scan's queue"
+        );
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
     }
 }

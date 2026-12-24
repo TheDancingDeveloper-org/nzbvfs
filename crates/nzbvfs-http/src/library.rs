@@ -259,7 +259,7 @@ impl<S: ByteSource> CatalogLibrary<S> {
         let (ranked, key) = (board.clone(), path.to_string());
         reader
             .member
-            .set_speculation(Arc::new(move || ranked.speculation_class(&key)));
+            .set_speculation(path, Arc::new(move || ranked.speculation_class(&key)));
         reader.stream = Some((board.clone(), path.to_string()));
     }
 
