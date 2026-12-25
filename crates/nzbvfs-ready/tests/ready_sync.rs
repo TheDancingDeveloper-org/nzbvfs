@@ -524,3 +524,33 @@ async fn the_ready_tree_is_served_over_webdav() {
     assert_eq!(status, 206);
     assert_eq!(body, data[1000..51000]);
 }
+
+/// WI-6419: a page is opened and bound a chunk at a time. Every item of a page
+/// longer than a chunk is bound, in slot order across the chunks: the first
+/// slot keeps the plain directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_longer_than_a_chunk_binds_in_slot_order() {
+    let nntp = Nntp::start().await;
+    let vault = Vault::new();
+    for n in 1..=5usize {
+        let bytes = media_bytes(10 * 1024 + n, 20 + n);
+        let (nzb, _) = post(&nntp.store, &[(format!("{n}.mkv"), bytes.clone())]);
+        let sha = vault.add_nzb(nzb);
+        let mut item = movie(
+            &format!("m{n}"),
+            "Heat",
+            1995,
+            &sha,
+            &format!("{n}.mkv"),
+            bytes.len(),
+        );
+        item.tmdb_id = 100 + n as i64;
+        vault.bind(item);
+    }
+    let catalog = Catalog::open_in_memory().unwrap();
+    let api: Arc<dyn ReadyApi> = vault.clone();
+    let sync = ReadySync::new(catalog.clone(), nntp.engine(), api, config(500));
+    let report = sync.sync_once().await.unwrap();
+    assert_eq!(report.bound, 5, "{report:?}");
+    assert_eq!(catalog.ready_slot("m1").unwrap().unwrap().path, &HEAT[6..]);
+}

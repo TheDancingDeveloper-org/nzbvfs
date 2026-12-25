@@ -2159,6 +2159,7 @@ impl<S: ByteSource + 'static> SabService<S> {
         let body = body + &self.audit_metrics();
         let body = body + &prefetch_metrics(self.inner.engine.prefetch_stats());
         let body = body + &nzbvfs_article::telemetry::render();
+        let body = body + &nzbvfs_engine::memory_metrics();
         let body = body
             + &nzbvfs_article::viewer::render(
                 env!("CARGO_PKG_VERSION"),

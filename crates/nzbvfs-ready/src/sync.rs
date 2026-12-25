@@ -900,25 +900,30 @@ impl<S: ByteSource> ReadySync<S> {
     /// Open the NZBs concurrently, then bind in slot order. Binding decides
     /// which of two same-named titles gets the plain directory (the other
     /// gets ` [tmdb-N]`), so it runs sequentially in a stable order: the
-    /// result must not depend on which NNTP open finishes first.
+    /// result must not depend on which NNTP open finishes first. Items are
+    /// opened and bound a chunk of `open_concurrency` at a time, so a page
+    /// of opened NZBs is never held at once (WI-6419).
     async fn apply_all(&self, mut items: Vec<ReadyItem>) -> Vec<Result<Applied, SyncError>> {
         items.sort_by(|a, b| a.slot.cmp(&b.slot));
-        // Owned items: a stream over `&ReadyItem` makes this future fail
-        // `tokio::spawn`'s higher-ranked `Send` check (the `nzbvfs` binary
-        // did not build).
-        // `buffer_unordered` so a slow NZB open does not head-of-line block
-        // the other concurrency slots. Carry the slot index with each item so
-        // results can be re-sorted into deterministic `apply_with` order.
-        let mut indexed: Vec<(usize, Option<PreOpened>)> =
-            stream::iter(items.iter().cloned().enumerate())
-                .map(|(index, item)| async move { (index, self.pre_open(&item).await) })
-                .buffer_unordered(self.config.open_concurrency.max(1))
-                .collect()
-                .await;
-        indexed.sort_by_key(|(index, _)| *index);
+        let concurrency = self.config.open_concurrency.max(1);
         let mut results = Vec::with_capacity(items.len());
-        for ((_, opened), item) in indexed.into_iter().zip(items.iter()) {
-            results.push(self.apply_with(item, opened).await);
+        for chunk in items.chunks(concurrency) {
+            // Owned items: a stream over `&ReadyItem` makes this future fail
+            // `tokio::spawn`'s higher-ranked `Send` check (the `nzbvfs`
+            // binary did not build).
+            // `buffer_unordered` so a slow NZB open does not head-of-line
+            // block the other concurrency slots. Carry the index with each
+            // item so results can be re-sorted into `apply_with` order.
+            let mut indexed: Vec<(usize, Option<PreOpened>)> =
+                stream::iter(chunk.iter().cloned().enumerate())
+                    .map(|(index, item)| async move { (index, self.pre_open(&item).await) })
+                    .buffer_unordered(concurrency)
+                    .collect()
+                    .await;
+            indexed.sort_by_key(|(index, _)| *index);
+            for ((_, opened), item) in indexed.into_iter().zip(chunk) {
+                results.push(self.apply_with(item, opened).await);
+            }
         }
         results
     }
@@ -1165,36 +1170,52 @@ impl<S: ByteSource> ReadySync<S> {
             let slots = gone.get(&key).cloned().unwrap_or_default();
             plans.push(self.plan(key, slots)?);
         }
-        // Each title's first choice opens concurrently; the elections then run
-        // in title order, so which title gets a contested plain directory does
-        // not depend on which open finishes first.
-        let firsts: Vec<ReadyItem> = plans
-            .iter()
-            .filter_map(|plan| plan.first_to_open().cloned())
-            .collect();
-        let mut opened: HashMap<String, PreOpened> = stream::iter(firsts)
-            .map(|item| async move {
-                let pre = self.pre_open(&item).await;
-                (item.slot, pre)
-            })
-            .buffer_unordered(self.config.open_concurrency.max(1))
-            .filter_map(|(slot, pre)| async move { pre.map(|pre| (slot, pre)) })
-            .collect()
-            .await;
+        // Titles are opened and elected a chunk of `open_concurrency` at a
+        // time, so a page of opened NZBs is never held at once (WI-6419).
+        // Within a chunk the first choices open concurrently; the elections
+        // run in title order, so which title gets a contested plain directory
+        // does not depend on which open finishes first.
+        let concurrency = self.config.open_concurrency.max(1);
+        let mut opened: HashMap<String, PreOpened> = HashMap::new();
         // An election can merge a title into another (an id-less show into
         // the id key that holds its folder), moving candidates that a later
         // plan of this pass still lists under the old key. Such a plan is not
         // run on its stale view: its titles are planned again, under the
         // keys they hold now, in a following round.
-        for _ in 0..4 {
+        for round in 0..4 {
             let mut again: BTreeSet<TitleSlot> = BTreeSet::new();
-            for plan in plans {
-                let moved = self.moved_candidates(&plan)?;
-                if moved.is_empty() {
-                    self.elect(plan, &mut opened, report).await?;
-                } else {
-                    again.insert(plan.key);
-                    again.extend(moved);
+            let mut queue = plans.into_iter();
+            loop {
+                let chunk: Vec<TitlePlan> = queue.by_ref().take(concurrency).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                if round == 0 {
+                    let firsts: Vec<ReadyItem> = chunk
+                        .iter()
+                        .filter_map(|plan| plan.first_to_open().cloned())
+                        .collect();
+                    let pre: Vec<(String, Option<PreOpened>)> = stream::iter(firsts)
+                        .map(|item| async move {
+                            let pre = self.pre_open(&item).await;
+                            (item.slot, pre)
+                        })
+                        .buffer_unordered(concurrency)
+                        .collect()
+                        .await;
+                    opened.extend(
+                        pre.into_iter()
+                            .filter_map(|(slot, pre)| pre.map(|pre| (slot, pre))),
+                    );
+                }
+                for plan in chunk {
+                    let moved = self.moved_candidates(&plan)?;
+                    if moved.is_empty() {
+                        self.elect(plan, &mut opened, report).await?;
+                    } else {
+                        again.insert(plan.key);
+                        again.extend(moved);
+                    }
                 }
             }
             if again.is_empty() {

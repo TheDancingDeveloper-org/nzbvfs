@@ -15,6 +15,7 @@ use nzbvfs_article::telemetry::Phase;
 
 use crate::error::{OpenError, ReadError, invalid};
 use crate::layout::{SegmentRef, VolumeLayout};
+use crate::memory;
 use crate::prefetch::{Landed, Lane, PrefetchPool, WasteCause, lock_landed};
 use crate::recovery::{RepairFailure, RepairSession};
 use crate::source::{ByteSource, Decoded, MessageId, SizeHint};
@@ -186,9 +187,12 @@ fn window_for(consumed: u64, max: u64) -> u64 {
     PREFETCH_MIN_BYTES.saturating_add(consumed).min(max)
 }
 
-/// Recently located articles kept decoded, so reads inside one article do
-/// not go back to the source for it.
-const HOT_ARTICLES: usize = 2;
+impl<S: ByteSource> Drop for Volume<S> {
+    fn drop(&mut self) {
+        memory::HOT.forget(self.id);
+        memory::VOLUMES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 pub(crate) struct Volume<S: ByteSource> {
     pub name: String,
@@ -202,7 +206,8 @@ pub(crate) struct Volume<S: ByteSource> {
     /// repair the same article again when no cache is configured.
     repaired: Arc<Mutex<HashMap<usize, Decoded>>>,
     prefetch: OnceLock<Mutex<Prefetch>>,
-    hot: Mutex<Vec<(usize, Span, Decoded)>>,
+    /// Names this volume's articles in the process-wide hot store.
+    id: u64,
     /// Articles fetched by `locate` (steps), for tests and diagnosis.
     locate_steps: std::sync::atomic::AtomicU64,
 }
@@ -229,7 +234,11 @@ impl<S: ByteSource> Volume<S> {
             repair: OnceLock::new(),
             repaired: Arc::new(Mutex::new(HashMap::new())),
             prefetch: OnceLock::new(),
-            hot: Mutex::new(Vec::new()),
+            id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                memory::VOLUMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             locate_steps: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -267,9 +276,10 @@ impl<S: ByteSource> Volume<S> {
     }
 
     /// Drop this volume's queued readahead and its runs, when no open handle
-    /// reads it any more. The volume stays usable; the next read starts a
-    /// new run.
+    /// reads it any more, and the decoded articles it kept hot. The volume
+    /// stays usable; the next read starts a new run.
     pub fn stop_prefetch(&self) {
+        memory::HOT.forget(self.id);
         if let Some(prefetch) = self.prefetch.get()
             && let Ok(mut prefetch) = prefetch.lock()
         {
@@ -987,20 +997,11 @@ impl<S: ByteSource> Volume<S> {
     }
 
     fn hot_article(&self, offset: u64) -> Option<(usize, Span, Decoded)> {
-        let hot = self.hot.lock().ok()?;
-        hot.iter()
-            .find(|(_, span, _)| span.begin <= offset && offset < span.end)
-            .map(|(index, span, decoded)| (*index, *span, decoded.clone()))
+        memory::HOT.get(self.id, offset)
     }
 
     fn remember_hot(&self, index: usize, span: Span, decoded: &Decoded) {
-        if let Ok(mut hot) = self.hot.lock() {
-            hot.retain(|(known, _, _)| *known != index);
-            if hot.len() >= HOT_ARTICLES {
-                hot.remove(0);
-            }
-            hot.push((index, span, decoded.clone()));
-        }
+        memory::HOT.put(self.id, index, span, decoded.clone());
     }
 
     /// A reader took article `index`: a prefetched one was useful.
@@ -1541,7 +1542,9 @@ mod prefetch_tests {
         volume.attach_prefetch(&pool);
         let mut buf = [0u8; 16];
         volume.read_at(0, &mut buf).await.unwrap();
+        assert!(volume.hot_article(0).is_some());
         volume.stop_prefetch();
+        assert!(volume.hot_article(0).is_none(), "hot articles released");
         assert!(runs(&volume).is_empty());
         let stats = idle(&pool).await;
         assert_eq!((stats.queued, stats.streams), (0, 0), "{stats:?}");
