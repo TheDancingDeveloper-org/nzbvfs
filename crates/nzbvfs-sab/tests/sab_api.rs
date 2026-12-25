@@ -781,11 +781,7 @@ async fn intake_check_completes_a_whole_release_and_records_it_healthy() {
     let rows = harness.catalog.members_for_nzo(&nzo_id).unwrap();
     assert!(rows.iter().all(|row| row.state == State::Ready));
     for row in rows {
-        let health = harness
-            .catalog
-            .member_health(row.id)
-            .unwrap()
-            .expect("audited");
+        let health = wait_for_health(&harness.catalog, row.id).await;
         assert_eq!(health.state.as_str(), "healthy");
     }
 }
@@ -813,11 +809,7 @@ async fn sampled_intake_pass_is_not_recorded_as_a_full_audit() {
     let rows = harness.catalog.members_for_nzo(&nzo_id).unwrap();
     assert!(!rows.is_empty());
     for row in rows {
-        let health = harness
-            .catalog
-            .member_health(row.id)
-            .unwrap()
-            .expect("sample recorded");
+        let health = wait_for_health(&harness.catalog, row.id).await;
         assert!(health.checked_at.is_some(), "the sample check is recorded");
         assert_eq!(health.clean_full_audits, 0);
         assert_eq!(health.full_checked_at, None);
@@ -1810,7 +1802,23 @@ async fn degraded_release_awaiting_repair() -> (Harness, String) {
     .await;
     let nzo_id = addfile(harness.addr, "Show.S01E06.1080p-GROUP.nzb", &nzb, "tv").await;
     wait_for_history(harness.addr, &nzo_id, "Completed").await;
+    // Else the intake's own record could land on top of what a test writes.
+    for row in harness.catalog.members_for_nzo(&nzo_id).unwrap() {
+        wait_for_health(&harness.catalog, row.id).await;
+    }
     (harness, nzo_id)
+}
+
+/// The intake health of a member. History shows a job Completed once it is
+/// published, which is just before the intake check is recorded, so wait.
+async fn wait_for_health(catalog: &Catalog, member_id: i64) -> nzbvfs_engine::audit::Health {
+    for _ in 0..600 {
+        if let Some(health) = catalog.member_health(member_id).unwrap() {
+            return health;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the intake check was never recorded");
 }
 
 async fn wait_for_job(catalog: &Catalog, nzo_id: &str) -> nzbvfs_catalog::RepairJob {
@@ -1844,11 +1852,7 @@ async fn a_restart_redrives_a_queued_repair() {
 async fn a_restart_redrives_a_legacy_queued_member_once() {
     let (harness, nzo_id) = degraded_release_awaiting_repair().await;
     for row in harness.catalog.members_for_nzo(&nzo_id).unwrap() {
-        let mut health = harness
-            .catalog
-            .member_health(row.id)
-            .unwrap()
-            .expect("audited");
+        let mut health = wait_for_health(&harness.catalog, row.id).await;
         health.state = nzbvfs_engine::audit::HealthState::Degraded;
         health.reason = Some("repair queued".into());
         harness.catalog.save(row.id, &health).unwrap();
