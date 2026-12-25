@@ -597,6 +597,18 @@ async fn a_release_with_more_members_than_the_capacity_stays_open() {
     assert!(Arc::ptr_eq(&first.members()[0], &again.members()[0]));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asking_for_a_repair_state_does_not_change_the_eviction_order() {
+    let harness = harness(FixtureKind::Rar5, media_bytes(96 * 1024)).await;
+    let engine = Engine::new(harness.source.clone(), 2);
+    engine.open("a", &harness.nzb).await.unwrap();
+    engine.open("b", &harness.nzb).await.unwrap();
+    assert!(engine.repair_state("a").is_some());
+    engine.open("c", &harness.nzb).await.unwrap();
+    assert!(!engine.is_open("a"), "a was still the least recently used");
+    assert!(engine.is_open("b"));
+}
+
 /// Post a set of files as their own NZB and serve them from the mock NNTP.
 async fn post_set(
     tmp: &std::path::Path,

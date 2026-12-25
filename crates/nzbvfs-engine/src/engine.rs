@@ -339,11 +339,12 @@ impl<S: ByteSource> Engine<S> {
     }
 
     /// The repair state of a release this engine has open, by release id.
+    /// Status polls ask this for every job, so it does not count as a use.
     pub fn repair_state(&self, release_id: &str) -> Option<RepairState> {
-        let mut cache = self.cache.lock().ok()?;
+        let cache = self.cache.lock().ok()?;
         cache
             .releases
-            .get(&release_id.to_string())
+            .peek(&release_id.to_string())
             .map(|release| release.repair_status.get())
     }
 
@@ -630,6 +631,11 @@ impl<K: Eq + Hash + Clone, V: Clone> Lru<K, V> {
     #[cfg(test)]
     fn len(&self) -> usize {
         self.map.len()
+    }
+
+    /// [`Self::get`] without marking the entry used.
+    fn peek(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
     }
 
     fn get(&mut self, key: &K) -> Option<V> {
