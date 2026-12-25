@@ -2,12 +2,13 @@
 //!
 //! Opening is what learns a member's size and layout, so it happens at intake.
 //! The FUSE layer only reads stored layouts. The engine memoises open members
-//! in an LRU (64 by default) and can rebuild a member from a serialised layout
-//! without a single NNTP request; the first actual read is what touches the
-//! source again.
+//! in an LRU of releases (16 by default) and can rebuild a member from a
+//! serialised layout without a single NNTP request; the first actual read is
+//! what touches the source again.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Semaphore;
@@ -18,6 +19,7 @@ use nzbvfs_nzb::Nzb;
 use crate::error::{OpenError, invalid};
 use crate::layout::Layout;
 use crate::member::Member;
+use crate::memory;
 use crate::open;
 use crate::prefetch::{PrefetchPool, PrefetchStats};
 use crate::probe::{self, ProbeStore};
@@ -25,7 +27,8 @@ use crate::recovery::{RepairContext, RepairFailure, RepairPolicy, RepairState, R
 use crate::source::ByteSource;
 use crate::volume::Volume;
 
-pub const DEFAULT_MAX_OPEN: usize = 64;
+/// Releases kept open (WI-6419).
+pub const DEFAULT_MAX_OPEN: usize = 16;
 
 /// Members probed at once by the background intake pass, engine-wide.
 pub const DEFAULT_PROBE_CONCURRENCY: usize = 4;
@@ -44,17 +47,27 @@ pub struct Engine<S: ByteSource> {
 }
 
 struct Cache<S: ByteSource> {
-    members: Lru<(String, usize), Arc<Member<S>>>,
-    layouts: Lru<String, Arc<Layout>>,
-    states: Lru<String, Arc<RepairStatus>>,
+    /// Whole releases, so a season pack with more members than the capacity
+    /// does not evict its own.
+    releases: Lru<String, Arc<CachedRelease<S>>>,
+}
+
+struct CachedRelease<S: ByteSource> {
+    layout: Arc<Layout>,
+    members: Vec<Arc<Member<S>>>,
+    repair_status: Arc<RepairStatus>,
+}
+
+impl<S: ByteSource> Drop for CachedRelease<S> {
+    fn drop(&mut self) {
+        memory::OPEN_RELEASES.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl<S: ByteSource> Cache<S> {
     fn new(max_open: usize) -> Self {
         Cache {
-            members: Lru::new(max_open),
-            layouts: Lru::new(max_open),
-            states: Lru::new(max_open),
+            releases: Lru::new(max_open),
         }
     }
 }
@@ -308,7 +321,7 @@ impl<S: ByteSource> Engine<S> {
     pub fn cached_members(&self) -> usize {
         self.cache
             .lock()
-            .map(|cache| cache.members.len())
+            .map(|cache| cache.releases.map.values().map(|r| r.members.len()).sum())
             .unwrap_or(0)
     }
 
@@ -326,12 +339,13 @@ impl<S: ByteSource> Engine<S> {
     }
 
     /// The repair state of a release this engine has open, by release id.
+    /// Status polls ask this for every job, so it does not count as a use.
     pub fn repair_state(&self, release_id: &str) -> Option<RepairState> {
-        let mut cache = self.cache.lock().ok()?;
+        let cache = self.cache.lock().ok()?;
         cache
-            .states
-            .get(&release_id.to_string())
-            .map(|status| status.get())
+            .releases
+            .peek(&release_id.to_string())
+            .map(|release| release.repair_status.get())
     }
 
     /// Open a release, or return the cached one. No NNTP happens on a hit.
@@ -405,7 +419,7 @@ impl<S: ByteSource> Engine<S> {
     pub fn is_open(&self, release_id: &str) -> bool {
         self.cache
             .lock()
-            .map(|mut cache| cache.members.get(&(release_id.to_string(), 0)).is_some())
+            .map(|mut cache| cache.releases.get(&release_id.to_string()).is_some())
             .unwrap_or(false)
     }
 
@@ -564,25 +578,14 @@ impl<S: ByteSource> Engine<S> {
             .cache
             .lock()
             .map_err(|_| invalid("engine cache is poisoned"))?;
-        let Some(layout) = cache.layouts.get(&release_id.to_string()) else {
-            return Ok(None);
-        };
-        let mut members = Vec::with_capacity(layout.members.len());
-        for index in 0..layout.members.len() {
-            let Some(member) = cache.members.get(&(release_id.to_string(), index)) else {
-                return Ok(None);
-            };
-            members.push(member);
-        }
-        Ok(Some(Arc::new(Release {
-            id: release_id.to_string(),
-            layout,
-            members,
-            repair_status: cache
-                .states
-                .get(&release_id.to_string())
-                .unwrap_or_else(|| Arc::new(RepairStatus::default())),
-        })))
+        Ok(cache.releases.get(&release_id.to_string()).map(|cached| {
+            Arc::new(Release {
+                id: release_id.to_string(),
+                layout: cached.layout.clone(),
+                members: cached.members.clone(),
+                repair_status: cached.repair_status.clone(),
+            })
+        }))
     }
 
     fn store(&self, release: &Release<S>) -> Result<(), OpenError> {
@@ -590,17 +593,15 @@ impl<S: ByteSource> Engine<S> {
             .cache
             .lock()
             .map_err(|_| invalid("engine cache is poisoned"))?;
-        for (index, member) in release.members.iter().enumerate() {
-            cache
-                .members
-                .put((release.id.clone(), index), member.clone());
-        }
-        cache
-            .layouts
-            .put(release.id.clone(), release.layout.clone());
-        cache
-            .states
-            .put(release.id.clone(), release.repair_status.clone());
+        memory::OPEN_RELEASES.fetch_add(1, Ordering::Relaxed);
+        cache.releases.put(
+            release.id.clone(),
+            Arc::new(CachedRelease {
+                layout: release.layout.clone(),
+                members: release.members.clone(),
+                repair_status: release.repair_status.clone(),
+            }),
+        );
         Ok(())
     }
 }
@@ -627,8 +628,14 @@ impl<K: Eq + Hash + Clone, V: Clone> Lru<K, V> {
         }
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.map.len()
+    }
+
+    /// [`Self::get`] without marking the entry used.
+    fn peek(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
     }
 
     fn get(&mut self, key: &K) -> Option<V> {

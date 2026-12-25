@@ -556,7 +556,7 @@ async fn a_stored_layout_reopens_without_any_nntp() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_member_cache_is_bounded_and_a_hit_costs_no_nntp() {
-    assert_eq!(DEFAULT_MAX_OPEN, 64);
+    assert_eq!(DEFAULT_MAX_OPEN, 16);
     let harness = harness(FixtureKind::Rar5, media_bytes(96 * 1024)).await;
     let engine = Engine::new(harness.source.clone(), 1);
     assert_eq!(engine.max_open(), 1);
@@ -575,6 +575,38 @@ async fn the_member_cache_is_bounded_and_a_hit_costs_no_nntp() {
 
     engine.open("b", &harness.nzb).await.unwrap();
     assert_eq!(engine.cached_members(), 1, "capacity 1 evicts the first");
+}
+
+/// The capacity counts releases, not members (WI-6419): a release with more
+/// members than the capacity stays open whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_with_more_members_than_the_capacity_stays_open() {
+    let harness = harness(FixtureKind::Rar5, media_bytes(96 * 1024)).await;
+    let opened = Engine::with_default_capacity(harness.source.clone())
+        .open("one", &harness.nzb)
+        .await
+        .unwrap();
+    let mut layout = Layout::from_json(&opened.layout().to_json().unwrap()).unwrap();
+    let member = layout.members[0].clone();
+    layout.members = vec![member; 3];
+
+    let engine = Engine::new(harness.source.clone(), 1);
+    let first = engine.reopen("pack", layout.clone(), None).unwrap();
+    assert_eq!(engine.cached_members(), 3);
+    let again = engine.reopen("pack", layout, None).unwrap();
+    assert!(Arc::ptr_eq(&first.members()[0], &again.members()[0]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asking_for_a_repair_state_does_not_change_the_eviction_order() {
+    let harness = harness(FixtureKind::Rar5, media_bytes(96 * 1024)).await;
+    let engine = Engine::new(harness.source.clone(), 2);
+    engine.open("a", &harness.nzb).await.unwrap();
+    engine.open("b", &harness.nzb).await.unwrap();
+    assert!(engine.repair_state("a").is_some());
+    engine.open("c", &harness.nzb).await.unwrap();
+    assert!(!engine.is_open("a"), "a was still the least recently used");
+    assert!(engine.is_open("b"));
 }
 
 /// Post a set of files as their own NZB and serve them from the mock NNTP.

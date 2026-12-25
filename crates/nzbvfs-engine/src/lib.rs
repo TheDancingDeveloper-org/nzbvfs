@@ -19,6 +19,7 @@ mod engine;
 mod error;
 mod layout;
 mod member;
+mod memory;
 mod open;
 mod prefetch;
 pub mod prewarm;
@@ -44,6 +45,7 @@ pub use layout::{
     nzb_password,
 };
 pub use member::Member;
+pub use memory::memory_metrics;
 pub use prefetch::{
     PrefetchStats, SCALING_BUCKET, Speculation, StreamStat, TTFB_BUCKETS_S, WasteCause,
 };

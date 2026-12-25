@@ -1714,15 +1714,17 @@ impl<S: ByteSource + 'static> SabService<S> {
             if seen.contains(&nzo_id) {
                 continue;
             }
+            let legacy = || {
+                matches!(
+                    self.inner.catalog.member_health(row.id),
+                    Ok(Some(health)) if health.state == HealthState::Degraded
+                        && health.reason.as_deref() == Some("repair queued")
+                )
+            };
             let hint = match hints.get(&nzo_id) {
                 Some(hint) => *hint,
                 None => {
-                    let legacy = matches!(
-                        self.inner.catalog.member_health(row.id),
-                        Ok(Some(health)) if health.state == HealthState::Degraded
-                            && health.reason.as_deref() == Some("repair queued")
-                    );
-                    if !legacy || matches!(self.inner.catalog.repair_job(&nzo_id), Ok(Some(_))) {
+                    if !legacy() || matches!(self.inner.catalog.repair_job(&nzo_id), Ok(Some(_))) {
                         continue;
                     }
                     None
@@ -1734,6 +1736,18 @@ impl<S: ByteSource + 'static> SabService<S> {
             let Some(claim) = RunningClaim::claim(&self.inner.repairing, &nzo_id) else {
                 continue;
             };
+            // What was read above may be from before a repair task that has
+            // just ended and released the claim: look again now it is held.
+            let due = match hint {
+                Some(_) => matches!(
+                    self.inner.catalog.repair_job(&nzo_id),
+                    Ok(Some(job)) if job.state == RepairJobState::Queued
+                ),
+                None => legacy(),
+            };
+            if !due {
+                continue;
+            }
             seen.insert(nzo_id.clone());
             jobs.push((nzo_id, row.nzb_blob, release_dir, hint, claim));
         }
@@ -2159,6 +2173,7 @@ impl<S: ByteSource + 'static> SabService<S> {
         let body = body + &self.audit_metrics();
         let body = body + &prefetch_metrics(self.inner.engine.prefetch_stats());
         let body = body + &nzbvfs_article::telemetry::render();
+        let body = body + &nzbvfs_engine::memory_metrics();
         let body = body
             + &nzbvfs_article::viewer::render(
                 env!("CARGO_PKG_VERSION"),

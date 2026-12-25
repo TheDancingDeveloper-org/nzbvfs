@@ -735,3 +735,20 @@ async fn an_id_less_episode_stored_in_the_pass_that_merges_its_show_joins_the_fo
     assert_eq!(tree(&f.catalog), want);
     assert_eq!(dirs(&f.catalog), ["/TV/Game of Thrones/Season 01"]);
 }
+
+/// WI-6419: titles are opened and elected a chunk at a time; every title of a
+/// page longer than a chunk is bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_titles_than_a_chunk_are_all_bound() {
+    let f = Fixture::new().await;
+    for n in 1..=5 {
+        let sha = f.post(&format!("Film{n}"), n);
+        let slot = format!("s{n}");
+        let mut item = release(&slot, "Film.2012.1080p", &sha, 1000 + n as i64, "");
+        item.title = format!("Film {n}");
+        f.vault.bind(item);
+    }
+    let report = f.sync.sync_once().await.unwrap();
+    assert_eq!(report.bound, 5, "{report:?}");
+    assert_eq!(tree(&f.catalog).len(), 5);
+}
