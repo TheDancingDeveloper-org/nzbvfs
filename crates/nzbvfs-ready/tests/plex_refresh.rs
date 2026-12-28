@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use nzbvfs_ready::plex_refresh::{
-    Clock, HttpPlex, PlexConfig, RefreshQueue, parse_sections, urlencode,
+    Clock, HttpPlex, PlexConfig, RefreshQueue, parse_scanning, parse_sections, urlencode,
 };
 
 const TOKEN: &str = "s3cr3t-plex-token";
@@ -24,6 +24,8 @@ struct Plex {
     base: String,
     seen: Arc<Mutex<Vec<Seen>>>,
     status: Arc<AtomicU16>,
+    /// What `/activities` lists; those requests are not recorded in `seen`.
+    activities: Arc<Mutex<String>>,
 }
 
 fn fake_plex() -> Plex {
@@ -31,7 +33,8 @@ fn fake_plex() -> Plex {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let status = Arc::new(AtomicU16::new(200));
-    let (log, code) = (seen.clone(), status.clone());
+    let activities = Arc::new(Mutex::new(String::new()));
+    let (log, code, running) = (seen.clone(), status.clone(), activities.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
@@ -51,6 +54,19 @@ fn fake_plex() -> Plex {
                     token_header = Some(value.trim().to_string());
                 }
             }
+            if line.starts_with("GET /activities ") {
+                assert_eq!(token_header.as_deref(), Some(TOKEN));
+                let body = format!(
+                    r#"{{"MediaContainer":{{"Activity":[{}]}}}}"#,
+                    running.lock().unwrap()
+                );
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                continue;
+            }
             log.lock().unwrap().push(Seen {
                 line: line.trim().to_string(),
                 token_header,
@@ -62,7 +78,12 @@ fn fake_plex() -> Plex {
             );
         }
     });
-    Plex { base, seen, status }
+    Plex {
+        base,
+        seen,
+        status,
+        activities,
+    }
 }
 
 #[derive(Default)]
@@ -234,4 +255,55 @@ async fn failures_retry_a_bounded_number_of_times_and_log_the_path_not_the_token
     assert!(lines.contains("given up after 3 attempts"), "{lines}");
     assert!(!lines.contains(TOKEN), "{lines}");
     assert!(!format!("{:?}", config("http://plex")).contains(TOKEN));
+}
+
+#[tokio::test]
+async fn due_folders_wait_while_plex_scans_a_library() {
+    let plex = fake_plex();
+    let (queue, clock) = queue(&plex);
+    queue.queue("/Movies/Ida (2023)/Ida.mkv");
+    // Plex accepts a refresh during a scan of any section, then drops it.
+    *plex.activities.lock().unwrap() =
+        r#"{"type":"library.update.section","title":"Scanning TV Shows"}"#.into();
+    for _ in 0..5 {
+        clock.advance(20 * MIN);
+        let report = queue.run_due().await;
+        assert_eq!((report.sent, report.held), (0, 1));
+    }
+    assert!(plex.seen.lock().unwrap().is_empty());
+
+    // Other work does not hold it.
+    *plex.activities.lock().unwrap() = r#"{"type":"media.generate.credits"}"#.into();
+    let report = queue.run_due().await;
+    assert_eq!((report.sent, report.held), (1, 0));
+    assert_eq!(plex.seen.lock().unwrap().len(), 1);
+    assert!(queue.is_empty());
+}
+
+#[test]
+fn reads_a_scan_out_of_the_activities() {
+    assert_eq!(
+        parse_scanning(r#"{"MediaContainer":{"size":0}}"#),
+        Ok(false)
+    );
+    assert!(parse_scanning("<xml/>").is_err());
+}
+
+#[tokio::test]
+async fn a_change_during_a_plex_scan_waits_out_the_full_delay() {
+    let plex = fake_plex();
+    let (queue, clock) = queue(&plex);
+    queue.queue("/TV/Show/Season 01/e1.mkv");
+    queue.queue("/TV/Other/Season 01/e1.mkv");
+    *plex.activities.lock().unwrap() = r#"{"type":"library.update.section"}"#.into();
+    clock.advance(70 * MIN);
+    assert_eq!(queue.run_due().await.held, 2);
+    // The consumer's dir cache may still hide this one when the scan ends.
+    queue.queue("/TV/Show/Season 01/e2.mkv");
+    plex.activities.lock().unwrap().clear();
+    clock.advance(MIN);
+    assert_eq!(queue.run_due().await.sent, 1);
+    clock.advance(15 * MIN);
+    assert_eq!(queue.run_due().await.sent, 1);
+    assert!(queue.is_empty());
 }

@@ -3,14 +3,19 @@
 //! logged and never panic. A fake Plex library, a recording sender and a
 //! manual clock; no test sleeps.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nzbvfs_ready::plex_reconcile::{
     PlexLibrary, PlexPage, ReconcileConfig, Reconciler, parse_page,
 };
-use nzbvfs_ready::plex_refresh::{Clock, PlexConfig, PlexSender, RefreshQueue, parse_sections};
+use nzbvfs_ready::plex_refresh::{
+    Clock, HttpPlex, PlexConfig, PlexSender, RefreshQueue, parse_sections,
+};
 
 const PREFIX: &str = "/mnt/nzbvfs-ready/ready";
 
@@ -24,7 +29,7 @@ impl Clock for Manual {
 }
 
 #[derive(Default)]
-struct Sent(Mutex<Vec<(u64, String)>>);
+struct Sent(Mutex<Vec<(u64, String)>>, AtomicBool);
 
 impl PlexSender for Sent {
     fn refresh(&self, section: u64, plex_path: &str) -> Result<(), String> {
@@ -33,6 +38,10 @@ impl PlexSender for Sent {
             .unwrap()
             .push((section, plex_path.to_string()));
         Ok(())
+    }
+
+    fn scanning(&self) -> Result<bool, String> {
+        Ok(self.1.load(Ordering::SeqCst))
     }
 }
 
@@ -166,16 +175,17 @@ async fn the_batch_cap_holds_and_the_rest_waits_for_later_passes() {
 
     let first = rig.reconciler.reconcile(published.clone());
     assert_eq!((first.queued, first.backlog), (3, 5));
-    assert_eq!(rig.queue.len(), 3);
+    assert_eq!(drain(&rig).await.len(), 3);
 
     // Nothing reached Plex yet and the first batch was tried, so the next pass
     // takes fresh folders rather than the same three again.
     let second = rig.reconciler.reconcile(published.clone());
     assert_eq!((second.queued, second.backlog), (3, 5));
-    assert_eq!(rig.queue.len(), 6);
+    assert_eq!(drain(&rig).await.len(), 6);
     let third = rig.reconciler.reconcile(published);
     assert_eq!((third.queued, third.backlog), (3, 5));
-    assert_eq!(rig.queue.len(), 8);
+    let sent: BTreeSet<_> = drain(&rig).await.into_iter().collect();
+    assert_eq!(sent.len(), 8);
 }
 
 #[tokio::test]
@@ -216,6 +226,7 @@ async fn a_folder_plex_never_adds_does_not_starve_fresh_ones() {
     let a = movie("A Stuck");
     let first = rig.reconciler.reconcile([a.clone()]);
     assert_eq!(first.queued, 1);
+    drain(&rig).await;
     // Plex still lacks A; a new folder B sorts after it by name but goes first.
     rig.reconciler.reconcile([a, movie("B Fresh")]);
     let sent = drain(&rig).await;
@@ -233,6 +244,7 @@ async fn a_folder_plex_never_adds_is_given_up_after_the_pass_limit() {
     for _ in 0..3 {
         let report = rig.reconciler.reconcile([stuck.clone()]);
         assert_eq!(report.queued, 1);
+        drain(&rig).await;
     }
     let report = rig.reconciler.reconcile([stuck.clone()]);
     assert_eq!((report.queued, report.given_up, report.backlog), (0, 1, 0));
@@ -258,4 +270,88 @@ fn parses_movie_files_and_show_locations() {
         }
     );
     assert!(parse_page("<xml/>").is_err());
+}
+
+#[tokio::test]
+async fn a_folder_held_back_by_a_plex_scan_is_not_counted_as_tried() {
+    let rig = rig(1, 200);
+    rig.plex.sections.lock().unwrap().insert(13, Some(vec![]));
+    let film = movie("Ida (2023)");
+    rig.sent.1.store(true, Ordering::SeqCst);
+    assert_eq!(rig.reconciler.reconcile([film.clone()]).queued, 1);
+    // More passes than the limit go by while Plex scans.
+    for _ in 0..5 {
+        assert!(drain(&rig).await.is_empty());
+        // The batch of one is taken by the waiting folder.
+        let report = rig
+            .reconciler
+            .reconcile([film.clone(), movie("Wil (2023)")]);
+        assert_eq!(
+            (
+                report.queued,
+                report.waiting,
+                report.backlog,
+                report.given_up
+            ),
+            (0, 1, 1, 0)
+        );
+    }
+    rig.sent.1.store(false, Ordering::SeqCst);
+    assert_eq!(drain(&rig).await.len(), 1);
+    // Sent once so far: the pass may still queue it again.
+    assert_eq!(rig.reconciler.reconcile([film]).queued, 1);
+}
+
+/// Answers like Plex: a show section's default listing has no paths, only the
+/// `type=1,4` one (movies, episodes) does.
+fn show_section() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap() > 2 {
+                header.clear();
+            }
+            let item = if line.contains("type=1,4") {
+                format!(
+                    r#"{{"type":"episode","Media":[{{"Part":[{{"file":"{PREFIX}/TV/Severance/Season 01/e1.mkv"}}]}}]}}"#
+                )
+            } else {
+                r#"{"type":"show","title":"Severance"}"#.to_string()
+            };
+            let body =
+                format!(r#"{{"MediaContainer":{{"size":1,"totalSize":1,"Metadata":[{item}]}}}}"#);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    base
+}
+
+#[tokio::test]
+async fn shows_plex_has_are_known_through_their_episodes() {
+    let plex = PlexConfig {
+        base_url: show_section(),
+        ..config()
+    };
+    let queue = Arc::new(RefreshQueue::new(
+        plex.clone(),
+        Arc::new(Manual::default()),
+        Arc::new(Sent::default()),
+    ));
+    let library = Arc::new(HttpPlex::new(&plex));
+    let reconciler = Reconciler::new(plex, ReconcileConfig::default(), library, queue);
+    let report = reconciler.reconcile([
+        "/TV/Severance/Season 01/e1.mkv".to_string(),
+        "/TV/Andor/Season 01/e1.mkv".to_string(),
+    ]);
+    assert_eq!((report.known, report.queued), (1, 1));
 }

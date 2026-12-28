@@ -195,6 +195,14 @@ often it was queued, as `GET {url}/library/sections/{id}/refresh?path=...` with
 the token in the `X-Plex-Token` header (never in the URL or the logs). A failed
 refresh is retried a few times, then dropped with a warning naming the path.
 
+Plex accepts a refresh during a full library scan but can lose it, so due
+folders wait until `GET {url}/activities` lists no library scan. A scan of any
+library holds every folder, with no time limit, so new titles can wait an hour
+or more for a large scan to end (`plex refresh holding` and `plex refresh
+resuming` in the log). A folder changed during the wait waits the full delay
+again. The reconcile pass finds missing titles, not missing episodes of a show
+Plex already has.
+
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `NZBVFS_PLEX_URL` | Plex base URL, e.g. `http://plex:32400`. Unset: off. | off |
