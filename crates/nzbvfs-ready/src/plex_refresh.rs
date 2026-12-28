@@ -8,6 +8,11 @@
 //! with the token in the `X-Plex-Token` header (never in the URL, so it does
 //! not reach logs). Off unless `NZBVFS_PLEX_URL` is set.
 //!
+//! Plex answers 200 to a refresh sent during a full library scan, but often
+//! never runs it, so due folders wait here until no library scan is running.
+//! Folder refreshes do queue behind each other (measured: bursts of 94-100 each
+//! ran as many folder scans), so all due folders are then sent together.
+//!
 //! - `NZBVFS_PLEX_URL`: Plex base URL, e.g. `http://plex:32400`. Unset: off.
 //! - `NZBVFS_PLEX_TOKEN` or `NZBVFS_PLEX_TOKEN_FILE`: the token (required).
 //! - `NZBVFS_PLEX_SECTIONS`: top-level folder to section id, e.g.
@@ -22,6 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -205,6 +211,27 @@ impl Clock for SystemClock {
 pub trait PlexSender: Send + Sync {
     /// Refresh `plex_path` in `section`. The error must not contain the token.
     fn refresh(&self, section: u64, plex_path: &str) -> Result<(), String>;
+
+    /// Whether Plex is scanning any library now. A refresh sent meanwhile can
+    /// be lost although Plex accepts it. The error must not contain the token.
+    fn scanning(&self) -> Result<bool, String> {
+        Ok(false)
+    }
+}
+
+/// Whether a `/activities` JSON answer lists a library scan.
+pub fn parse_scanning(body: &str) -> Result<bool, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|error| format!("Plex answer is not JSON: {error}"))?;
+    let container = value
+        .get("MediaContainer")
+        .ok_or("Plex answer has no MediaContainer")?;
+    Ok(container
+        .get("Activity")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+        .any(|a| a.get("type").and_then(|t| t.as_str()) == Some("library.update.section")))
 }
 
 /// The real sender (blocking; call from `spawn_blocking`).
@@ -261,6 +288,24 @@ impl PlexSender for HttpPlex {
             Err(error) => Err(error.to_string().replace(&self.token, "<token>")),
         }
     }
+
+    fn scanning(&self) -> Result<bool, String> {
+        let mut response = self
+            .agent
+            .get(format!("{}/activities", self.base_url))
+            .header("X-Plex-Token", &self.token)
+            .header("Accept", "application/json")
+            .call()
+            .map_err(|error| match error {
+                ureq::Error::StatusCode(code) => format!("Plex answered HTTP {code}"),
+                error => error.to_string().replace(&self.token, "<token>"),
+            })?;
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| error.to_string().replace(&self.token, "<token>"))?;
+        parse_scanning(&body)
+    }
 }
 
 struct Entry {
@@ -273,6 +318,21 @@ struct Entry {
     /// Not before this, after a failed attempt.
     not_before: Duration,
     attempts: u32,
+    /// Held back by a Plex scan. A change made meanwhile may still be hidden by
+    /// the consumer's dir cache, so the full delay then counts from `last`.
+    held: bool,
+}
+
+impl Entry {
+    /// How long the folder must go without being queued again.
+    fn quiet(&self, config: &PlexConfig) -> Duration {
+        // Only a change after the first queueing can be newer than the delay.
+        if self.held && self.last > self.first {
+            config.debounce.max(config.delay)
+        } else {
+            config.debounce
+        }
+    }
 }
 
 /// What one [`RefreshQueue::run_due`] pass did.
@@ -281,6 +341,8 @@ pub struct RefreshReport {
     pub sent: usize,
     pub retrying: usize,
     pub dropped: usize,
+    /// Due folders kept waiting because Plex is scanning a library.
+    pub held: usize,
 }
 
 /// Folders waiting to be refreshed.
@@ -289,6 +351,8 @@ pub struct RefreshQueue {
     clock: Arc<dyn Clock>,
     sender: Arc<dyn PlexSender>,
     pending: Mutex<HashMap<String, Entry>>,
+    /// Whether the last pass held due folders back (logged on change only).
+    holding: AtomicBool,
 }
 
 impl RefreshQueue {
@@ -298,6 +362,7 @@ impl RefreshQueue {
             clock,
             sender,
             pending: Mutex::new(HashMap::new()),
+            holding: AtomicBool::new(false),
         }
     }
 
@@ -325,7 +390,16 @@ impl RefreshQueue {
                 last: now,
                 not_before: Duration::ZERO,
                 attempts: 0,
+                held: false,
             });
+    }
+
+    /// Whether `folder` (as [`PlexConfig::map`] names it) is waiting.
+    pub fn contains(&self, folder: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(folder)
     }
 
     /// Folders waiting.
@@ -337,7 +411,32 @@ impl RefreshQueue {
         self.len() == 0
     }
 
-    /// Send every folder whose delay and debounce have passed, once each.
+    /// Whether Plex is scanning, so due folders must wait. If Plex cannot say,
+    /// send anyway, as a Plex without `/activities` must still get refreshes;
+    /// the reconcile pass finds a new title lost that way (not a new episode).
+    async fn hold(&self, due: usize) -> bool {
+        let sender = Arc::clone(&self.sender);
+        let scanning = tokio::task::spawn_blocking(move || sender.scanning())
+            .await
+            .unwrap_or_else(|error| Err(format!("activities task failed: {error}")))
+            .unwrap_or_else(|error| {
+                log::warn!("nzbvfs-ready: plex refresh cannot read Plex activities: {error}");
+                false
+            });
+        if self.holding.swap(scanning, Ordering::Relaxed) != scanning {
+            if scanning {
+                log::info!(
+                    "nzbvfs-ready: plex refresh holding due={due}: Plex is scanning a library"
+                );
+            } else {
+                log::info!("nzbvfs-ready: plex refresh resuming due={due}");
+            }
+        }
+        scanning
+    }
+
+    /// Send every folder whose delay and debounce have passed, once each,
+    /// unless Plex is scanning a library: then they all stay queued.
     pub async fn run_due(&self) -> RefreshReport {
         let now = self.clock.now();
         let due: Vec<(String, u64, String)> = {
@@ -346,7 +445,7 @@ impl RefreshQueue {
                 .iter()
                 .filter(|(_, e)| {
                     now >= e.first + self.config.delay
-                        && now >= e.last + self.config.debounce
+                        && now >= e.last + e.quiet(&self.config)
                         && now >= e.not_before
                 })
                 .map(|(folder, e)| (folder.clone(), e.section, e.plex_path.clone()))
@@ -355,6 +454,19 @@ impl RefreshQueue {
             due
         };
         let mut report = RefreshReport::default();
+        if due.is_empty() {
+            return report;
+        }
+        if self.hold(due.len()).await {
+            report.held = due.len();
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            for (folder, _, _) in &due {
+                if let Some(entry) = pending.get_mut(folder) {
+                    entry.held = true;
+                }
+            }
+            return report;
+        }
         for (folder, section, plex_path) in due {
             let sender = Arc::clone(&self.sender);
             let path = plex_path.clone();

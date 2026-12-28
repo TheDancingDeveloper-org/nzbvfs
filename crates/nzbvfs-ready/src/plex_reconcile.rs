@@ -4,11 +4,12 @@
 //! sync binds, renames or removes it, so folders published before it was
 //! switched on are never queued, and Plex gets no change events through the
 //! rclone WebDAV mount. This pass lists each mapped Plex section's items and
-//! their file paths (`GET /library/sections/{id}/all`, paged), maps them back
+//! their file paths (`GET /library/sections/{id}/all?type=1,4`, paged), maps them back
 //! to `/ready` folders with the refresh path mapping, compares them with the
 //! folders nzbvfs publishes, and queues the unknown ones into the same
 //! [`RefreshQueue`], at most a batch per pass so a backlog of thousands does
-//! not become a scan storm through the mount.
+//! not become a scan storm through the mount. A folder still waiting in that
+//! queue is left alone, not counted as tried, and takes a place in the batch.
 //!
 //! Runs on startup, then every `NZBVFS_PLEX_RECONCILE_SECS` (default 21600).
 //! While a backlog remains (a pass hit the cap) the next pass comes sooner,
@@ -118,7 +119,7 @@ pub trait PlexLibrary: Send + Sync {
 }
 
 /// Read the paths out of a `/library/sections/{id}/all` JSON answer: each
-/// movie's `Media[].Part[].file`, and each show's `Location[].path`.
+/// movie's or episode's `Media[].Part[].file`, and any `Location[].path`.
 pub fn parse_page(body: &str) -> Result<PlexPage, String> {
     let value: serde_json::Value =
         serde_json::from_str(body).map_err(|error| format!("Plex answer is not JSON: {error}"))?;
@@ -176,7 +177,12 @@ pub fn parse_page(body: &str) -> Result<PlexPage, String> {
 
 impl PlexLibrary for HttpPlex {
     fn page(&self, section: u64, start: usize, size: usize) -> Result<PlexPage, String> {
-        let url = format!("{}/library/sections/{section}/all", self.base_url());
+        // Movies (1) and episodes (4): only those carry file paths. A show
+        // section's default listing is its shows, without any path.
+        let url = format!(
+            "{}/library/sections/{section}/all?type=1,4",
+            self.base_url()
+        );
         let mut response = self
             .agent()
             .get(&url)
@@ -208,6 +214,8 @@ pub struct ReconcileReport {
     pub queued: usize,
     /// Unknown folders left for later passes (over the batch cap).
     pub backlog: usize,
+    /// Unknown folders already waiting in the refresh queue.
+    pub waiting: usize,
     /// Unknown folders not queued because they hit the pass limit.
     pub given_up: usize,
     /// Sections whose Plex listing failed; their folders were not compared.
@@ -312,6 +320,8 @@ impl Reconciler {
                 if known.contains(folder) {
                     report.known += 1;
                     attempts.remove(folder);
+                } else if self.queue.contains(folder) {
+                    report.waiting += 1;
                 } else {
                     let tried = attempts.get(folder).copied().unwrap_or(0);
                     if tried >= self.config.max_passes {
@@ -323,8 +333,11 @@ impl Reconciler {
             }
         }
         unknown.sort();
-        report.backlog = unknown.len().saturating_sub(self.config.batch);
-        for (_, folder) in unknown.into_iter().take(self.config.batch) {
+        // Folders still waiting count towards the batch, so passes during a long
+        // Plex scan do not pile up.
+        let batch = self.config.batch.saturating_sub(report.waiting);
+        report.backlog = unknown.len().saturating_sub(batch);
+        for (_, folder) in unknown.into_iter().take(batch) {
             self.queue.queue(&folder);
             let tried = attempts.entry(folder.clone()).or_default();
             *tried += 1;
@@ -336,11 +349,12 @@ impl Reconciler {
             report.queued += 1;
         }
         log::info!(
-            "nzbvfs-ready: plex reconcile published={} known={} queued={} backlog={} given_up={} failed_sections={}",
+            "nzbvfs-ready: plex reconcile published={} known={} queued={} backlog={} waiting={} given_up={} failed_sections={}",
             report.published,
             report.known,
             report.queued,
             report.backlog,
+            report.waiting,
             report.given_up,
             report.failed_sections
         );
