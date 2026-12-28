@@ -38,8 +38,8 @@ use crate::api::{
 };
 use crate::paths::SlotPath;
 use crate::paths::{
-    IdLinks, episode_tag, fallback_alias, is_fallback_key, is_obfuscated_or_bad_name, links_of,
-    names_title, ready_ext, slot_path, slot_path_in, title_of_slot_path, title_slot_key,
+    IdLinks, episode_tag, fallback_alias, fallback_key, is_fallback_key, is_obfuscated_or_bad_name,
+    links_of, names_title, ready_ext, slot_path, slot_path_in, title_of_slot_path, title_slot_key,
 };
 use crate::rank::RankConfig;
 
@@ -321,9 +321,65 @@ fn candidate_item(json: &str, key: &TitleSlot) -> Option<ReadyItem> {
     Some(item)
 }
 
+/// The folder name a title that has nothing bound now was last published
+/// under, if it can go back there (GH-169): a movie's must carry its year, a
+/// title with no id does not return to a tagged duplicate folder, and no other
+/// title may have taken the folder since. A film first published without an id
+/// is also looked up by its title and year.
+fn remembered_dir(
+    catalog: &Catalog,
+    item: &ReadyItem,
+    key: &str,
+    plain: &SlotPath,
+    replace: &[String],
+) -> Result<Option<String>, SyncError> {
+    let mut top = catalog.ready_remembered_dir(key)?;
+    let mut id_less = is_fallback_key(key);
+    if top.is_none() && item.media_type == "movie" && item.year > 0 {
+        id_less = true;
+        top = catalog.ready_remembered_dir(&fallback_key(item))?;
+    }
+    let Some(top) = top else {
+        return Ok(None);
+    };
+    // An older, laxer filter let it through; it was pruned and stays gone.
+    if is_obfuscated_or_bad_name(title_of_slot_path(&top)) {
+        return Ok(None);
+    }
+    let split = |top: &str| {
+        top.rsplit_once('/')
+            .map(|(root, dir)| (root.to_string(), dir.to_string()))
+    };
+    let (Some((root, dir)), Some((plain_root, _))) = (split(&top), split(&plain.top_dir)) else {
+        return Ok(None);
+    };
+    if root != plain_root {
+        return Ok(None);
+    }
+    if root == "/Movies" {
+        let (name, tagged) = match dir.rsplit_once(" [") {
+            Some((name, tag)) if tag.strip_suffix(']').is_some_and(is_disambiguator_tag) => {
+                (name, true)
+            }
+            _ => (dir.as_str(), false),
+        };
+        if !has_year_suffix(name) || (tagged && id_less) {
+            return Ok(None);
+        }
+    }
+    if catalog
+        .ready_dir_owner_except(&top, key, replace)?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(dir))
+}
+
 /// Where a title's file goes (GH-169). A title already published keeps its
 /// folder: the file replaces the one in it, whatever the feed calls the title
-/// now, and no sibling folder appears. A new title gets `Title (YYYY)`, or a
+/// now, and no sibling folder appears. A title that left the feed and came
+/// back returns to the folder it had. A new title gets `Title (YYYY)`, or a
 /// tagged folder when another title is called the same; a movie that no year
 /// is known for waits (`Err`), and so does a release with no external id
 /// whose folder another title already holds (it is that title, under no id).
@@ -339,6 +395,9 @@ fn title_path(
         let dir = top.rsplit('/').next().unwrap_or_default();
         return Ok(slot_path_in(item, ext, false, Some(dir)));
     }
+    if let Some(dir) = remembered_dir(catalog, item, &key, &plain, replace)? {
+        return Ok(slot_path_in(item, ext, false, Some(&dir)));
+    }
     if item.media_type == "movie" && item.year <= 0 {
         return Ok(Err(format!(
             "movie {:?} has no year; held back until one is known",
@@ -348,6 +407,10 @@ fn title_path(
     match catalog.ready_dir_owner_except(&plain.top_dir, &key, replace)? {
         None => {}
         Some(owner) if names_title(item, &owner) => {
+            // The folder keeps its own spelling (the match ignores case).
+            let top = catalog
+                .ready_title_dir(&owner, replace)?
+                .unwrap_or_else(|| plain.top_dir.clone());
             // The id-less title is this one: this release takes the place of
             // the owner's binding of the same episode (the film, for a movie)
             // and the owner's other bindings are re-keyed below, kept.
@@ -375,9 +438,10 @@ fn title_path(
             let moved = catalog.ready_rekey_bindings(&owner, &key)?;
             log::info!(
                 "nzbvfs-ready: title {owner} is the same as {key}: {moved} binding(s) keep {:?}",
-                plain.top_dir
+                top
             );
-            return Ok(Ok(plain));
+            let dir = top.rsplit('/').next().unwrap_or_default();
+            return Ok(slot_path_in(item, ext, false, Some(dir)));
         }
         // Only a movie's folder name carries the year that makes a name match
         // mean the same title; two shows can share a name.

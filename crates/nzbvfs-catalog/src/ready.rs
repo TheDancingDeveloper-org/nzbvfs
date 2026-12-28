@@ -317,6 +317,7 @@ impl Catalog {
             }
             Err(error) => return Err(error.into()),
         }
+        remember_title_dir(&tx, &binding.title_key, &path)?;
         tx.execute(
             "DELETE FROM ready_failures WHERE slot = ?1",
             [&binding.slot],
@@ -671,11 +672,38 @@ impl Catalog {
         if from == to {
             return Ok(0);
         }
-        let connection = self.lock()?;
-        Ok(connection.execute(
+        let mut connection = self.lock()?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The remembered folder follows (GH-169). Where both keys have one,
+        // `to` keeps its own unless only `from`'s is still published.
+        tx.execute(
+            "INSERT INTO ready_title_dirs (title_key, dir)
+             SELECT ?2, dir FROM ready_title_dirs WHERE title_key = ?1
+             ON CONFLICT(title_key) DO UPDATE SET dir = excluded.dir
+             WHERE EXISTS (SELECT 1 FROM ready_slots WHERE title_key = ?1)
+               AND NOT EXISTS (SELECT 1 FROM ready_slots WHERE title_key = ?2)",
+            [from, to],
+        )?;
+        tx.execute("DELETE FROM ready_title_dirs WHERE title_key = ?1", [from])?;
+        let moved = tx.execute(
             "UPDATE ready_slots SET title_key = ?2 WHERE title_key = ?1",
             [from, to],
-        )?)
+        )?;
+        tx.commit()?;
+        Ok(moved)
+    }
+
+    /// The top directory (`/Movies/<dir>`, `/TV/<show>`) a title was last
+    /// published under, whether or not anything is bound there now (GH-169).
+    pub fn ready_remembered_dir(&self, title_key: &str) -> Result<Option<String>> {
+        let connection = self.lock()?;
+        Ok(connection
+            .query_row(
+                "SELECT dir FROM ready_title_dirs WHERE title_key = ?1",
+                [title_key],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Record that `alias` (e.g. `imdb:tt0113277`) names the same `media`
@@ -841,6 +869,48 @@ fn stable_mtime(
         params![path, binding.nzb_sha256, member, size, mtime],
     )?;
     Ok(mtime)
+}
+
+/// `/Movies/<dir>` or `/TV/<show>` of a file's path.
+fn top_dir(path: &str) -> Option<String> {
+    let mut parts = path.trim_start_matches('/').splitn(3, '/');
+    let (root, dir) = (parts.next()?, parts.next()?);
+    parts.next()?;
+    Some(format!("/{root}/{dir}"))
+}
+
+/// Record the folder a title was just published in (GH-169). A title spread
+/// over several folders keeps the remembered one while a file is still there.
+fn remember_title_dir(connection: &Connection, title_key: &str, path: &str) -> Result<()> {
+    let Some(dir) = top_dir(path) else {
+        return Ok(());
+    };
+    let known: Option<String> = connection
+        .query_row(
+            "SELECT dir FROM ready_title_dirs WHERE title_key = ?1",
+            [title_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(known) = known {
+        if known == dir {
+            return Ok(());
+        }
+        let mut statement =
+            connection.prepare("SELECT path FROM ready_slots WHERE title_key = ?1")?;
+        let mut rows = statement.query([title_key])?;
+        while let Some(row) = rows.next()? {
+            if top_dir(&row.get::<_, String>(0)?).as_deref() == Some(known.as_str()) {
+                return Ok(());
+            }
+        }
+    }
+    connection.execute(
+        "INSERT INTO ready_title_dirs (title_key, dir) VALUES (?1, ?2)
+         ON CONFLICT(title_key) DO UPDATE SET dir = excluded.dir",
+        [title_key, dir.as_str()],
+    )?;
+    Ok(())
 }
 
 /// A slot's path must not equal another slot's, sit under another slot's
