@@ -71,6 +71,7 @@ impl Default for SourceConfig {
 }
 
 struct Server {
+    priority: i64,
     label: String,
     pool: Arc<Pool>,
 }
@@ -106,6 +107,9 @@ enum Probe {
 /// An [`crate::ArticleSource`] over one Atlas pool per configured provider.
 ///
 /// Servers are tried by ascending `priority` (ties keep configuration order).
+/// On a priority-0 fetch miss, try the first priority-1 server once before
+/// resuming that order. This lets a separate backbone answer before peers
+/// with the same retention are exhausted. STAT keeps strict priority order.
 /// A server that says it has not got the article is remembered in the miss
 /// cache and skipped until the TTL passes. A corrupt article is also recorded
 /// as a miss: a CRC mismatch is not data, and another provider may have a good
@@ -143,6 +147,7 @@ impl AtlasArticleSource {
                     .with_body_patience(Duration::ZERO)
                     .with_body_tries(config.body_deadline, 0);
                 Server {
+                    priority: server.priority,
                     label,
                     pool: Arc::new(pool),
                 }
@@ -275,7 +280,7 @@ impl crate::ArticleSource for AtlasArticleSource {
             });
         }
 
-        // Asked in the same priority order as `fetch`, one server at a time.
+        // STAT keeps strict priority order, one server at a time.
         // Atlas's STAT over a single-server pool answers for that server
         // only, and the public API does not say which server answered, so
         // the list of servers tried is built here.
@@ -342,12 +347,25 @@ impl AtlasArticleSource {
         let mut contacts = 0usize;
         let mut any_failure = false;
 
-        for server in &self.servers {
+        let mut order: Vec<_> = self.servers.iter().collect();
+        let mut promoted = false;
+        for i in 0..order.len() {
+            let server = order[i];
+            let mut promote_fallback = || {
+                if server.priority == 0 && !promoted {
+                    promoted = true;
+                    let remaining = &mut order[i + 1..];
+                    if let Some(index) = remaining.iter().position(|s| s.priority == 1) {
+                        remaining[..=index].rotate_right(1);
+                    }
+                }
+            };
             considered.push(server.label.clone());
 
             if self.misses.is_missing(id, &server.label) {
                 self.metrics.inc_miss_cache_hit();
                 any_failure = true;
+                promote_fallback();
                 continue;
             }
 
@@ -371,6 +389,7 @@ impl AtlasArticleSource {
                     return Ok(decoded);
                 }
                 Attempt::Missing => {
+                    promote_fallback();
                     any_failure = true;
                     self.record_miss(id, &server.label);
                 }

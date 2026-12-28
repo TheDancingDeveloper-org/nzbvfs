@@ -215,3 +215,56 @@ async fn every_server_missing_is_a_typed_missing_with_the_servers_tried() {
     assert_eq!(metrics.retry, 1);
     assert_eq!(metrics.failover, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_primary_miss_promotes_one_fallback_then_resumes_in_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (data, id, fixture) = make_fixture(tmp.path());
+    let id = MessageId::parse(&id).unwrap();
+    let mut servers = Vec::new();
+    let mut configs = Vec::new();
+    for (key, priority, missing) in [
+        ("primary", 0, true),
+        ("peer", 0, true),
+        ("fallback", 1, false),
+        ("bonus", 1, true),
+    ] {
+        let mut config = MockServerConfig::default();
+        if missing {
+            config = config.missing([id.as_str()]);
+        }
+        let server = MockNntpServer::start(fixture.store.clone(), config)
+            .await
+            .unwrap();
+        let mut provider = server_config(server.port(), priority);
+        provider.key = Some(key.into());
+        configs.push(provider);
+        servers.push(server);
+    }
+
+    let source = AtlasArticleSource::new(&configs);
+    for cached in 0..=1 {
+        let decoded = source.fetch(&id, Default::default()).await.unwrap();
+        assert_eq!(decoded.data.as_ref(), data);
+        assert_eq!(source.metrics().miss, 1);
+        assert_eq!(source.metrics().retry, 1);
+        assert_eq!(source.metrics().miss_cache_hit, cached);
+    }
+
+    // Move the only good copy to the second primary.
+    configs[1].port = servers[2].port();
+    configs[2].port = servers[1].port();
+    let source = AtlasArticleSource::new(&configs);
+    let decoded = source.fetch(&id, Default::default()).await.unwrap();
+    assert_eq!(decoded.data.as_ref(), data);
+    assert_eq!(source.metrics().retry, 2);
+
+    configs[1].port = servers[1].port();
+    let source = AtlasArticleSource::new(&configs);
+    let error = source.fetch(&id, Default::default()).await.unwrap_err();
+    let ArticleError::Missing { tried } = error else {
+        panic!("expected Missing, got {error}");
+    };
+    assert_eq!(tried, ["primary", "fallback", "peer", "bonus"]);
+    assert_eq!(source.metrics().retry, 3);
+}
