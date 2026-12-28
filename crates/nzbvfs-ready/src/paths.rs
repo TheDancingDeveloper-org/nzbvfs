@@ -180,6 +180,17 @@ pub fn normalised_title(title: &str) -> String {
         .join(" ")
 }
 
+/// The key a title has when it carries no external id: its normalised title
+/// and, for a movie, its year (`movie:title:heat:1995`).
+pub fn fallback_key(item: &ReadyItem) -> String {
+    let title = normalised_title(&item.title);
+    if media_of(item) == "tv" {
+        format!("tv:title:{title}")
+    } else {
+        format!("movie:title:{title}:{}", item.year.max(0))
+    }
+}
+
 /// The title a release belongs to, whichever release it is (WI-5816):
 /// `movie:tmdb:949`, `tv:tvdb:73244`, ... from its ids through `links`, so an
 /// imdb-only and a tmdb-only release of one film share a key once any release
@@ -191,15 +202,7 @@ pub fn title_slot_key(item: &ReadyItem, links: &IdLinks) -> String {
     match canonical_id(item, links) {
         Some(id) => format!("{media}:{id}"),
         None => {
-            let fallback = if media == "tv" {
-                format!("tv:title:{}", normalised_title(&item.title))
-            } else {
-                format!(
-                    "movie:title:{}:{}",
-                    normalised_title(&item.title),
-                    item.year.max(0)
-                )
-            };
+            let fallback = fallback_key(item);
             // A title-only key that was merged into an id key (GH-169) follows
             // it, so later releases with no ids join the folder.
             // The alias is followed through every later link, like an item's
@@ -249,15 +252,7 @@ pub fn names_title(item: &ReadyItem, key: &str) -> bool {
         title_id: String::new(),
         ..item.clone()
     });
-    let fallback = if media == "tv" {
-        format!("tv:title:{}", normalised_title(&item.title))
-    } else {
-        format!(
-            "movie:title:{}:{}",
-            normalised_title(&item.title),
-            item.year.max(0)
-        )
-    };
+    let fallback = fallback_key(item);
     key == legacy
         || key == fallback
         || item_ids(item)

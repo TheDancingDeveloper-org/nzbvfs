@@ -242,3 +242,33 @@ fn a_path_keeps_its_mtime_until_its_content_changes() {
         .unwrap();
     assert_eq!(catalog.ready_stat(HEAT).unwrap().unwrap().mtime, changed);
 }
+
+#[test]
+fn a_remembered_folder_outlives_its_binding_and_follows_a_rekey() {
+    let catalog = Catalog::open_in_memory().unwrap();
+    let bind = |slot: &str, key: &str, dir: &str| {
+        let mut b = binding(slot, &format!("/Movies/{dir}/{dir}.mkv"), SHA_A, 1234, 1);
+        b.title_key = key.into();
+        bind_new(&catalog, &b);
+    };
+    let dir = |key: &str| catalog.ready_remembered_dir(key).unwrap();
+    bind("a", "old", "A (2001)");
+    catalog.ready_unbind("a").unwrap();
+    assert_eq!(dir("old").as_deref(), Some("/Movies/A (2001)"));
+
+    // The target has no folder: it takes the old key's, bound or not.
+    catalog.ready_rekey_bindings("old", "new").unwrap();
+    assert_eq!(dir("old"), None);
+    assert_eq!(dir("new").as_deref(), Some("/Movies/A (2001)"));
+
+    // Both have one and only the old key is published: that folder wins.
+    bind("b", "old", "B (2001)");
+    catalog.ready_rekey_bindings("old", "new").unwrap();
+    assert_eq!(dir("new").as_deref(), Some("/Movies/B (2001)"));
+
+    // Both are published: the target keeps its own.
+    bind("c", "old", "C (2001)");
+    catalog.ready_rekey_bindings("old", "new").unwrap();
+    assert_eq!(dir("new").as_deref(), Some("/Movies/B (2001)"));
+    assert_eq!(dir("old"), None);
+}

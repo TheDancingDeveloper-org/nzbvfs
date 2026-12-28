@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use crate::error::{CatalogError, Result};
 
 /// The schema this binary writes and understands.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("../migrations/0001_initial.sql")),
@@ -23,6 +23,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (10, include_str!("../migrations/0010_ready.sql")),
     (11, include_str!("../migrations/0011_ready_titles.sql")),
     (12, include_str!("../migrations/0012_ready_path_times.sql")),
+    (13, include_str!("../migrations/0013_ready_title_dirs.sql")),
 ];
 
 pub(crate) fn apply(conn: &mut Connection) -> Result<u32> {
@@ -193,5 +194,65 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM members", [], |row| row.get(0))
             .unwrap();
         assert_eq!(kept, 1, "existing members survive the migration");
+    }
+
+    /// GH-169: the folders already published are remembered, the one with the
+    /// most files where a title has several.
+    #[test]
+    fn migration_13_remembers_the_published_folders() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for (version, sql) in MIGRATIONS.iter().filter(|(version, _)| *version <= 12) {
+            conn.execute_batch(sql).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, 0)",
+                [version],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO ready_nzbs (sha256, nzb_blob, layout_json, release_name, opened_at)
+             VALUES ('s', x'00', '{}', 'r', 0)",
+            [],
+        )
+        .unwrap();
+        for (slot, path, key) in [
+            (
+                "m",
+                "/Movies/Amélie (2001)/Amélie (2001).mkv",
+                "movie:tmdb:194",
+            ),
+            ("a", "/TV/below deck/Season 01/x - S01E01.mkv", "tv:tvdb:1"),
+            ("b", "/TV/Below Deck/Season 01/x - S01E02.mkv", "tv:tvdb:1"),
+            ("c", "/TV/Below Deck/Season 02/x - S02E01.mkv", "tv:tvdb:1"),
+        ] {
+            conn.execute(
+                "INSERT INTO ready_slots (slot, path, title_key, release_id, nzb_sha256,
+                                          member_index, size, mtime, binding_rev)
+                 VALUES (?1, ?2, ?3, 'r', 's', 0, 1, 1, 1)",
+                [slot, path, key],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(apply(&mut conn).unwrap(), SCHEMA_VERSION);
+        let mut rows = conn
+            .prepare("SELECT title_key, dir FROM ready_title_dirs ORDER BY title_key")
+            .unwrap();
+        let dirs: Vec<(String, String)> = rows
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            dirs,
+            [
+                ("movie:tmdb:194".into(), "/Movies/Amélie (2001)".into()),
+                ("tv:tvdb:1".into(), "/TV/Below Deck".into()),
+            ]
+        );
     }
 }

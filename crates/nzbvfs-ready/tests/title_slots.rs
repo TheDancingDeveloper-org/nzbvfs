@@ -752,3 +752,232 @@ async fn more_titles_than_a_chunk_are_all_bound() {
     assert_eq!(report.bound, 5, "{report:?}");
     assert_eq!(tree(&f.catalog).len(), 5);
 }
+
+// ----- a folder outlives its bindings (GH-169) -------------------------------------------
+
+/// The Bourne Legacy under another spelling and year, as another release of it
+/// may carry in the feed.
+fn respelled(slot: &str, name: &str, sha: &str, tmdb: i64, imdb: &str) -> ReadyItem {
+    let mut item = release(slot, name, sha, tmdb, imdb);
+    item.title = "Bourne Legacy, The".into();
+    item.year = 2013;
+    item
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_title_that_left_the_feed_returns_to_the_folder_it_had() {
+    let f = Fixture::new().await;
+    let don = f.post(DON, 3);
+    let uhd = f.post(UHD, 4);
+    f.vault.bind(release("d1", DON, &don, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+    f.vault.unbind("d1");
+    f.sync.sync_once().await.unwrap();
+    assert!(tree(&f.catalog).is_empty(), "{:?}", tree(&f.catalog));
+
+    f.vault.bind(respelled("u1", UHD, &uhd, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(tree(&f.catalog), [(PLAIN.to_string(), uhd)]);
+}
+
+/// Seen live on 2026-12-28 ("Sobibor, ..." became "Sobibór, ..."): one page
+/// removes the imdb-only release and adds one with both ids, so the title is
+/// re-keyed and its old binding goes before the new one is placed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_swapped_for_one_with_a_better_id_in_one_page_keeps_the_folder() {
+    let f = Fixture::new().await;
+    let don = f.post(DON, 3);
+    let uhd = f.post(UHD, 4);
+    f.vault.bind(release("d1", DON, &don, 0, "tt1194173"));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(tree(&f.catalog), [(PLAIN.to_string(), don)]);
+
+    f.vault.unbind("d1");
+    f.vault.bind(respelled("u1", UHD, &uhd, 49040, "tt1194173"));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(tree(&f.catalog), [(PLAIN.to_string(), uhd)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_show_that_left_the_feed_returns_to_the_folder_it_had() {
+    let f = Fixture::new().await;
+    let first = post_episode(&f.nntp, &f.vault, 1);
+    f.vault.bind(plain_episode("e1", 1, &first, true));
+    f.sync.sync_once().await.unwrap();
+    f.vault.unbind("e1");
+    f.sync.sync_once().await.unwrap();
+    assert!(tree(&f.catalog).is_empty());
+
+    let second = post_episode(&f.nntp, &f.vault, 2);
+    let mut item = plain_episode("e2", 2, &second, true);
+    item.title = "game of thrones".into();
+    f.vault.bind(item);
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(
+        tree(&f.catalog),
+        [(episode_path("Game of Thrones", 2), second)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_another_title_took_meanwhile_is_not_shared() {
+    let f = Fixture::new().await;
+    let don = f.post(DON, 3);
+    let uhd = f.post(UHD, 4);
+    f.vault.bind(release("d1", DON, &don, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+    f.vault.unbind("d1");
+    f.vault.bind(release("x1", DON, &don, 777, ""));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(tree(&f.catalog), [(PLAIN.to_string(), don.clone())]);
+
+    f.vault.bind(respelled("u1", UHD, &uhd, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(
+        tree(&f.catalog),
+        [
+            (
+                "/Movies/Bourne Legacy, The (2013)/Bourne Legacy, The (2013).mkv".to_string(),
+                uhd
+            ),
+            (PLAIN.to_string(), don),
+        ]
+    );
+}
+
+/// The folders older syncers left (no year, or tagged for a title with no id)
+/// are not brought back once their title is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yearless_or_tagged_duplicate_folder_is_not_revived() {
+    let f = Fixture::new().await;
+    let don = f.post(DON, 3);
+    let nordic = f.post(NORDIC, 1);
+    let uhd = f.post(UHD, 4);
+    f.vault.bind(release("d1", DON, &don, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+
+    let mut old = f.catalog.ready_slot("d1").unwrap().unwrap();
+    old.slot = "o1".into();
+    old.title_key = "movie:tmdb:1".into();
+    old.path = "/Movies/Heat/Heat.mkv".into();
+    f.catalog.ready_bind(&old, None).unwrap();
+    f.catalog.ready_unbind("o1").unwrap();
+    old.slot = "o2".into();
+    old.title_key = "movie:title:the bourne legacy:2012".into();
+    let tagged = "The Bourne Legacy (2012) [movie title the bourne legacy 2012]";
+    old.path = format!("/Movies/{tagged}/{tagged}.mkv");
+    f.catalog.ready_bind(&old, None).unwrap();
+    f.catalog.ready_unbind("o2").unwrap();
+
+    let mut heat = release("h1", UHD, &uhd, 1, "");
+    heat.title = "Heat".into();
+    heat.year = 1995;
+    f.vault.bind(heat);
+    f.vault.bind(release("n1", NORDIC, &nordic, 0, ""));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(
+        dirs(&f.catalog),
+        ["/Movies/Heat (1995)", "/Movies/The Bourne Legacy (2012)"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adopting_an_id_less_movie_folder_keeps_its_spelling() {
+    let f = Fixture::new().await;
+    let nordic = f.post(NORDIC, 1);
+    let don = f.post(DON, 3);
+    let mut lower = release("n1", NORDIC, &nordic, 0, "");
+    lower.title = "the bourne legacy".into();
+    f.vault.bind(lower);
+    f.sync.sync_once().await.unwrap();
+    f.vault.bind(release("d1", DON, &don, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+    let dir = "/Movies/the bourne legacy (2012)";
+    assert_eq!(
+        tree(&f.catalog),
+        [(format!("{dir}/the bourne legacy (2012).mkv"), don)]
+    );
+}
+
+/// Two folders of one show ("Below Deck", "below deck") were seen live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adopting_an_id_less_show_folder_keeps_the_show_in_it() {
+    let f = Fixture::new().await;
+    for ep in 1..=2 {
+        let sha = post_episode(&f.nntp, &f.vault, ep);
+        let mut item = plain_episode(&format!("e{ep}"), ep, &sha, false);
+        item.title = "game of thrones".into();
+        f.vault.bind(item);
+    }
+    f.sync.sync_once().await.unwrap();
+    let sha = post_episode(&f.nntp, &f.vault, 3);
+    f.vault.bind(plain_episode("e3", 3, &sha, true));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(tree(&f.catalog).len(), 3);
+    assert_eq!(dirs(&f.catalog), ["/TV/game of thrones/Season 01"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_id_less_movie_swapped_for_one_with_an_id_in_one_page_keeps_the_folder() {
+    let f = Fixture::new().await;
+    let nordic = f.post(NORDIC, 1);
+    let don = f.post(DON, 3);
+    f.vault.bind(release("n1", NORDIC, &nordic, 0, ""));
+    f.sync.sync_once().await.unwrap();
+    f.vault.unbind("n1");
+    let mut with_id = release("d1", DON, &don, 49040, "");
+    with_id.title = "The Bourne: legacy".into();
+    f.vault.bind(with_id);
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(tree(&f.catalog), [(PLAIN.to_string(), don)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pruned_garbage_folder_is_not_revived() {
+    let f = Fixture::new().await;
+    let don = f.post(DON, 3);
+    f.vault.bind(release("d1", DON, &don, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+    let mut old = f.catalog.ready_slot("d1").unwrap().unwrap();
+    old.slot = "o1".into();
+    old.title_key = plain_key();
+    let bad = "Bcccvczxqwrtplk";
+    old.path = format!("/TV/{bad}/Season 01/{bad} - S01E09.mkv");
+    f.catalog.ready_bind(&old, None).unwrap();
+    assert_eq!(f.sync.prune_bad_names().unwrap(), 1);
+
+    let sha = post_episode(&f.nntp, &f.vault, 1);
+    f.vault.bind(plain_episode("e1", 1, &sha, true));
+    f.sync.sync_once().await.unwrap();
+    assert!(dirs(&f.catalog).contains(&"/TV/Game of Thrones/Season 01".to_string()));
+}
+
+/// The key of [`plain_episode`]'s show when it carries ids.
+fn plain_key() -> String {
+    nzbvfs_ready::paths::title_slot_key(
+        &plain_episode("k", 1, "", true),
+        &nzbvfs_ready::paths::IdLinks::new(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tagged_folder_of_an_id_less_title_is_not_revived_by_a_release_with_an_id() {
+    let f = Fixture::new().await;
+    let don = f.post(DON, 3);
+    let uhd = f.post(UHD, 4);
+    f.vault.bind(release("d1", DON, &don, 49040, ""));
+    f.sync.sync_once().await.unwrap();
+    let mut old = f.catalog.ready_slot("d1").unwrap().unwrap();
+    old.slot = "o1".into();
+    old.title_key = "movie:title:the bourne legacy:2012".into();
+    let tagged = "The Bourne Legacy (2012) [movie title the bourne legacy 2012]";
+    old.path = format!("/Movies/{tagged}/{tagged}.mkv");
+    f.catalog.ready_bind(&old, None).unwrap();
+    f.catalog.ready_unbind("o1").unwrap();
+    f.vault.unbind("d1");
+    f.sync.sync_once().await.unwrap();
+
+    f.vault.bind(release("u1", UHD, &uhd, 0, "tt1194173"));
+    f.sync.sync_once().await.unwrap();
+    assert_eq!(tree(&f.catalog), [(PLAIN.to_string(), uhd)]);
+}
