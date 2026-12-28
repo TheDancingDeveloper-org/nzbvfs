@@ -226,8 +226,41 @@ cycled several times.
   every high-bitrate stream kept up, without bitrate-weighted sharing.
 - The remaining stalls are short and coincide with article fetch failures,
   which appear only at 12 streams (0–14 at ≤8 streams, 216–303 at 12).
-- Not tested: backward seeks. `--seek back` (≈30 s rewind, cache path) was not
-  run; a cold rewind beyond the cache is WI-4444.
+- Not tested here: backward seeks. `--seek back` (≈30 s rewind, cache path) was
+  not run. The cold rewind beyond the cache is under
+  [Cold rewind, 12 streams](#cold-rewind-12-streams-2026-11-28-gh-55) below.
+
+### Cold rewind, 12 streams, 2026-11-28 (GH-55)
+
+`tools/bench` with `--seek back-random`: each stream starts after an unread
+lead of 1800 s of content and makes 2 or 3 seeded jumps, 120 s to 1800 s back,
+into bytes nothing has read. Every jump is a re-fetch from Usenet, not a cache
+hit. 12 streams, 600 s, seed 1, `NZBVFS_FAIR_SHARE=1`, direct provider mode,
+Plex idle.
+
+| Measure | Cold rewind | No seeks, same setup (leg B) |
+| --- | --- | --- |
+| Streams passed | 8/12 | 12/12 |
+| Aggregate | 26.4 MB/s | 27.6 MB/s |
+| Underruns | 20 (138.8 s in all) | 0 |
+| Seeks | 28 | — |
+| Seek to playback resumed, p50 / p95 / max | 3.51 / 8.21 / 9.35 s | — |
+
+| Failed stream | Underruns | Stalled |
+| --- | --- | --- |
+| The.Pitt.S01E06 | 10 | 70.2 s |
+| Lioness.2023.S02E02 | 5 | 39.4 s |
+| Slow.Horses.S06E01 | 4 | 28.8 s |
+| The.Pitt.S01E04 | 1 | 0.33 s |
+
+- All 20 underruns come after a seek. The jump itself completes in seconds;
+  readahead then does not rebuild the window fast enough and playback stalls
+  again. That is not fixed: WI-4928.
+- The two columns are not the same set of releases (the rewind run refreshed
+  the catalogue), so compare them loosely.
+- Only 12 streams were run in this mode, not 1, 4 and 8.
+- The figures come from the run's record (WI-4444). The raw report was on the
+  bench volume, which no longer exists.
 
 ### Cold seek reads hang playback (WI-4457)
 
